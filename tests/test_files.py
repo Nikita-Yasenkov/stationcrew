@@ -1,4 +1,4 @@
-"""File explorer: read-only, limited to the user's folders, and able to follow agents' paths."""
+"""File explorer: limited to the user's folders, and able to follow agents' paths."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +16,7 @@ if str(ROOT) not in sys.path:
 
 from stationcrew import agents  # noqa: E402
 from stationcrew import files  # noqa: E402
+from stationcrew import team  # noqa: E402
 
 
 class FileTests(unittest.TestCase):
@@ -36,9 +38,107 @@ class FileTests(unittest.TestCase):
             (base / path).parent.mkdir(parents=True, exist_ok=True)
             (base / path).write_bytes(data)
         listed = {"folders": [{"path": str(self.one)}, {"path": str(self.two)}], "nearby": []}
-        patch = mock.patch.object(agents, "list_folders", return_value=listed)
-        patch.start()
-        self.addCleanup(patch.stop)
+        self.chats: list[dict] = []
+        for patch in (
+            mock.patch.object(agents, "list_folders", return_value=listed),
+            mock.patch.object(agents, "list_chats", side_effect=lambda: self.chats),
+            mock.patch.object(team, "STATE_DIR", base / "state"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def save(self, path: str, text: str) -> dict:
+        root = str(self.one)
+        return files.save(root, path, text, files.open_path(root, path, exact=True)["version"])
+
+    def test_saving_only_replaces_the_version_that_was_open(self) -> None:
+        root, file = str(self.one), self.one / "content" / "admin.py"
+        version = files.open_path(root, "content/admin.py")["version"]
+        file.write_bytes(b"theirs")
+        got = files.save(root, "content/admin.py", "mine", version)
+        self.assertEqual((got["conflict"]["text"], file.read_bytes()), ("theirs", b"theirs"))
+        saved = files.save(root, "content/admin.py", "mine", got["conflict"]["version"])
+        self.assertEqual((saved["version"], file.read_bytes()), (files.open_path(root, "content/admin.py")["version"], b"mine"))
+        file.unlink()
+        self.assertEqual(files.save(root, "content/admin.py", "more", saved["version"]), {"gone": True})
+        self.assertFalse(file.exists())
+        # It must not find the other admin.py, which has the same name.
+        self.assertEqual(files.open_path(root, "content/admin.py", exact=True)["kind"], "gone")
+        files.save(root, "content/admin.py", "more", "")
+        self.assertEqual(file.read_bytes(), b"more")
+        self.assertEqual(files.save(root, "content/admin.py", "again", "")["conflict"]["text"], "more")
+
+    def test_saving_keeps_how_the_file_was_written(self) -> None:
+        for before, text, after in (
+            (b"a\r\nb\r\n", "a\nX\nb\n", b"a\r\nX\r\nb\r\n"),
+            (b"a\nb\n", "a\r\nX\n", b"a\nX\n"),
+            (b"a\r\nb\nc\r\nd\r\n", "a\nb\nX\nd\n", b"a\r\nb\nX\r\nd\r\n"),
+            (b"a\nb\r\nc\n", "a\nb\nc\nX", b"a\nb\r\nc\nX"),
+            (b"\xef\xbb\xbfa\n", "é\n", b"\xef\xbb\xbf\xc3\xa9\n"),
+            ("\ufeffa\n".encode("utf-16-le"), "é\n", "\ufeffé\n".encode("utf-16-le")),
+            (b"", "a\n", b"a\n"),
+            (b"a\r\n", "", b""),
+        ):
+            (self.one / "f.txt").write_bytes(before)
+            self.assertIn("version", self.save("f.txt", text))
+            self.assertEqual((self.one / "f.txt").read_bytes(), after, before)
+
+    def test_files_that_saving_would_damage_are_locked(self) -> None:
+        for raw in (b"caf\xe9\n", b"a\rb\n", b"x" * (files.TEXT_LIMIT + 1)):
+            (self.one / "f.txt").write_bytes(raw)
+            self.assertTrue(files.open_path(str(self.one), "f.txt")["locked"])
+            with self.assertRaises(files.FileError):
+                self.save("f.txt", "new")
+            self.assertEqual((self.one / "f.txt").read_bytes(), raw)
+        (self.one / "f.txt").write_bytes(b"a")
+        for text in ("x" * (files.TEXT_LIMIT + 1), "\ud800"):
+            with self.assertRaises(files.FileError):
+                self.save("f.txt", text)
+            self.assertEqual((self.one / "f.txt").read_bytes(), b"a")
+
+    def test_saving_stays_inside_the_folders(self) -> None:
+        outside = self.one.parent / "secret.txt"
+        for path in ("../secret.txt", str(outside), "//server/share/x.txt", "../new.txt"):
+            for version in ("", "x"):
+                with self.assertRaises(files.FileError, msg=path):
+                    files.save(str(self.one), path, "mine", version)
+            with self.assertRaises(files.FileError, msg=path):
+                files.keep_edit(str(self.one), path, "mine")
+        self.assertEqual(outside.read_bytes(), b"no")
+        self.assertFalse((self.one.parent / "new.txt").exists())
+
+    def test_unsaved_text_is_kept_until_it_is_saved(self) -> None:
+        root = str(self.one)
+        got = files.open_path(root, "content/views.py")
+        self.assertIsNone(got["edit"])
+        files.keep_edit(root, "content/views.py", "mine", got["text"], got["version"])
+        self.assertEqual(files.edits.listed(), [{"root": root, "path": "content/views.py"}])
+        kept = {"text": "mine", "base": "a\nb\n", "version": got["version"]}
+        self.assertEqual(files.open_path(root, "content/views.py")["edit"], kept)
+        (self.one / "content" / "views.py").unlink()
+        self.assertEqual(files.open_path(root, "content/views.py", exact=True)["edit"], kept)
+        files.save(root, "content/views.py", "mine", "")
+        self.assertEqual(files.edits.listed(), [])
+        files.keep_edit(root, "content/views.py", "more")
+        files.keep_edit(root, "content/views.py", None)
+        self.assertEqual(files.edits.listed(), [])
+
+    def test_who_changed_a_file_is_only_said_when_it_is_known(self) -> None:
+        def by(*chats: dict) -> tuple[str, bool]:
+            self.chats = [{"id": str(i), "project": str(self.one), "working": None, "updated": "2020-01-01T00:00:00+00:00", "last_kind": "reply", "last_who": "tester", **item} for i, item in enumerate(chats)]
+            got = files.open_path(str(self.one), "content/views.py")["by"]
+            return got["who"], got["agent"]
+
+        now = datetime.now(timezone.utc).isoformat()
+        one = {"working": {"who": "tester", "all": [{"who": "tester"}]}}
+        self.assertEqual(by(), ("", False))
+        self.assertEqual(by({}), ("", False))
+        self.assertEqual(by(one), ("tester", True))
+        self.assertEqual(by({"updated": now}), ("tester", True))
+        self.assertEqual(by({"updated": now, "last_kind": "user", "last_who": "you"}), ("", False))
+        self.assertEqual(by(one, {"updated": now, "last_who": "writer"}), ("", True))
+        self.assertEqual(by({"working": {"who": "a", "all": [{"who": "a"}, {"who": "b"}]}}), ("", True))
+        self.assertEqual(by({**one, "project": str(self.two)}), ("", False))
 
     def test_follows_paths_the_way_agents_write_them(self) -> None:
         root = str(self.one)
@@ -56,6 +156,29 @@ class FileTests(unittest.TestCase):
         note.write_text("plan", encoding="utf-8")
         for path in (f".local-agents{os.sep}plan.md", str(self.one / ".local-agents" / "plan.md")):
             self.assertEqual(files.open_path(str(self.one), path)["path"], ".stationcrew/plan.md")
+
+    def test_an_unchanged_file_is_not_read_again(self) -> None:
+        root = str(self.one)
+        first = files.open_path(root, "content/views.py")
+        self.assertTrue(first["inside"])
+        self.assertFalse(files.open_path(root, str(self.two / "notes.md"))["inside"])
+        again = files.open_path(root, "content/views.py", first["modified"])
+        self.assertTrue(again["same"])
+        self.assertNotIn("text", again)
+        os.utime(self.one / "content" / "views.py", (1, 1))
+        self.assertEqual(files.open_path(root, "content/views.py", first["modified"])["text"], "a\nb\n")
+
+    def test_tells_which_files_are_gone(self) -> None:
+        there = ["content/views.py", str(self.two / "notes.md")]
+        gone = ["views.py", "content", "../secret.txt", str(self.two / "no.md"), "bad\0name"]
+        self.assertEqual(files.missing(str(self.one), [*there, *gone]), gone)
+        with self.assertRaises(files.FileError):
+            files.missing(str(self.two.parent), there)
+
+    def test_never_asks_a_network_computer(self) -> None:
+        for path in ("\\\\evil\\share\\a.txt", "//evil/share/a.txt"):
+            with mock.patch.object(Path, "resolve", side_effect=AssertionError("looked")), self.assertRaisesRegex(files.FileError, "outside"):
+                files.locate(str(self.one), path)
 
     def test_never_leaves_the_users_folders(self) -> None:
         root = str(self.one)

@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["fastapi>=0.115", "questionary>=2.1", "uvicorn>=0.30", "websockets>=15"]
+dependencies = ["fastapi>=0.115", "pywinpty>=3; sys_platform == 'win32'", "questionary>=2.1", "uvicorn>=0.30", "websockets>=15"]
 keywords = ["agents", "claude-code", "codex", "cursor", "orchestrator"]
 
 [project.scripts]

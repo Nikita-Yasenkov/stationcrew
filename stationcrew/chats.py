@@ -41,11 +41,19 @@ def _load() -> list[dict[str, Any]]:
     return json.loads(path.read_text(encoding="utf-8")).get("chats", [])
 
 
+def _last_id(items: list[dict[str, Any]]) -> int:
+    """The highest number any chat ever had. A deleted chat's number is never used again: its agents' files may remain."""
+    path = _index_path()
+    kept = json.loads(path.read_text(encoding="utf-8")).get("last_id", 0) if path.exists() else 0
+    return max([kept, *(int(item["id"]) for item in items)])
+
+
 def _save(items: list[dict[str, Any]]) -> None:
     path = _index_path()
+    last = _last_id([*_load(), *items])
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"chats": items}, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps({"last_id": last, "chats": items}, indent=2, ensure_ascii=False), encoding="utf-8")
     for attempt in range(8):
         try:
             os.replace(tmp, path)
@@ -73,14 +81,15 @@ def get_chat(chat_id: str) -> dict[str, Any]:
         return _find(_load(), chat_id)
 
 
-def create_chat(first_message: str, project: str | None) -> dict[str, Any]:
+def create_chat(first_message: str, project: str | None, group: str = "") -> dict[str, Any]:
     with LOCK:
         items = _load()
         line = " ".join(first_message.split())
         chat = {
-            "id": str(max((int(item["id"]) for item in items), default=0) + 1),
+            "id": str(_last_id(items) + 1),
             "title": line if len(line) <= TITLE_LIMIT else line[: TITLE_LIMIT - 1].rstrip() + "…",
             "project": project,
+            "group": group,  # Its project, if that has several folders. "project" is then the main one.
             "created": _now(),
             "updated": _now(),
             "count": 0,
@@ -105,6 +114,14 @@ def update_chat(chat_id: str, **fields: Any) -> dict[str, Any]:
         return chat
 
 
+def delete_chat(chat_id: str) -> None:
+    with LOCK:
+        items = _load()
+        items.remove(_find(items, chat_id))
+        _save(items)
+        _events_path(str(chat_id)).unlink(missing_ok=True)
+
+
 def append_event(chat_id: str, kind: str, who: str, text: str, **extra: Any) -> dict[str, Any]:
     with LOCK:
         items = _load()
@@ -120,7 +137,8 @@ def append_event(chat_id: str, kind: str, who: str, text: str, **extra: Any) -> 
         elif kind in REPLY_KINDS:
             chat["unread"] += 1
         if kind == "user" or kind in REPLY_KINDS:
-            chat.update(updated=event["at"], last_kind=kind, last_who=who, last_text=event["text"][:200])
+            chat.update(updated=event["at"], last_kind=kind, last_who=who, last_text=extra.get("question", event["text"])[:200], last_outcome=extra.get("outcome"))
+            chat["question"] = {"text": extra.get("question", event["text"]), "options": extra.get("options", [])} if kind == "ask" else None
         _save(items)
         return event
 

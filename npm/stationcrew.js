@@ -35,7 +35,10 @@ if (!uvx) {
 
 // STATIONCREW_PACKAGE runs a local build instead of the published one.
 const source = process.env.STATIONCREW_PACKAGE || `stationcrew==${version}`;
-const child = spawn(uvx, ["--from", source, "stationcrew", ...process.argv.slice(2)], { stdio: "inherit" });
+const child = spawn(uvx, ["--from", source, "stationcrew", ...process.argv.slice(2)], {
+  stdio: "inherit",
+  env: { ...process.env, STATIONCREW_STARTED_BY: "npx" }, // so the page can show how to start it again
+});
 // Ctrl+C reaches the child too. Wait for it, so it can shut down properly.
 process.on("SIGINT", () => {});
 process.on("SIGTERM", () => child.kill("SIGTERM"));

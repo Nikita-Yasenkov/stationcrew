@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -15,26 +18,61 @@ from . import agent_files
 from . import agents
 from . import browser
 from . import chats
+from . import edits
 from . import files
+from . import launch
 from . import security
 from . import mcps
+from . import providers
+from . import runs
 from . import skills
+from . import terminals
+from . import views
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
+# Windows lets other programs change this type, and browsers refuse scripts with a wrong one.
+mimetypes.add_type("text/javascript", ".js")
+
+
+def page_version() -> str:
+    """Changes when any file of the page does. An open page compares it with the one it started with."""
+    found = hashlib.sha256()
+    for path in sorted((STATIC / "app").rglob("*")):
+        if path.is_file():
+            found.update(path.name.encode() + path.read_bytes())
+    return found.hexdigest()[:12]
+
+
+# Read once: a new version counts from the restart, when the server fits the page again.
+VERSION = page_version()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.browser = browser.Browser()
+    app.state.terminals = terminals.Terminals()
     agents.backfill_timeline()
     agents.resume_loop()
     yield
+    await app.state.terminals.stop()
     await app.state.browser.stop()
 
 
 app = FastAPI(title="stationcrew", lifespan=lifespan)
 app.middleware("http")(security.guard)
+
+
+class PageFiles(StaticFiles):
+    """The workspace is many files. Browsers must ask for changes, or an update could mix old and new ones."""
+
+    def file_response(self, *args, **kwargs) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/static/app", PageFiles(directory=STATIC / "app"), name="app")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
@@ -54,11 +92,14 @@ class SendBody(BaseModel):
 
 class MemoryBody(BaseModel):
     text: str = ""
+    before: str | None = None  # What the page was editing.
+    group: str = ""  # A named project has a memory of its own, besides those of its folders.
     project: str | None = None
 
 
 class NewChatBody(SendBody):
     project: str | None = None
+    group: str = ""
     models: dict[str, str | dict[str, str]] = {}
 
 
@@ -69,9 +110,32 @@ class ModelBody(BaseModel):
     effort: str = ""
 
 
+class AgentBody(BaseModel):
+    to: str = Field("", max_length=80)
+    text: str = Field("", max_length=100_000)
+    asked: int = 0
+
+
+class NameBody(BaseModel):
+    who: str = Field(min_length=1, max_length=80)
+
+
 class FolderBody(BaseModel):
     path: str = Field(min_length=1, max_length=1000)
     pinned: bool = True
+    group: str = ""
+
+
+class PartBody(BaseModel):
+    path: str = Field(min_length=1, max_length=1000)
+    note: str = Field("", max_length=500)
+
+
+class ProjectBody(BaseModel):
+    id: str = ""
+    name: str = Field("", max_length=200)
+    folders: list[PartBody]
+    start: str = ""  # The folder that becomes a project.
 
 
 class CommandItem(BaseModel):
@@ -80,6 +144,21 @@ class CommandItem(BaseModel):
     usage: str = ""
     help: str = ""
     enabled: bool = True
+
+
+class PaneBody(BaseModel):
+    tabs: list[Annotated[str, Field(min_length=1, max_length=2000)]]
+    on: int = Field(0, ge=0)
+
+
+class LayoutBody(BaseModel):
+    wide: bool = False
+    panes: list[PaneBody] = Field([], max_length=2)
+
+
+class ViewBody(BaseModel):
+    layout: LayoutBody | None = None
+    draft: str | None = None
 
 
 class CommandsBody(BaseModel):
@@ -136,6 +215,19 @@ def api_error(exc: agents.AgentError) -> HTTPException:
 
 @app.get("/")
 def index() -> FileResponse:
+    policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    return FileResponse(STATIC / "app" / "index.html", headers={"Content-Security-Policy": policy, "Cache-Control": "no-cache"})
+
+
+@app.get("/workspace")
+def workspace() -> RedirectResponse:
+    """Where the page was while it was being built."""
+    return RedirectResponse("/")
+
+
+@app.get("/old")
+def old_page() -> FileResponse:
+    """The page before the workspace. It stays until the user no longer needs it."""
     return FileResponse(STATIC / "next.html")
 
 
@@ -162,6 +254,7 @@ def get_agents() -> dict:
 @app.exception_handler(skills.SkillError)
 @app.exception_handler(mcps.McpError)
 @app.exception_handler(files.FileError)
+@app.exception_handler(terminals.TerminalError)
 def user_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
@@ -169,14 +262,30 @@ def user_error(_request: Request, exc: Exception) -> JSONResponse:
 @app.get("/api/chats")
 def get_chats() -> dict:
     project = agents.current_project()
-    tabs = list(app.state.browser.tabs.values()) if hasattr(app.state, "browser") else []
-    browsing = sorted({tab.chat for tab in tabs if tab.pages})
-    return {"chats": agents.list_chats(), "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder()}
+    shared = getattr(app.state, "browser", None)
+    browsing = sorted({space.chat for space in list(shared.spaces.values()) if space.pages}) if shared else []
+    return {"version": VERSION, "chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
+
+
+@app.get("/api/settings")
+def get_settings() -> dict:
+    return {"restart_silent": bool(agents.load_config().get("restart_silent"))}
+
+
+@app.post("/api/settings/restart_silent")
+def post_restart_silent(body: FlagBody) -> dict:
+    agents.set_restart_silent(body.value)
+    return get_settings()
+
+
+@app.get("/api/start")
+def get_start() -> dict:
+    return {"command": launch.command()}
 
 
 @app.post("/api/chats")
 def post_chat(body: NewChatBody) -> dict:
-    return {"chat": agents.send_chat(None, body.message, body.project, body.models)}
+    return {"chat": agents.send_chat(None, body.message, body.project, body.models, body.group)}
 
 
 @app.get("/api/folders")
@@ -192,7 +301,17 @@ def post_folder_pin(body: FolderBody) -> dict:
 
 @app.post("/api/folders/default")
 def post_folder_default(body: FolderBody) -> dict:
-    return {"folder": agents.set_default_folder(body.path)}
+    return {"folder": agents.set_default_folder(body.path, body.group), "group": body.group}
+
+
+@app.post("/api/projects")
+def post_project(body: ProjectBody) -> dict:
+    return {"project": agents.save_project(body.id, body.name, [item.model_dump() for item in body.folders], body.start)}
+
+
+@app.delete("/api/projects/{project_id}")
+def delete_project(project_id: str) -> dict:
+    return {"folder": agents.remove_project(project_id)}
 
 
 @app.post("/api/folders/pick")
@@ -204,12 +323,14 @@ def post_folder_pick() -> dict:
 
 @app.post("/api/chats/{chat_id}/folder")
 def post_chat_folder(chat_id: str, body: FolderBody) -> dict:
-    return {"chat": agents.move_chat(chat_id, body.path)}
+    return {"chat": agents.move_chat(chat_id, body.path, body.group)}
 
 
 @app.post("/api/chats/{chat_id}/model")
 def post_chat_model(chat_id: str, body: ModelBody) -> dict:
-    return {"models": agents.set_chat_models(chat_id, {body.agent: {"runtime": body.runtime, "model": body.model, "effort": body.effort}})}
+    models = agents.set_chat_models(chat_id, {body.agent: {"runtime": body.runtime, "model": body.model, "effort": body.effort}})
+    agents.go_on_signed_in(set(), chat_id)  # it may have been paused, because its old provider is signed out
+    return {"models": models}
 
 
 @app.get("/api/models/{runtime}")
@@ -222,6 +343,23 @@ def get_chat(chat_id: str) -> dict:
     return agents.chat_detail(chat_id)
 
 
+@app.get("/api/chats/{chat_id}/runs/{alias}")
+def get_run(chat_id: str, alias: str, after: int = 0) -> dict:
+    chats.get_chat(chat_id)
+    return runs.read(chat_id, alias, after)
+
+
+@app.get("/api/views")
+def get_views() -> dict:
+    return {"views": views.load()}
+
+
+@app.post("/api/views/{chat_id}")
+def post_view(chat_id: str, body: ViewBody) -> dict:
+    views.save(chat_id, **body.model_dump(exclude_none=True))
+    return {"ok": True}
+
+
 @app.post("/api/chats/{chat_id}/send")
 def post_chat_message(chat_id: str, body: SendBody) -> dict:
     return {"chat": agents.send_chat(chat_id, body.message)}
@@ -230,6 +368,22 @@ def post_chat_message(chat_id: str, body: SendBody) -> dict:
 @app.post("/api/chats/{chat_id}/stop")
 def post_chat_stop(chat_id: str) -> dict:
     agents.stop_chat(chat_id)
+    return {"ok": True}
+
+
+@app.post("/api/chats/{chat_id}/agents/{alias}/{action}")
+def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip", "restart", "wait", "answer", "swap"], body: AgentBody) -> dict:
+    """Decide about one agent of the running request."""
+    chats.get_chat(chat_id)
+    if action == "give":
+        return {"to": agents.give_job(chat_id, alias, body.to)}
+    if action == "swap":
+        agents.swap_provider(chat_id, alias, body.to)
+        return {"ok": True}
+    if action == "answer":
+        agents.answer_job(chat_id, alias, body.text, body.asked)
+        return {"ok": True}
+    {"stop": agents.stop_job, "resume": agents.resume_job, "skip": agents.skip_job, "restart": agents.restart_agent, "wait": agents.keep_waiting}[action](chat_id, alias)
     return {"ok": True}
 
 
@@ -250,14 +404,64 @@ def post_chat_archive(chat_id: str, body: FlagBody) -> dict:
     return {"chat": chats.update_chat(chat_id, archived=body.value)}
 
 
+@app.post("/api/chats/{chat_id}/delete")
+async def post_chat_delete(chat_id: str) -> dict:
+    await asyncio.to_thread(agents.delete_chat, chat_id)
+    if hasattr(app.state, "browser"):
+        for space in [space for space in app.state.browser.spaces.values() if space.chat == chat_id]:
+            await app.state.browser.close_space(space)
+    return {"ok": True}
+
+
 @app.get("/api/files")
 def get_files(root: str, path: str = "") -> dict:
     return files.list_dir(root, path)
 
 
 @app.get("/api/files/open")
-def get_file(root: str, path: str) -> dict:
-    return files.open_path(root, path)
+def get_file(root: str, path: str, seen: float = 0, exact: bool = False) -> dict:
+    return files.open_path(root, path, seen, exact)
+
+
+class SaveBody(BaseModel):
+    root: str
+    path: str = Field(min_length=1)
+    text: str
+    version: str
+
+
+class EditBody(BaseModel):
+    root: str
+    path: str = Field(min_length=1)
+    text: str | None = Field(None, max_length=files.TEXT_LIMIT * 2)
+    base: str = Field("", max_length=files.TEXT_LIMIT)
+    version: str = ""
+
+
+@app.post("/api/files/save")
+def post_file(body: SaveBody) -> dict:
+    return files.save(body.root, body.path, body.text, body.version)
+
+
+@app.get("/api/files/edits")
+def get_edits() -> dict:
+    return {"edits": edits.listed()}
+
+
+@app.post("/api/files/edits")
+def post_edit(body: EditBody) -> dict:
+    files.keep_edit(**body.model_dump())
+    return {"ok": True}
+
+
+class MissingBody(BaseModel):
+    root: str
+    paths: list[str]
+
+
+@app.post("/api/files/missing")
+def post_missing_files(body: MissingBody) -> dict:
+    return {"missing": files.missing(body.root, body.paths)}
 
 
 @app.get("/api/files/search")
@@ -335,6 +539,24 @@ def post_mcp_sign_in(body: McpBody) -> dict:
     return {"ok": True}
 
 
+@app.get("/api/providers")
+def get_providers() -> dict:
+    return {"providers": providers.check_all()}
+
+
+@app.get("/api/providers/{provider}")
+def get_provider(provider: str) -> dict:
+    found = providers.check(provider)
+    if found["state"] == "ready" and found["known"]:
+        agents.go_on_signed_in({provider})  # the page looks often while the user signs in
+    return {"provider": found}
+
+
+@app.post("/api/providers/{provider}/sign-in")
+def post_provider_sign_in(provider: str) -> dict:
+    return providers.sign_in(provider)
+
+
 @app.get("/api/presets")
 def get_presets() -> dict:
     return {
@@ -356,7 +578,7 @@ def post_preset_remove(name: str, body: FlagBody) -> dict:
 
 @app.post("/api/loop/stop")
 def stop_loop() -> dict:
-    agents.stop_loop("stopped from UI")
+    agents.stop_loop("stopped from UI", outcome="stopped")
     return {"loop": agents.loop_snapshot()}
 
 
@@ -451,15 +673,17 @@ def reset_commands() -> dict:
 
 
 @app.get("/api/memory")
-def get_memory(project: str | None = None) -> dict:
-    folder = agents.known_folder(project)
-    return {"text": agents.team.read_memory(folder), "path": str(agents.team.memory_path(folder))}
+def get_memory(project: str | None = None, group: str = "") -> dict:
+    where = agents.known_memory(project, group)
+    return {"text": agents.team.whole_memory(*where), "path": str(agents.team.memory_path(*where))}
 
 
 @app.post("/api/memory")
 def post_memory(body: MemoryBody) -> dict:
-    folder = agents.known_folder(body.project)
-    return {"text": agents.team.write_memory(body.text, folder), "path": str(agents.team.memory_path(folder))}
+    where = agents.known_memory(body.project, body.group)
+    if body.before is not None and body.before != agents.team.whole_memory(*where):
+        raise HTTPException(409, "An agent changed the memory while you were editing. Copy your text, then open this page again.")
+    return {"text": agents.team.write_memory(body.text, *where), "path": str(agents.team.memory_path(*where))}
 
 
 @app.post("/api/project/pick")
@@ -552,6 +776,84 @@ def respawn_agent(name: str) -> dict:
         raise api_error(exc) from exc
 
 
+# --- terminals ---
+
+
+class TerminalBody(BaseModel):
+    root: str = ""
+
+
+@app.get("/api/terminals")
+async def get_terminals() -> dict:
+    return {"terminals": app.state.terminals.listed(), **terminals.about()}
+
+
+@app.post("/api/terminals")
+async def post_terminal(body: TerminalBody) -> dict:
+    return {"id": app.state.terminals.create(body.root).id}
+
+
+@app.post("/api/terminals/{terminal_id}/{action}")
+async def post_terminal_action(terminal_id: str, action: Literal["close", "keep"]) -> dict:
+    getattr(app.state.terminals, action)(terminal_id)
+    return {"ok": True}
+
+
+@app.websocket("/api/terminals/{terminal_id}")
+async def live_terminal(socket: WebSocket, terminal_id: str) -> None:
+    """A terminal in the page: its output one way, the user's keys the other."""
+    if not security.socket_allowed(socket):
+        await socket.close(1008)
+        return
+    await socket.accept()
+    try:
+        terminal = app.state.terminals.get(terminal_id)
+    except terminals.TerminalError:
+        await socket.close(4404)
+        return
+    viewer = terminals.Viewer()
+    terminal.viewers.append(viewer)
+
+    async def show() -> None:
+        while terminal_id in app.state.terminals.all:
+            viewer.wake.clear()
+            for message in terminal.take(viewer):
+                await socket.send_json(message)
+            await viewer.wake.wait()
+        await socket.close(4404)
+
+    async def listen() -> None:
+        while True:
+            data = await socket.receive_json()
+            try:
+                if "text" in data:
+                    if terminal.accepts(str(data["text"]), viewer):
+                        await asyncio.to_thread(terminal.write, str(data["text"]))
+                elif "cols" in data:
+                    terminal.size(data["cols"], data["rows"])
+                    # Started with the right size. One that ended stays that way until the user starts it.
+                    if data.get("start") or terminal.code is None:
+                        await asyncio.to_thread(terminal.start)
+                elif "seen" in data:
+                    viewer.kept_up += int(data["seen"])
+                    viewer.wake.set()
+            except terminals.TerminalError as exc:
+                await socket.send_json({"error": str(exc)})
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass  # Not something our page sends.
+
+    jobs = [asyncio.create_task(job()) for job in (show, listen)]
+    try:
+        done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+        for job in done:
+            if not isinstance(job.exception(), (WebSocketDisconnect, RuntimeError, type(None))):
+                raise job.exception()
+    finally:
+        for job in jobs:
+            job.cancel()
+        terminal.viewers.remove(viewer)
+
+
 # --- the browser ---
 
 
@@ -567,10 +869,21 @@ async def post_browser_mcp(name: str, request: Request) -> Response:
         return Response(status_code=400)  # Newer clients then fall back to a version listed here.
     try:
         message = await request.json()
+        agents.sign_of_life(name)
     except ValueError:
         return JSONResponse(status_code=400, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Not valid JSON"}})
     reply = await browser.answer_mcp(app.state.browser, str(agent["chat"]), agent["alias"], message)
     return JSONResponse(reply) if reply else Response(status_code=202)
+
+
+@app.post("/api/chats/{chat_id}/pages/hand")
+async def post_pages_back(chat_id: str, body: NameBody) -> dict:
+    """Give an agent the tabs back that it waits for."""
+    shared: browser.Browser = app.state.browser
+    space = shared.spaces.get((chat_id, body.who))
+    for page in [page for page in space.pages if page.wanted] if space else []:
+        shared.hand(page)
+    return {"ok": True}
 
 
 @app.websocket("/api/chats/{chat_id}/browser")
@@ -591,30 +904,45 @@ async def live_browser(socket: WebSocket, chat_id: str) -> None:
     viewer.wake.set()
 
     async def show() -> None:
-        state = frame = None
+        state = frame = last = None
         while True:
             await viewer.wake.wait()
             viewer.wake.clear()
             await shared.update_casts()
-            now, tab = shared.state(viewer), shared.shown(viewer)
+            now, page = shared.state(viewer), shared.seen(viewer)
+            if page is not last:
+                last, frame = page, None
             if now != state:
                 state = now
                 await socket.send_json(state)
-            if tab and tab.frame and tab.frame is not frame:
-                frame = tab.frame
+            if page and page.frame and page.frame is not frame:
+                frame = page.frame
                 await socket.send_bytes(frame)
+
+    async def act(data: Any) -> None:
+        try:
+            await shared.user_action(viewer, data)
+        except browser.BrowserError as exc:
+            await socket.send_json({"error": str(exc)})
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass  # Not something our page sends.
+
+    waiting: asyncio.Queue[Any] = asyncio.Queue()
 
     async def listen() -> None:
         while True:
             data = await socket.receive_json()
-            try:
-                await shared.user_action(viewer, data)
-            except browser.BrowserError as exc:
-                await socket.send_json({"error": str(exc)})
-            except (KeyError, TypeError, ValueError):
-                pass  # Not something our page sends.
+            # The click that made the page ask something only ends once that is answered, so an answer can't wait its turn.
+            if isinstance(data, dict) and data.get("do") == "dialog":
+                await act(data)
+            else:
+                waiting.put_nowait(data)
 
-    jobs = [asyncio.create_task(show()), asyncio.create_task(listen())]
+    async def work() -> None:
+        while True:
+            await act(await waiting.get())
+
+    jobs = [asyncio.create_task(job()) for job in (show, listen, work)]
     try:
         done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
         for job in done:

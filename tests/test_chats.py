@@ -228,7 +228,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual([item["name"] for item in agents.presets()], ["orchestrator", "researcher"])
 
     def test_a_batch_with_an_agent_that_must_work_alone_starts_nobody(self) -> None:
-        agents.create_agent("implementer", "claude", "implementer")
+        agents.create_agent("implementer", "claude", "implementer", parallel=False)
         chat = agents.send_chat(None, "Build")["id"]
         mixed = "HANDOFF researcher\nTASK: Look\nHANDOFF implementer\nTASK: Fix"
         self.reply(f"master-c{chat}", mixed)
@@ -238,6 +238,18 @@ class ChatTests(unittest.TestCase):
         agents.save_preset("implementer", "claude", "implementer", "", parallel=True)
         self.reply(f"master-c{chat}", mixed)
         self.assertEqual({name for name, _ in self.turns[-2:]}, {f"researcher-c{chat}", f"implementer-c{chat}"})
+
+    def test_as_many_copies_of_an_agent_as_there_are_tasks(self) -> None:
+        old = f"First plan. {agents.ONE_AT_A_TIME} Then check."
+        agents.save_preset("orchestrator", "claude", "orchestrator", old)
+        agents.create_agent("implementer", "claude", "implementer")
+        chat = agents.send_chat(None, "Build")["id"]
+        master = agents.require_agent(f"master-c{chat}")
+        self.assertEqual(master["instructions"], f"First plan. {agents.ALL_AT_ONCE} Then check.")
+        self.assertIn("there is no limit", agents.role_prompt(master, "x"))
+        self.reply(f"master-c{chat}", "\n\n".join(f"HANDOFF implementer\nTASK: Ticket {n}" for n in range(12)))
+        self.assertEqual(sorted(prompt for _, prompt in self.turns[1:]), sorted(f"Ticket {n}" for n in range(12)))
+        self.assertEqual(len({name for name, _ in self.turns[1:]}), 12)
 
     def test_stop_and_messages_during_a_batch(self) -> None:
         chat = agents.send_chat(None, "Compare")["id"]
@@ -309,19 +321,81 @@ class ChatTests(unittest.TestCase):
         self.assertIn("cannot launch", chats.read_events(chat)[-1]["text"])
         self.assertIsNone(agents.chat_loop(chat))
 
-    def test_restart_ends_the_turn_and_hop_limit_does_not_deadlock(self) -> None:
+    def test_restart_ends_the_turn(self) -> None:
         chat = agents.send_chat(None, "Go")["id"]
         self.wait_turns()
         agents.resume_loop()
         self.assertEqual(self.kinds(chat)[-1], ("stopped", "controller"))
-        agents.send_chat(chat, "Carry on")
-        self.wait_turns()
-        agents.save_loop({**agents.chat_loop(chat), "hops": agents.MAX_LOOP_HOPS})
-        worker = threading.Thread(target=self.reply, args=(f"master-c{chat}", "HANDOFF researcher\nTASK: x"), daemon=True)
-        worker.start()
-        worker.join(5)
-        self.assertFalse(worker.is_alive(), "deadlocked at the handoff limit")
-        self.assertIsNone(agents.chat_loop(chat))
+        self.assertEqual(chats.get_chat(chat)["last_outcome"], "interrupted")
+
+    def test_nothing_limits_chats_agents_or_handoffs(self) -> None:
+        ids = [agents.send_chat(None, f"Goal {number}")["id"] for number in range(6)]
+        self.assertEqual(len(agents.active_loops()), 6)
+        chat = ids[0]
+        self.reply(f"master-c{chat}", "\n\n".join(f"HANDOFF researcher\nTASK: Question {number}" for number in range(6)))
+        team_now = [item["who"] for item in agents.chat_detail(chat)["chat"]["working"]["all"]]
+        self.assertEqual(len(team_now), 6)
+        for alias in team_now:
+            self.reply(f"{alias}-c{chat}", "ok")
+        agents.save_loop({**agents.chat_loop(chat), "hops": 500})
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: One more")
+        self.assertEqual(self.turns[-1], (f"researcher-c{chat}", "One more"))
+
+    def test_events_say_how_each_run_ended(self) -> None:
+        chat = agents.send_chat(None, "Compare")["id"]
+        one, two = f"researcher-c{chat}", f"researcher-2-c{chat}"
+        self.reply(f"master-c{chat}", self.PAIR)
+        self.reply(one, "Fine")
+        self.reply(two, "", status="dead", error="limit reached")
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: Again")
+        self.reply(one, "", status="dead", error="crashed")
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: Again")
+        agents.stop_chat(chat)
+        ends = [item.get("outcome") for item in chats.read_events(chat) if item["kind"] in {"result", "stopped"}]
+        self.assertEqual(ends, ["finished", "failed", "failed", "stopped"])
+        self.assertEqual(agents.list_chats()[0]["last_outcome"], "stopped")
+
+    def test_a_question_carries_its_options(self) -> None:
+        chat = agents.send_chat(None, "Export")["id"]
+        self.reply(f"master-c{chat}", "ASK: Include **refunds**?\n\nOPTION: Yes\n- **OPTION:** No, leave them out\nOPTION: Yes")
+        event = chats.read_events(chat)[-1]
+        self.assertEqual((event["kind"], event["question"], event["options"]), ("ask", "Include **refunds**?", ["Yes", "No, leave them out"]))
+        self.assertEqual(event["text"], "Include **refunds**?\n\n- Yes\n- No, leave them out")
+        item = agents.list_chats()[0]
+        self.assertEqual((item["last_text"], item["question"]), ("Include **refunds**?", {"text": event["question"], "options": event["options"]}))
+        agents.send_chat(chat, "Yes")
+        self.assertIsNone(agents.list_chats()[0]["question"])
+        self.reply(f"master-c{chat}", "ASK: Which option: A or B?")
+        self.assertEqual(agents.list_chats()[0]["question"], {"text": "Which option: A or B?", "options": []})
+
+    def test_options_become_buttons_without_the_ask_marker(self) -> None:
+        for n, answer in enumerate(("{}", "DONE: {}", "ASK: {}")):
+            chat = agents.send_chat(None, "Fix the tests")["id"]
+            self.reply(f"master-c{chat}", answer.format("I'd do both.\n\nOPTION: Pin the versions\n2. OPTION B: Only fix the tests"))
+            event = chats.read_events(chat)[-1]
+            self.assertEqual((event["kind"], event["question"], event["options"]), ("ask", "I'd do both.", ["Pin the versions", "Only fix the tests"]), n)
+        # An example in a code block is not a question.
+        chat = agents.send_chat(None, "How do I ask?")["id"]
+        self.reply(f"master-c{chat}", "Write:\n```\nOPTION: Yes\n```")
+        self.assertEqual((chats.read_events(chat)[-1]["kind"], chats.read_events(chat)[-1]["text"]), ("reply", "Write:\n```\nOPTION: Yes\n```"))
+
+    def test_deleting_a_chat_removes_its_traces_and_keeps_its_number(self) -> None:
+        keep = agents.send_chat(None, "Keep me")["id"]
+        chat = agents.send_chat(None, "Secret plan")["id"]
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: Secret task")
+        for name in (f"researcher-c{chat}", f"master-c{keep}"):
+            agents.append_log(name, f"[{agents.now_iso()}] YOU: words of {name}")
+        agents.delete_chat(chat)
+        self.assertEqual(self.stopped, [f"researcher-c{chat}"])
+        self.assertEqual([item["id"] for item in agents.list_chats()], [keep])
+        self.assertEqual(set(agents.agent_configs()), {"orchestrator", "researcher", f"master-c{keep}"})
+        left = "".join(path.read_text(encoding="utf-8") for path in agents.STATE_DIR.rglob("*") if path.is_file())
+        self.assertNotIn("Secret", left)
+        self.assertNotIn(f"-c{chat}", left)
+        self.assertIn(f"words of master-c{keep}", left)
+        self.assertEqual(int(agents.send_chat(None, "Next")["id"]), int(chat) + 1)
+        with self.assertRaises(chats.ChatError):
+            agents.delete_chat(chat)
 
     def test_chat_keeps_the_folder_it_started_in(self) -> None:
         chat = agents.send_chat(None, "Go")["id"]
@@ -399,11 +473,189 @@ class ChatTests(unittest.TestCase):
         self.assertIn("third", [Path(path).name for path in agents.list_folders()["nearby"]])
         agents.pin_folder(str(self.root), False)
         self.assertNotIn(self.root.name, [Path(item["path"]).name for item in agents.list_folders()["folders"]])
+        # A folder chosen for new chats counts before its first chat.
+        agents.set_default_folder(str(self.root / "third"))
+        self.assertEqual(agents.known_folder(str((self.root / "third").resolve())), str((self.root / "third").resolve()))
         for bad in (str(self.root / "nope"), "relative"):
             with self.assertRaises(agents.AgentError):
                 agents.move_chat(one, bad)
         with self.assertRaises(agents.AgentError):
             agents.known_folder(str(self.root))
+
+    def folders(self, *names: str) -> list[dict[str, str]]:
+        for name in names:
+            (self.root / name).mkdir(exist_ok=True)
+        return [{"path": str((self.root / name).resolve()), "note": f"the {name}"} for name in names]
+
+    def test_a_folder_becomes_a_project_with_several_and_back(self) -> None:
+        web, api, shared = self.folders("web", "api", "shared")
+        one = agents.send_chat(None, "One", web["path"])["id"]
+        self.reply(f"master-c{one}", "DONE: ok")
+        other = agents.send_chat(None, "Other", api["path"])["id"]
+        self.reply(f"master-c{other}", "DONE: ok")
+        agents.set_default_folder(web["path"])
+        agents.pin_folder(web["path"], True)
+        made = agents.save_project("", " My  shop ", [web, api], web["path"])
+        self.assertEqual((made["name"], len(made["folders"])), ("My shop", 2))
+        # Its chats come along without starting over, and new ones start there. Chats elsewhere stay.
+        chat = chats.get_chat(one)
+        self.assertEqual((chat["group"], chat["project"], chat.get("moved")), (made["id"], web["path"], None))
+        self.assertFalse(chats.get_chat(other).get("group"))
+        self.assertEqual((agents.default_folder(), agents.default_group()), (web["path"], made["id"]))
+        listed = {Path(item["path"]).name: item for item in agents.list_folders()["folders"]}
+        self.assertTrue(listed["web"]["part"])
+        self.assertFalse(listed["web"]["pinned"])
+        self.assertFalse(listed["api"]["part"])  # still used on its own
+        # Agents hear about every folder, and are given access to those that are there.
+        prompt = agents.role_prompt(agents.require_agent(f"master-c{one}"), "x")
+        for part in (f"web (the web): {web['path']}", f"api (the api): {api['path']}", "AGENTS.md"):
+            self.assertIn(part, prompt)
+        self.assertNotIn("several folders", agents.role_prompt(agents.require_agent(f"master-c{other}"), "x"))
+        # Another main folder: not while a chat works, and then its agents start over there.
+        agents.send_chat(one, "Again")
+        agents.save_project(made["id"], "Shop", [web, api, shared])
+        with self.assertRaisesRegex(agents.AgentError, "is working"):
+            agents.save_project(made["id"], "Shop", [api, web])
+        self.reply(f"master-c{one}", "DONE: ok")
+        agents.save_project(made["id"], "Shop", [api, web])
+        self.assertEqual(str(agents.require_agent(f"master-c{one}")["cwd"]), api["path"])
+        self.assertTrue(chats.get_chat(one)["moved"])
+        # Into a project, and out of it into the same folder on its own.
+        agents.move_chat(other, "", made["id"])
+        self.assertEqual(chats.get_chat(other)["group"], made["id"])
+        agents.move_chat(other, api["path"])
+        self.assertEqual(chats.get_chat(other)["group"], "")
+        # With one folder it stays a project. Removing it leaves its chats in the main folder.
+        self.assertEqual(agents.save_project(made["id"], "Shop", [web])["id"], made["id"])
+        self.assertIn("About this project's folder: the web.", agents.role_prompt(agents.require_agent(f"master-c{one}"), "x"))
+        agents.set_default_folder("", made["id"])
+        self.assertEqual(agents.remove_project(made["id"]), web["path"])
+        self.assertEqual((agents.list_projects(), agents.default_folder(), agents.default_group()), ([], web["path"], ""))
+        self.assertEqual((chats.get_chat(one)["group"], chats.get_chat(one)["project"]), ("", web["path"]))
+        with self.assertRaisesRegex(agents.AgentError, "no longer exists"):
+            agents.save_project(made["id"], "Shop", [web, api])
+        with self.assertRaisesRegex(agents.AgentError, "no longer exists"):
+            agents.remove_project(made["id"])
+
+    def test_a_new_project_from_nothing(self) -> None:
+        web, api = self.folders("web", "api")
+        old = agents.send_chat(None, "Old", web["path"])["id"]
+        made = agents.save_project("", "Shop", [web])
+        self.assertEqual((made["name"], [item["path"] for item in made["folders"]]), ("Shop", [web["path"]]))
+        self.assertFalse(chats.get_chat(old).get("group"))  # chats it already had stay on their own
+        agents.set_default_folder("", made["id"])
+        self.assertEqual((agents.default_folder(), agents.default_group()), (web["path"], made["id"]))
+        chat = agents.send_chat(None, "New", None, None, made["id"])["id"]
+        self.assertEqual((chats.get_chat(chat)["group"], chats.get_chat(chat)["project"]), (made["id"], web["path"]))
+        self.assertEqual(agents.save_project("", "", [api])["name"], "api")
+
+    def test_each_task_has_its_folder_and_the_right_memory(self) -> None:
+        web, api, shared = self.folders("web", "api", "shared")
+        made = agents.save_project("", "Shop", [web, api, shared], web["path"])
+        team.write_memory("Prices are in euros.", group=made["id"])
+        team.write_memory("The page uses Svelte.", web["path"])
+        team.write_memory("The server uses Go.", api["path"])
+        chat = agents.send_chat(None, "Raise the price", None, None, made["id"])["id"]
+        master = agents.require_agent(f"master-c{chat}")
+        prompt = agents.role_prompt(master, "x")
+        for part in ("right before TASK:", "Project memory: Prices are in euros.", "Memory of the folder web: The page uses Svelte."):
+            self.assertIn(part, prompt)
+        self.assertNotIn("Go.", prompt)
+        # An unknown folder starts nobody, and the master is told which ones there are.
+        self.reply(master["name"], "HANDOFF researcher\nFOLDER: apy\nTASK: Look")
+        self.assertIn("There is no folder called apy in this project. Its folders are: web, api, shared.", self.turns[-1][1])
+        self.assertNotIn("handoff", [kind for kind, _ in self.kinds(chat)])
+        # Two agents at the same time, each with its own folder. One names it last, one by its path.
+        self.reply(master["name"], f"HANDOFF researcher\nFOLDER: `API`\nTASK: Change the server\n\nHANDOFF researcher\nTASK: Change the page\nwith care\nFOLDER: {web['path']}\n\nHANDOFF researcher\nTASK: Compare both")
+        events = [item for item in chats.read_events(chat) if item["kind"] == "handoff"]
+        self.assertEqual([(item["text"], item.get("folder")) for item in events], [("Change the server", "api"), ("Change the page\nwith care", "web"), ("Compare both", None)])
+        first, second, third = (agents.role_prompt(agents.require_agent(f"{name}-c{chat}"), "x") for name in ("researcher", "researcher-2", "researcher-3"))
+        self.assertIn(f"But your task is in api, so work in {api['path']}.", first)
+        self.assertIn("Memory of the folder api: The server uses Go.", first)
+        self.assertNotIn("Svelte", first)
+        self.assertIn("Your task is there.", second)
+        self.assertIn("Svelte", second)
+        self.assertNotIn("your task is", third.lower())
+        for text in (first, second, third):
+            self.assertIn("Prices are in euros.", text)
+        # Whoever takes the task over keeps its folder, also when it is started again.
+        taker = agents.give_job(chat, "researcher", "researcher-3")
+        self.wait_turns()
+        self.assertIn("The server uses Go.", agents.role_prompt(agents.require_agent(f"{taker}-c{chat}"), "x"))
+        self.assertEqual(chats.read_events(chat)[-1].get("folder"), "api")
+        # A folder taken out meanwhile no longer counts, and the agent works on.
+        agents.save_project(made["id"], "Shop", [web, shared])
+        self.assertNotIn("Go.", agents.role_prompt(agents.require_agent(f"{taker}-c{chat}"), "x"))
+        # Reading another folder's memory makes no team folder in it.
+        self.assertFalse((Path(shared["path"]) / ".stationcrew").exists())
+
+    def test_the_master_keeps_two_kinds_of_memory(self) -> None:
+        web, api = self.folders("web", "api")
+        made = agents.save_project("", "Shop", [web], web["path"])
+        chat = agents.send_chat(None, "Remember", None, None, made["id"])["id"]
+        name = f"master-c{chat}"
+        self.reply(name, "MEMORY\nTEXT: For the shop\nand all of it")
+        self.assertIn("Project memory is saved.", self.turns[-1][1])
+        self.reply(name, "MEMORY\nFOLDER: web\nTEXT: For the page")
+        self.assertIn("The memory of the folder web is saved.", self.turns[-1][1])
+        self.assertEqual((team.read_memory(group=made["id"]), team.read_memory(web["path"])), ("For the shop\nand all of it", "For the page"))
+        self.reply(name, "MEMORY\nFOLDER: web")
+        self.assertIn("For the page", self.turns[-1][1])
+        self.reply(name, "MEMORY\nFOLDER: nope\nTEXT: Lost?")
+        self.assertIn("no folder called nope", self.turns[-1][1])
+        self.reply(name, "MEMORY")
+        self.assertIn("For the shop", self.turns[-1][1])
+        # In a plain folder nothing changes.
+        plain = agents.send_chat(None, "Remember", api["path"])["id"]
+        self.assertNotIn("FOLDER:", agents.role_prompt(agents.require_agent(f"master-c{plain}"), "x"))
+        self.reply(f"master-c{plain}", "MEMORY\nTEXT: Only here")
+        self.assertIn("Team memory is saved.", self.turns[-1][1])
+        self.assertEqual(team.read_memory(api["path"]), "Only here")
+
+    def test_folders_that_can_not_be_in_a_project(self) -> None:
+        web, api = self.folders("web", "api")
+        (self.root / "web" / "inner").mkdir()
+        inner = {"path": str(self.root / "web" / "inner")}
+        for folders, says in (([web, web], "already in"), ([web, inner], "is inside web"), ([inner, web], "is inside web"), ([web, {"path": str(self.root / "nope")}], "does not exist"), ([], "at least one")):
+            with self.assertRaisesRegex(agents.AgentError, says):
+                agents.save_project("", "Shop", folders, web["path"])
+        # The same folder can be in two projects.
+        agents.save_project("", "A", [web, api], web["path"])
+        agents.save_project("", "B", [api, web], api["path"])
+        self.assertEqual([item["name"] for item in agents.list_projects()], ["A", "B"])
+
+    def test_a_missing_folder_does_not_stop_the_others(self) -> None:
+        web, api = self.folders("web", "api")
+        made = agents.save_project("", "Shop", [web, api], web["path"])
+        chat = agents.send_chat(None, "Hi", None, None, made["id"])
+        self.reply(f"master-c{chat['id']}", "DONE: ok")
+        (self.root / "api").rename(self.root / "api-new")
+        self.assertEqual([item["exists"] for item in agents.chat_folders(chats.get_chat(chat["id"]))], [True, False])
+        self.assertIn("Missing at the moment, so leave them alone: api", agents.role_prompt(agents.require_agent(f"master-c{chat['id']}"), "x"))
+        agents.save_project(made["id"], "Shop 2", [web, api])  # it can stay in the list
+        agents.send_chat(chat["id"], "Go on")
+        self.reply(f"master-c{chat['id']}", "DONE: ok")
+        # Without the main folder nothing can start. The message is not lost in the chat.
+        (self.root / "web").rename(self.root / "web-new")
+        count = chats.get_chat(chat["id"])["count"]
+        with self.assertRaisesRegex(agents.AgentError, "folder is missing"):
+            agents.send_chat(chat["id"], "And now?")
+        self.assertEqual(chats.get_chat(chat["id"])["count"], count)
+
+    def test_each_provider_is_given_the_further_folders(self) -> None:
+        with mock.patch.object(agents, "which_runtime", side_effect=lambda runtime: runtime):
+            for runtime in ("claude", "codex", "cursor"):
+                agent = {"runtime": runtime, "cwd": "main", "further": ["C:\\two words", "/three"]}
+                for session in (None, "s"):
+                    cmd = agents.build_command(agent, "the prompt", session)
+                    at = cmd.index("--add-dir")
+                    self.assertEqual(cmd[at : at + 4], ["--add-dir", "C:\\two words", "--add-dir", "/three"])
+                    # Claude reads words as folders up to the next option. Codex only knows the option before "resume".
+                    if runtime == "claude":
+                        self.assertTrue(cmd[at + 4].startswith("-"), cmd)
+                    if runtime == "codex" and session:
+                        self.assertLess(at, cmd.index("resume"))
+                self.assertNotIn("--add-dir", agents.build_command({**agent, "further": []}, "the prompt", None))
 
     def test_parse_chat_reply(self) -> None:
         parse = commands.parse_chat_reply

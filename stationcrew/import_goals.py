@@ -112,7 +112,7 @@ def import_goals(dry_run: bool = False) -> list[dict[str, Any]]:
     with chats.LOCK:
         items = chats._load()
         known = {item.get("imported") for item in items}
-        next_id = max((int(item["id"]) for item in items), default=0) + 1
+        next_id = chats._last_id(items) + 1
         added = []
         for goal in goals:
             if not goal["ended"] or goal["key"] in known:

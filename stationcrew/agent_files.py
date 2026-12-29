@@ -106,8 +106,7 @@ def import_agents(ids: list[str]) -> dict[str, Any]:
         try:
             if item["name"] in agents.agent_configs():
                 raise agents.AgentError("an agent with this name already exists")
-            # Off, because agents that edit files must not share a folder at the same time.
-            agents.create_agent(item["name"], "claude", item["role"], item["instructions"], model=item["model"], parallel=False)
+            agents.create_agent(item["name"], "claude", item["role"], item["instructions"], model=item["model"])
             added.append(item["name"])
         except agents.AgentError as exc:
             failed.append(f"{item['name']}: {exc}")

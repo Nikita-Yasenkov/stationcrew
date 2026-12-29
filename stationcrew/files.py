@@ -1,16 +1,23 @@
-"""Read-only file explorer for the folders the user works in."""
+"""The files in the folders the user works in: listing, searching, reading and saving them."""
 
 from __future__ import annotations
 
+import codecs
+import hashlib
 import os
+import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import agents
+from . import edits
 from . import team
 
 TEXT_LIMIT = 1_000_000
+SAVE_LOCK = threading.Lock()
+JUST_NOW = 10  # Seconds after its turn in which a change is still taken for the agent's.
 SEARCH_LIMIT = 100
 SEARCH_SECONDS = 3.0
 # Left out of search only. The tree still shows them.
@@ -42,6 +49,11 @@ def _root(root: str) -> Path:
     if path not in _known() or not path.is_dir():
         raise FileError(f"This is not one of your folders: {root}")
     return path.resolve()
+
+
+def folder(root: str) -> Path:
+    """One of the user's folders. Fails for any other."""
+    return _root(root)
 
 
 def _inside(root: Path, path: str) -> Path:
@@ -93,6 +105,9 @@ def search(root: str, query: str) -> dict[str, Any]:
 def locate(root: str, path: str) -> tuple[Path, Path]:
     """Find a path as an agent wrote it: absolute, relative to the folder, or only the end of it."""
     wanted = Path(path)
+    if path.replace("\\", "/").startswith("//") and not any(wanted.is_relative_to(item) for item in _known()):
+        # Even looking for a file on a network computer can send it the user's sign-in.
+        raise FileError("That file is outside your folders.")
     if team.OLD_TEAM_FOLDER in wanted.parts and not (Path(root) / wanted).exists():
         # Links in older chats use the folder's old name.
         wanted = Path(*(team.TEAM_FOLDER if part == team.OLD_TEAM_FOLDER else part for part in wanted.parts))
@@ -119,28 +134,179 @@ def locate(root: str, path: str) -> tuple[Path, Path]:
     raise FileError(f"{path} was not found in {base.name}.")
 
 
-def open_path(root: str, path: str) -> dict[str, Any]:
-    base, full = locate(root, path)
+def missing(root: str, paths: list[str]) -> list[str]:
+    """Which of these files are gone. The paths are the ones open_path returned."""
+    base = _root(root)
+    out = []
+    for path in paths:
+        try:
+            full = locate(root, path)[1] if Path(path).is_absolute() else _inside(base, path)
+            found = full.is_file()
+        except (FileError, OSError, ValueError):
+            found = False
+        if not found:
+            out.append(path)
+    return out
+
+
+def _exact(root: str, path: str) -> tuple[Path, Path]:
+    """The file at this very path, which may be gone. locate would look for one with a similar name."""
+    if Path(path).is_absolute() or path.replace("\\", "/").startswith("//"):
+        try:
+            return locate(root, path)
+        except FileError:
+            full = Path(path)
+            base = next((item for item in _known() if full.is_relative_to(item)), None)
+            if base is None or path.replace("\\", "/").startswith("//"):
+                raise
+            return base.resolve(), _inside(base.resolve(), str(full))
+    base = _root(root)
+    return base, _inside(base, path)
+
+
+def _version(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _decode(raw: bytes) -> tuple[str, str]:
+    """The text and how it was written. The second is empty when saving it again would change it."""
+    for mark, name in ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"), (b"", "utf-8")):
+        if raw.startswith(mark):
+            break
+    body = raw if name == "utf-8-sig" else raw[len(mark):]
+    try:
+        text = body.decode(name)
+    except UnicodeDecodeError:
+        return body.decode(name, errors="replace"), ""
+    # The editor would turn a lone carriage return into a new line.
+    return text, "" if "\r" in text.replace("\r\n", "") else name
+
+
+def _encode(text: str, raw: bytes) -> bytes:
+    """Write the new text the way the old one was: same encoding, same line endings."""
+    old, name = _decode(raw)
+    if not name:
+        raise FileError("This file can only be read here.")
+    windows, plain = old.count("\r\n"), old.count("\n") - old.count("\r\n")
+    ending = "\r\n" if windows > plain else "\n"
+    if windows and plain:
+        # Both kinds are used. Lines above and below the change keep their own.
+        was, now = old.split("\n"), text.split("\n")
+        same = lambda a, b: a.removesuffix("\r") == b  # noqa: E731
+        top = 0
+        while top < min(len(was), len(now)) and same(was[top], now[top]):
+            top += 1
+        end = 0
+        while end < min(len(was), len(now)) - top and same(was[-1 - end], now[-1 - end]):
+            end += 1
+        middle = now[top : len(now) - end]
+        kept = [line if ending == "\n" or (not end and i == len(middle) - 1) else line + "\r" for i, line in enumerate(middle)]
+        text = "\n".join([*was[:top], *kept, *was[len(was) - end :]])
+    elif ending != "\n":
+        text = text.replace("\n", ending)
+    mark = {"utf-16-le": codecs.BOM_UTF16_LE, "utf-16-be": codecs.BOM_UTF16_BE}.get(name, b"")
+    return mark + text.encode(name)
+
+
+def _who(root: Path) -> dict[str, Any]:
+    """Who may have just changed a file here. who is empty when it could be several, agent is False when no agent worked."""
+    names, now, cfg = set(), datetime.now(timezone.utc), agents.load_config()
+    for chat in agents.list_chats():
+        if os.path.normcase(str(root)) not in {os.path.normcase(folder["path"]) for folder in agents.chat_folders(chat, cfg)}:
+            continue
+        if chat.get("working"):
+            names |= {(chat["id"], item["who"]) for item in chat["working"].get("all") or [chat["working"]]}
+            continue
+        try:
+            recent = (now - datetime.fromisoformat(chat["updated"])).total_seconds() < JUST_NOW
+        except (KeyError, TypeError, ValueError):
+            continue
+        if recent and chat.get("last_kind") in {"reply", "result", "ask", "stopped"}:
+            names.add((chat["id"], chat.get("last_who") or ""))
+    who = next(iter(names))[1] if len(names) == 1 else ""
+    return {"who": "" if who in {"you", "controller"} else who, "agent": bool(names)}
+
+
+def save(root: str, path: str, text: str, version: str) -> dict[str, Any]:
+    """Save a file, but only over the version the user was editing. An empty version creates a file that is gone."""
+    full = _exact(root, path)[1]
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    with SAVE_LOCK:
+        try:
+            if not version:
+                full.parent.mkdir(parents=True, exist_ok=True)
+                raw = text.encode("utf-8")
+                try:
+                    with full.open("xb") as fh:
+                        fh.write(raw)
+                except FileExistsError:
+                    return {"conflict": open_path(root, path, exact=True)}
+            else:
+                # Written in place, so the file keeps its permissions and links to it still work.
+                with full.open("r+b") as fh:
+                    old = fh.read()
+                    if len(old) > TEXT_LIMIT:
+                        raise FileError("Files over 1 MB can't be saved here.")
+                    if _version(old) != version:
+                        return {"conflict": open_path(root, path, exact=True)}
+                    raw = _encode(text, old)
+                    if len(raw) > TEXT_LIMIT:
+                        raise FileError("Files over 1 MB can't be saved here.")
+                    try:
+                        fh.seek(0)
+                        fh.write(raw)
+                        fh.truncate()
+                        fh.flush()
+                    except OSError:
+                        fh.seek(0)
+                        fh.write(old)
+                        fh.truncate()
+                        raise
+        except FileNotFoundError:
+            return {"gone": True}
+        except OSError as exc:
+            raise FileError(f"Can't save {full.name}: {exc.strerror}") from exc
+        except UnicodeEncodeError as exc:
+            raise FileError(f"Can't save {full.name}: it has a character that can't be written.") from exc
+        edits.forget(full)
+        return {"version": _version(raw), "modified": full.stat().st_mtime}
+
+
+def keep_edit(root: str, path: str, text: str | None, base: str = "", version: str = "") -> None:
+    """Remember unsaved changes, or with None forget them."""
+    full = _exact(root, path)[1]
+    if text is None:
+        edits.forget(full)
+    else:
+        edits.save(full, root, path, text, base, version)
+
+
+def open_path(root: str, path: str, seen: float = 0, exact: bool = False) -> dict[str, Any]:
+    """Read a file. With seen, the time it was changed when last read, an unchanged file is not read again."""
+    base, full = _exact(root, path) if exact else locate(root, path)
+    if exact and not full.exists():
+        return {"kind": "gone", "name": full.name, "full": str(full), "edit": edits.load(full)}
     relative = "" if full == base else full.relative_to(base).as_posix()
-    out: dict[str, Any] = {"root": str(base), "path": relative, "full": str(full), "name": full.name}
+    out: dict[str, Any] = {"root": str(base), "path": relative, "full": str(full), "name": full.name, "inside": base == _root(root)}
     if full.is_dir():
         return {**out, "kind": "dir"}
     try:
         stat = full.stat()
         out.update(size=stat.st_size, modified=stat.st_mtime)
+        if seen and seen == stat.st_mtime:
+            return {**out, "same": True}
         if full.suffix.lower() in IMAGES:
             return {**out, "kind": "image"}
         with full.open("rb") as fh:
             raw = fh.read(TEXT_LIMIT)
     except OSError as exc:
         raise FileError(f"Can't read {full.name}: {exc.strerror}") from exc
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text = raw.decode("utf-16", errors="replace")
-    elif b"\0" in raw[:8192]:
+    if not raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) and b"\0" in raw[:8192]:
         return {**out, "kind": "binary"}
-    else:
-        text = raw.decode("utf-8-sig", errors="replace")
-    return {**out, "kind": "text", "text": text.replace("\r\n", "\n"), "cut": stat.st_size > TEXT_LIMIT}
+    text, written = _decode(raw)
+    cut = stat.st_size > TEXT_LIMIT
+    out.update(kind="text", text=text.replace("\r\n", "\n"), cut=cut, version=_version(raw), locked=cut or not written)
+    return {**out, "edit": edits.load(full), "by": _who(_root(root))}
 
 
 def image(root: str, path: str) -> tuple[Path, str]:

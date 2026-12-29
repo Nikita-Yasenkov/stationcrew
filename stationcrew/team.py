@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .paths import CONFIG_PATH, ROOT, STATE_DIR
+from .paths import CONFIG_PATH, ROOT, STATE_DIR, read_file
 
 TIMELINE_PATH = STATE_DIR / "timeline.jsonl"
 TEAM_LOCK = threading.Lock()
@@ -30,7 +31,7 @@ def current_project() -> Path | None:
     if not CONFIG_PATH.exists():
         return None
     try:
-        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("project")
+        raw = json.loads(read_file(CONFIG_PATH)).get("project")
     except (OSError, json.JSONDecodeError):
         return None
     if not raw:
@@ -76,20 +77,36 @@ def _safe_part(value: str, fallback: str) -> str:
     return cleaned or fallback
 
 
-def memory_path(project: str | Path | None = None) -> Path:
+def memory_path(project: str | Path | None = None, group: str = "") -> Path:
+    """The memory of a folder, or that of a named project, which is saved on this computer only."""
+    if group:
+        return STATE_DIR / "projects" / _safe_part(group, "project") / "MEMORY.md"
     return team_root(project) / "MEMORY.md"
 
 
-def read_memory(project: str | Path | None = None) -> str:
-    path = memory_path(project)
+def peek_memory(folder: str | Path) -> str:
+    """Read the memory of a folder without making a team folder in it."""
+    has = any((Path(folder) / name / "MEMORY.md").exists() for name in (TEAM_FOLDER, OLD_TEAM_FOLDER))
+    return read_memory(folder) if has else ""
+
+
+def read_memory(project: str | Path | None = None, group: str = "") -> str:
+    path = memory_path(project, group)
     if not path.exists():
         return ""
     return path.read_text(encoding="utf-8")[:MEMORY_LIMIT].strip()
 
 
-def write_memory(text: str, project: str | Path | None = None) -> str:
+def whole_memory(project: str | Path | None = None, group: str = "") -> str:
+    """All of it, for editing. Agents only get the start, but saving must not lose the rest."""
+    path = memory_path(project, group)
+    return path.read_text(encoding="utf-8").strip() if path.exists() else ""
+
+
+def write_memory(text: str, project: str | Path | None = None, group: str = "") -> str:
     cleaned = (text or "").strip()
-    path = memory_path(project)
+    path = memory_path(project, group)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(cleaned + ("\n" if cleaned else ""), encoding="utf-8")
     append_timeline("memory", None, "MEMORY.md updated")
     return cleaned
@@ -136,6 +153,24 @@ def append_timeline(kind: str, agent: str | None, text: str, at: str | None = No
     with TEAM_LOCK:
         with TIMELINE_PATH.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def forget_agents(names: set[str]) -> None:
+    """Remove what these agents said from the shared timeline."""
+    with TEAM_LOCK:
+        if not names or not TIMELINE_PATH.exists():
+            return
+        kept = []
+        for line in TIMELINE_PATH.read_text(encoding="utf-8").split("\n"):
+            try:
+                if json.loads(line).get("agent") in names:
+                    continue
+            except (ValueError, AttributeError):
+                pass  # Not ours to judge.
+            kept.append(line)
+        tmp = TIMELINE_PATH.with_suffix(".tmp")
+        tmp.write_text("\n".join(kept), encoding="utf-8")
+        os.replace(tmp, TIMELINE_PATH)
 
 
 def read_timeline(limit: int = 200) -> list[dict[str, Any]]:
