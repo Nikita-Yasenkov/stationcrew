@@ -370,7 +370,7 @@ def add(name: str, runtimes: list[str], url: str, command: str, fields: dict[str
         raise McpError("Use only letters, numbers, - and _ in the name.")
     runtimes = list(dict.fromkeys(runtimes))
     if not runtimes or not set(runtimes) <= set(agents.RUNTIMES):
-        raise McpError("Choose at least one app to add it to.")
+        raise McpError("Choose at least one provider to add it to.")
     _definition(url, command, fields)
     with LOCK:
         taken = {item["id"].lower() for item in catalog()}
@@ -455,7 +455,7 @@ def sign_in(key: str) -> None:
     """Open the CLI's own sign-in in a window, so its messages and any question are visible."""
     item = _find(key)
     if not SAFE_NAME.match(item["name"]):
-        raise McpError("Sign in to this server from its own app.")
+        raise McpError("Sign in to this server from its own provider.")
     default = agents.default_folder()
     command = subprocess.list2cmdline([agents.which_runtime(item["runtime"]), "mcp", "login", item["name"]])
     if os.name != "nt":

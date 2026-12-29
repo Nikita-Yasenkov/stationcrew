@@ -12,6 +12,8 @@ from . import __version__, paths, upgrade
 USAGE = """stationcrew: run a team of coding agents on your own computer.
 
   stationcrew [--port 8765]    start the browser UI
+  stationcrew setup [--provider <provider>] [--start master|team]
+                               choose the default provider and the agents to start with
   stationcrew shell            type commands one after another
   stationcrew <command>        run one command, for example: stationcrew status
   stationcrew --version        show the version
@@ -20,18 +22,13 @@ Your settings and chats are in {root}. Set STATIONCREW_HOME to use another folde
 """
 
 
-def first_project() -> None:
+def first_project() -> Path | None:
     """On the very first run, agents work in the folder the user started stationcrew from."""
-    from . import agents
-
-    if paths.CONFIG_PATH.exists():
-        return
-    agents.load_config()
     here = Path.cwd().resolve()
     # A whole drive, or a home folder and what is above it, is not a project.
-    if here not in {Path.home().resolve(), *Path.home().resolve().parents, Path(here.anchor), paths.ROOT}:
-        agents.set_project(here)
-        print(f"Agents will work in {here}. You can choose another folder in the browser.")
+    if here in {Path.home().resolve(), *Path.home().resolve().parents, Path(here.anchor), paths.ROOT}:
+        return None
+    return here
 
 
 def serve(argv: list[str]) -> None:
@@ -43,11 +40,17 @@ def serve(argv: list[str]) -> None:
         raise SystemExit(f"Port {port} is in use. If stationcrew is already running, open http://127.0.0.1:{port}")
     # Agents reach the server's own tools through this port.
     os.environ["STATIONCREW_PORT"] = str(port)
-    first_project()
+
+    from . import agents, setup_flow
+
+    try:
+        setup_flow.first_run(first_project())
+    except agents.AgentError as exc:
+        raise SystemExit(str(exc)) from exc
 
     import uvicorn
 
-    from . import agents, security, server
+    from . import security, server
 
     agents.start_all()
     print(f"\nOpen stationcrew: http://127.0.0.1:{port}/?token={security.token()}\nPress Ctrl+C to stop.\n", flush=True)
@@ -74,6 +77,13 @@ def main() -> None:
         serve(argv)
     elif argv[0] == "serve":
         serve(argv[1:])
+    elif argv[0] == "setup":
+        from . import agents, setup_flow
+
+        try:
+            setup_flow.main(argv[1:], first_project())
+        except agents.AgentError as exc:
+            raise SystemExit(str(exc)) from exc
     else:
         from . import agents
 

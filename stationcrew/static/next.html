@@ -329,7 +329,7 @@ dialog h2 { font-size: 19px; }
   <form class="send" id="send"><div class="box">
     <div class="slash" id="slash" hidden></div>
     <div class="folders" id="folders" role="group" aria-label="Folders" hidden><input class="field" type="search" id="folderFilter" placeholder="Find a folder" aria-label="Find a folder" /><div id="folderRows"></div><button type="button" class="other" data-do="otherFolder">Other folder…</button></div>
-    <div class="folders" id="models" role="group" aria-label="Models for this chat" hidden><p class="small soft" style="padding:8px 10px 6px">For this chat only. An agent that changes app starts a new session and rereads this chat first. Set usual models on the Agents page.</p><div id="modelRows"></div></div>
+    <div class="folders" id="models" role="group" aria-label="Models for this chat" hidden><p class="small soft" style="padding:8px 10px 6px">For this chat only. An agent that changes provider starts a new session and rereads this chat first. Set usual models on the Agents page.</p><div id="modelRows"></div></div>
     <textarea id="msg" rows="1" aria-label="Message"></textarea>
     <div class="under"><button class="where" type="button" id="where" aria-expanded="false" aria-controls="folders"><span id="whereName"></span></button><button class="where" type="button" id="which" aria-expanded="false" aria-controls="models" title="Change models for this chat" hidden><span id="whichName"></span></button><span class="hint" id="hint"></span><button class="btn bad" type="button" id="stop" hidden>Stop</button><button class="btn main" id="sendBtn">Send</button></div>
   </div></form>
@@ -378,7 +378,7 @@ dialog h2 { font-size: 19px; }
   <label><span id="mcpFieldsName"></span><textarea class="field" name="fields" rows="3" spellcheck="false" autocomplete="off"></textarea></label>
   <fieldset style="border:0;padding:0;margin:0"><legend>Add to</legend><div class="row" style="gap:16px">
     <label class="check"><input type="checkbox" name="runtimes" value="claude" checked /><div>Claude Code</div></label><label class="check"><input type="checkbox" name="runtimes" value="codex" /><div>Codex</div></label><label class="check"><input type="checkbox" name="runtimes" value="cursor" /><div>Cursor</div></label></div></fieldset>
-  <p class="small soft">It's saved in each app's own settings, keys included, so you can use it there too. Only add servers you trust.</p>
+  <p class="small soft">It's saved in each provider's own settings, keys included, so you can use it there too. Only add servers you trust.</p>
   <div id="mcpError" role="alert" style="color:var(--bad)"></div>
   <div class="row" style="justify-content:flex-end"><button class="btn" type="button" data-close>Cancel</button><button class="btn main" id="mcpAddBtn">Add server</button></div>
 </form></dialog>
@@ -718,7 +718,7 @@ function modelField(runtime, value, none, attrs) {
   const all = value && !known.some((m) => m.id === value) ? [...known, { id: value, label: value }] : known;
   return `<select class="field" ${attrs} data-models><option value="">${esc(none)}</option>${all.map((m) => `<option value="${esc(m.id)}" ${m.id === value ? "selected" : ""}>${esc(m.label)}</option>`).join("")}<option value="+">Other model…</option></select>`;
 }
-// Effort levels depend on the app and sometimes the model. Cursor's are part of its model names.
+// Effort levels depend on the provider and sometimes the model. Cursor's are part of its model names.
 const EFFORT = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
 const effortName = (e) => EFFORT[e] || e[0].toUpperCase() + e.slice(1);
 const effortsOf = (runtime, model) => cliModels[runtime]?.models.find((m) => m.id === model)?.efforts || cliModels[runtime]?.efforts || [];
@@ -726,7 +726,7 @@ function effortField(runtime, model, value, none, attrs) {
   const levels = effortsOf(runtime, model), all = value && !levels.includes(value) ? [...levels, value] : levels;
   return all.length ? `<select class="field" ${attrs}><option value="">${esc(none)}</option>${all.map((e) => `<option value="${esc(e)}" ${e === value ? "selected" : ""}>${esc(effortName(e))}</option>`).join("")}</select>` : "";
 }
-// In the agent forms, the levels follow the chosen app and model.
+// In the agent forms, the levels follow the chosen provider and model.
 function drawEffort(form, value) {
   const box = form.querySelector("[data-effortbox]"); if (!box) return;
   const model = form.elements.model?.value || "", runtime = form.elements.runtime.value, keep = value ?? form.elements.effort?.value ?? "";
@@ -751,9 +751,9 @@ function chatAgents() {
 function drawModels() {
   $("modelRows").innerHTML = chatAgents().map((a) => {
     const who = esc(name(a.alias)), first = a.runtime === a.own ? "Usual" : "Default";
-    // A controller that hasn't been restarted doesn't say which apps work, and can't switch them.
+    // A controller that hasn't been restarted doesn't say which providers work, and can't switch them.
     const apps = Object.keys(RUNTIME).filter((r) => r === a.runtime || r === a.own || cliModels[r]?.available);
-    return `<div class="mrow"><b>${who}</b><select class="field" data-app="${esc(a.alias)}" aria-label="App for ${who}" ${cliModels[a.own]?.available === undefined ? "disabled" : ""}>${apps.map((r) => `<option value="${r}" ${r === a.runtime ? "selected" : ""}>${RUNTIME[r]}</option>`).join("")}</select>${modelField(a.runtime, a.pick, `${first}${a.base ? ` (${a.base})` : ""}`, `data-for="${esc(a.alias)}" aria-label="Model for ${who}"`)}${effortField(a.runtime, a.model, a.effortPick, a.usualEffort ? `Usual (${effortName(a.usualEffort)})` : "Default effort", `data-effort="${esc(a.alias)}" aria-label="Effort for ${who}"`) || "<span></span>"}</div>`;
+    return `<div class="mrow"><b>${who}</b><select class="field" data-app="${esc(a.alias)}" aria-label="Provider for ${who}" ${cliModels[a.own]?.available === undefined ? "disabled" : ""}>${apps.map((r) => `<option value="${r}" ${r === a.runtime ? "selected" : ""}>${RUNTIME[r]}</option>`).join("")}</select>${modelField(a.runtime, a.pick, `${first}${a.base ? ` (${a.base})` : ""}`, `data-for="${esc(a.alias)}" aria-label="Model for ${who}"`)}${effortField(a.runtime, a.model, a.effortPick, a.usualEffort ? `Usual (${effortName(a.usualEffort)})` : "Default effort", `data-effort="${esc(a.alias)}" aria-label="Effort for ${who}"`) || "<span></span>"}</div>`;
   }).join("");
 }
 function showModels(open) {
