@@ -929,7 +929,7 @@ def run_turn(name: str, prompt: str) -> None:
     # claude.cmd goes through cmd.exe, which cuts off at 8191 characters, so Claude reads stdin.
     piped = wrapped if agent["runtime"] == "claude" else None
     too_long = lambda text: len(text) > PROMPT_LIMIT or len(subprocess.list2cmdline(build_command(agent, text, session_id))) > COMMAND_LIMIT  # noqa: E731
-    if not piped and too_long(wrapped):
+    if not piped and (too_long(wrapped) or tags.QUOTED in prompt):  # on one line, code would be unreadable
         task_file = team.artifact_dir(name, "current", agent.get("project")) / "TASK.md"
         task_file.write_text(prompt, encoding="utf-8")
         told = "Read all of it first, then do what it says."
@@ -2666,7 +2666,7 @@ def swap_provider(chat_id: str, alias: str, provider: str) -> None:
     go_on_signed_in(set(), chat_id)
 
 
-def answer_job(chat_id: str, alias: str, text: str, asked: int, files: list[str] | None = None) -> None:
+def answer_job(chat_id: str, alias: str, text: str, asked: int, files: list[str | dict[str, Any]] | None = None) -> None:
     """The user's answer starts the agent's next turn. Asked is the question it belongs to, in case two pages answer."""
     text = text.strip()
     if not text:
@@ -3059,12 +3059,12 @@ def send_chat(
     project: str | None = None,
     models: dict[str, str | dict[str, str]] | None = None,
     group: str = "",
-    files: list[str] | None = None,
+    files: list[str | dict[str, Any]] | None = None,
     again: bool = False,
 ) -> dict[str, Any]:
     """Send to a chat, or start a new one when chat_id is None.
 
-    files are the paths the user tagged. With again, the message goes on with the last request, and so do its tags.
+    files are the paths the user tagged, or parts of files, see tags.check. With again, the message goes on with the last request, and so do its tags.
     """
     message = message.strip()
     if not message:
@@ -3114,9 +3114,9 @@ def send_chat(
         return chats.get_chat(chat["id"])
 
 
-def check_tags(folders: list[dict[str, Any]], paths: list[str] | None) -> list[dict[str, Any]]:
+def check_tags(folders: list[dict[str, Any]], wanted: list[str | dict[str, Any]] | None) -> list[dict[str, Any]]:
     try:
-        return tags.check(folders, paths or [])
+        return tags.check(folders, wanted or [])
     except tags.TagError as exc:
         raise AgentError(str(exc)) from exc
 
@@ -3126,20 +3126,20 @@ def shown_tags(tagged: list[dict[str, Any]]) -> dict[str, Any]:
     return {"files": tagged} if tagged else {}
 
 
-def request_tags(chat_id: str | None, *, again: bool = False) -> list[str]:
-    """The paths tagged for the last request, if it still goes on: the master asked something, or, with again, it was stopped."""
+def request_tags(chat_id: str | None, *, again: bool = False) -> list[dict[str, Any]]:
+    """What was tagged for the last request, if it still goes on: the master asked something, or, with again, it was stopped."""
     events = [item for item in chats.read_events(chat_id) if item["kind"] != "note"] if chat_id else []
     if again:
         while events and events[-1]["kind"] == "stopped":
             events.pop()
     elif not events or (events[-1]["kind"], events[-1]["who"]) != ("ask", "master"):
         return []
-    found: list[str] = []
+    found: list[dict[str, Any]] = []
     for item in reversed(events):
         if item["kind"] in {"reply", "stopped"}:
             break
         if item["kind"] in {"user", "answer"}:
-            found = [file["path"] for file in item.get("files") or []] + found
+            found = [*(item.get("files") or []), *found]
     return found
 
 

@@ -19,6 +19,7 @@ import { openPalette } from "./palette.js";
 import { toast, toastFocus } from "./toast.js";
 import { loadEdits, sendEdits, watchDocs, unsaved } from "./docs.js";
 import { searchAll } from "./files.js";
+import { tagOf } from "./tags.js";
 import { isFull, placeIn, same } from "./paths.js";
 import { say, sayNow } from "./say.js";
 import { poll as pollSignIns } from "./providers.js";
@@ -149,6 +150,13 @@ async function openPath(text, near = "") {
   if (!await manage.close()) return;
   side = "work";
   if (got.kind === "dir") work.openFolder(place); else work.openFile(place, Number(line || 0));
+}
+// From the Files pane or an open file. The label appears above the message, and the keyboard stays where it is.
+function addTag(path, more) {
+  const tag = tagOf(foldersOf(openChat()), path, more);
+  if (!tag) { toast(t("tag.outside", { file: leaf(path) })); return; }
+  box.tag(tag);
+  say(t("tag.added", { file: leaf(tag.name) }));
 }
 async function findFiles(text) {
   const chat = openChat();
@@ -450,7 +458,7 @@ function build() {
   down = downScreen({ onTry: () => tick(true) });
   log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, place: () => placeOf() });
   docked = dock({ onAnswer: answerHere, onOpen: toChat, place: () => placeOf() });
-  work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onAct: act, onGive: giveMenu, onQuestion: (who) => { if (isDocked() || !wide.matches) toChat(); log.focusCard(who); }, onFile: (path) => work.openFile(path) });
+  work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onAct: act, onGive: giveMenu, onQuestion: (who) => { if (isDocked() || !wide.matches) toChat(); log.focusCard(who); }, onFile: (path) => work.openFile(path), onTag: addTag });
   manage = manageArea({ onChange: () => {
     const left = !manage.area() && manage.node.contains(document.activeElement);
     if (!manage.area()) side = work.has() ? sideBefore : "chat";

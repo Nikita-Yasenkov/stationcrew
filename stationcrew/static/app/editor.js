@@ -108,6 +108,13 @@ export const goLine = (state, n) => {
   const at = state.doc.line(Math.max(1, Math.min(n, state.doc.lines))).from;
   return { selection: { anchor: at }, effects: [setMarks.of({ at: n <= state.doc.lines ? n : 0 }), cm.EditorView.scrollIntoView(at, { y: "center" })] };
 };
+// The selected lines as whole lines, or null. A selection that ends at the start of a line doesn't mean that line.
+export function selectedLines(state) {
+  const { from, to } = state.selection.main;
+  if (from === to) return null;
+  const first = state.doc.lineAt(from), end = state.doc.lineAt(to), last = end.from === to && end.number > first.number ? state.doc.line(end.number - 1) : end;
+  return { lines: [first.number, last.number], text: state.doc.sliceString(first.from, last.to) };
+}
 // The lines of now that differ from before, and how many lines changed in all.
 export function changedLines(before, state) {
   const lines = [], count = (doc, from, to) => to > from ? doc.lineAt(Math.min(to - 1, doc.length)).number - doc.lineAt(from).number + 1 : 0;

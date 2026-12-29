@@ -2,7 +2,7 @@
 import { t, el, icon, iconButton, api, keys } from "./util.js";
 import { draftOf, setDraft, tagsOf, setTags } from "./views.js";
 import { suggest } from "./suggest.js";
-import { tagging } from "./tags.js";
+import { tagging, sending as toSend } from "./tags.js";
 import { modelButton, anyReady } from "./models.js";
 
 export function composer({ onSend, onStop, getModel, setModel, getTeam, place }) {
@@ -39,7 +39,7 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
     if (!text || sending || box.disabled) return;
     sending = true;
     ready();
-    const files = tagsOf(from), sent = await tags.ready() && from === key && await onSend(text, files.map((file) => file.path));
+    const files = tagsOf(from), sent = await tags.ready() && from === key && await onSend(text, toSend(files));
     sending = false;
     if (sent) {
       // Keep anything typed while it was being sent.
@@ -69,6 +69,7 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
       box.value = draftOf(name);
       grow(); ready(); list.hide(); tags.draw(); model.draw();
     },
+    tag(item) { tags.add(item); },
     seed(text) { box.value = text; box.focus(); changed(); },
     draw(working) {
       const none = anyReady() === false;

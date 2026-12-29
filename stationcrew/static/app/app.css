@@ -183,6 +183,7 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .ref a:hover { text-decoration: underline; }
 .ref b { font-weight: 600; }
 .ref a .mute { flex: 0 10 auto; }
+.ref .num { flex: none; margin-left: -6px; }
 .ref svg { width: 14px; height: 14px; flex: none; }
 .ref .ib { width: 26px; height: 26px; flex: none; }
 .ref.gone { border-color: var(--bad); color: var(--bad); }
@@ -388,6 +389,11 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .rows:empty, .tree .pad:empty { display: none; }
 .rows button { width: 100%; height: 30px; padding: 0 8px; border: 0; border-radius: 6px; background: none; display: flex; align-items: center; gap: 7px; text-align: left; content-visibility: auto; contain-intrinsic-height: 30px; }
 .rows button:hover { background: var(--hover); }
+.tree .add { display: grid; place-items: center; width: 26px; height: 26px; margin-right: -5px; border-radius: 5px; color: var(--icon); visibility: hidden; flex: none; }
+.tree .add[hidden] { display: none; }
+.tree .add:hover { background: var(--on); }
+.rows button:hover .add, .rows button:focus-visible .add { visibility: visible; }
+@media (hover: none) { .tree .add { visibility: visible; width: 40px; height: 40px; } }
 .rows button:focus-visible { outline-offset: -2px; }
 .rows .bad, .rows .bad svg { color: var(--bad); }
 .rows.choice { max-height: 50vh; margin: 0; padding: 0; list-style: none; }

@@ -1,10 +1,11 @@
 // The project's files: the folder tree, and one file in the editor, as formatted Markdown or as a picture.
+import { openMenu } from "./menu.js";
 import { t, el, icon, iconButton, setText, setAttr, arrange, api, size, copy, keys, leaf } from "./util.js";
 import { fileKey, join, placeIn, tabPath } from "./paths.js";
 import { markdown } from "./markdown.js";
 import { toast } from "./toast.js";
 import { say } from "./say.js";
-import { compareView, goLine } from "./editor.js";
+import { compareView, goLine, selectedLines } from "./editor.js";
 import { docOf, readDoc, openDoc, scrollBack, closeDoc, saveDoc, discard, accept, keepMine, useTheirs, undoChange, textOf, changeText, conflictText, theirsText, fileMarks } from "./docs.js";
 
 const AGAIN = 3000;   // milliseconds between looks at the disk
@@ -21,7 +22,8 @@ export async function searchAll(folders, text) {
   return { files: files.sort((a, b) => b.named - a.named || a.inner.length - b.inner.length), more: got.some((one) => one.value?.more) };
 }
 
-export function fileTree({ onOpen }) {
+// onTag(path, more) adds a file or folder to the message; more says {dir}, or {lines, text}.
+export function fileTree({ onOpen, onTag }) {
   const find = el("input", { class: "in", type: "search", "aria-label": t("file.find"), placeholder: t("file.find"), autocomplete: "off", spellcheck: "false" });
   const list = el("div", { class: "rows", role: "tree", "aria-label": t("top.files") }), none = el("p", { class: "mute pad", role: "status" });
   const node = el("div", { class: "tree" }, find, list, none), rows = new Map();
@@ -47,11 +49,24 @@ export function fileTree({ onOpen }) {
   }
   function makeRow(base, inner, full, dir) {
     const name = el("span", { class: "el grow" }), marks = el("span", { class: "marks" });
-    const row = el("button", { type: "button", role: "treeitem", onclick: () => { at = full; if (dir) fold(row, !open(base).has(inner)); else onOpen(tabPath(bases, full)); } }, ...(dir ? [icon("chevron-down"), icon("folder")] : [icon("file-code")]), name, marks);
+    // The mouse has a button in the row. Shift+F10 opens the menu, as everywhere.
+    const add = el("span", { class: "add", title: t("tag.message"), "aria-hidden": "true" }, icon("plus"));
+    const menu = (e) => {
+      e.preventDefault();
+      if (row.gone) return;
+      at = full;
+      openMenu(row, [
+        { icon: "plus", label: t("tag.message"), run: () => onTag(full, { dir }) },
+        { icon: "copy", label: t("file.copyPath"), run: async () => toast(t(await copy(full) ? "toast.copied" : "toast.noCopy")) },
+      ], t("crew.more", { agent: leaf(full) }), e.pointerType || e.clientX || e.clientY ? [e.clientX, e.clientY] : undefined);
+    };
+    const row = el("button", { type: "button", role: "treeitem", oncontextmenu: menu, onclick: (e) => { at = full; if (add.contains(e.target)) onTag(full, { dir }); else if (dir) fold(row, !open(base).has(inner)); else onOpen(tabPath(bases, full)); } }, ...(dir ? [icon("chevron-down"), icon("folder")] : [icon("file-code")]), name, marks, add);
     return Object.assign(row, { base, inner, full, folder: dir, draw(label, depth, lost) {
       setText(name, label);
       setAttr(row, "title", lost ? t("folders.gone", { path: full }) : several() ? full : inner);
       row.classList.toggle("bad", !!lost);
+      row.gone = !!lost;
+      add.hidden = !!lost;
       if (!dir) fileMarks(marks, base, inner);
       setAttr(row, "aria-level", depth + 1);
       row.style.paddingLeft = `${(dir ? 6 : 27) + depth * 16}px`;
@@ -134,8 +149,8 @@ export function fileTree({ onOpen }) {
 }
 
 // The Files tab before a file is picked.
-export function filesView({ onOpen }) {
-  const tree = fileTree({ onOpen });
+export function filesView({ onOpen, onTag }) {
+  const tree = fileTree({ onOpen, onTag });
   let drawn = false, wanted = "";
   return {
     node: el("div", { class: "fill" }, tree.node),
@@ -148,12 +163,13 @@ export function filesView({ onOpen }) {
   };
 }
 
-export function fileView(path, { onOpen }) {
+export function fileView(path, { onOpen, onTag }) {
   const bars = el("div", { class: "bars" }), body = el("div", { class: "file", tabindex: 0, role: "region", "aria-label": path });
   const code = el("div", { class: "code" }), compared = el("div", { class: "code" });
-  const tree = fileTree({ onOpen: (picked) => { showTree(false); onOpen(picked); } });
+  const tree = fileTree({ onOpen: (picked) => { showTree(false); onOpen(picked); }, onTag });
   const treeButton = iconButton("folder-tree", t("file.show"), () => showTree(tree.node.hidden), { "aria-expanded": "false" });
   const editButton = iconButton("pencil", t("file.edit"), () => setSource(!source));
+  const tagButton = iconButton("plus", t("tag.message"), () => tag());
   const main = el("div", { class: "fill" }, bars, body, code, compared), node = el("div", { class: "fill over" }, main, tree.node);
   let root = "", folders = [], doc = null, source = false, line = 0, readAt = 0, error = "", drawn = "", drawnBars = "", comparing = null, wanted = false, told = "", place = null;
   tree.node.classList.add("beside");
@@ -196,6 +212,12 @@ export function fileView(path, { onOpen }) {
       ...(doc.locked ? [{ key: "locked", icon: "file-code", text: doc.info.cut ? t("file.cut", { size: size(doc.info.size) }) : t("file.locked"), buttons: () => [] }] : []),
     ];
   }
+  // The lines that are selected, as they are on the screen.
+  const selected = () => doc?.view && !code.hidden ? selectedLines(doc.view.state) : null;
+  const tag = () => onTag(join(root, path), selected() || {});
+  const tagLabel = () => { const lines = selected()?.lines; return !lines ? t("tag.message") : lines[0] === lines[1] ? t("tag.line", { n: lines[0] }) : t("tag.lines", { from: lines[0], to: lines[1] }); };
+  const nameTag = () => { for (const name of ["aria-label", "title"]) setAttr(tagButton, name, tagLabel()); };
+  for (const event of ["pointerenter", "focus"]) tagButton.addEventListener(event, nameTag);
   async function undo() {
     try {
       const back = await undoChange(doc);
@@ -229,6 +251,7 @@ export function fileView(path, { onOpen }) {
       if (line) { doc.view.dispatch(goLine(doc.view.state, line)); line = 0; }
     }
     if (!body.hidden) showOther(got, asDoc);
+    tagButton.hidden = !doc.info || !!doc.gone || !!error;
     editButton.hidden = !text || !isMarkdown(path);
     setAttr(editButton, "aria-pressed", source);
     const now = listBars(), key = now.map((item) => item.key).join("|");
@@ -278,8 +301,9 @@ export function fileView(path, { onOpen }) {
   }
   return {
     node, save,
-    buttons: [editButton, treeButton],
+    buttons: [tagButton, editButton, treeButton],
     menu: () => [
+      ...(tagButton.hidden ? [] : [{ icon: "plus", label: tagLabel(), run: tag }]),
       ...(doc?.state && isMarkdown(path) ? [{ icon: source ? "file" : "pencil", label: t(source ? "file.formatted" : "file.edit"), run: () => setSource(!source) }] : []),
       ...(doc?.state && (doc.dirty || doc.gone) && !doc.theirs ? [{ icon: "save", label: t("file.save"), run: save }] : []),
       ...(doc?.info?.full ? [{ icon: "copy", label: t("file.copyPath"), run: async () => toast(t(await copy(doc.info.full) ? "toast.copied" : "toast.noCopy")) }] : []),

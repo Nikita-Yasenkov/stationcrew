@@ -1,7 +1,8 @@
 """Files and folders the user tags in a message with @: finding them, checking them, and telling the agents.
 
 A tag is {"path": full path, "name": how the page shows it, "dir": is it a folder}. Agents get the path and read the file
-themselves, as it is at that moment. Folders are those of the chat, the main one first: {"path", "name", "exists"}.
+themselves, as it is at that moment. A tag for some lines also has "lines": [first, last] and "text", what they said when
+they were tagged, because lines can move before an agent looks. Folders are those of the chat, the main one first: {"path", "name", "exists"}.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ SECONDS = 4.0  # The longest look at one folder.
 # Left out where git can't say what belongs to a project.
 SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", ".next", "dist", "build", ".mypy_cache", ".pytest_cache", team.TEAM_FOLDER, team.OLD_TEAM_FOLDER}
 LINES = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")  # A path with one of these can't be told to an agent.
+QUOTED = "When the user tagged them, they said:"  # Text below this needs its line breaks.
 LOCK = threading.Lock()
 LISTS: dict[str, tuple[float, list[tuple[str, bool]]]] = {}
 
@@ -62,16 +64,20 @@ def tag(folders: list[dict[str, Any]], path: str) -> dict[str, Any] | None:
         return None
 
 
-def check(folders: list[dict[str, Any]], paths: list[str], *, skip_missing: bool = False) -> list[dict[str, Any]]:
-    """The tags for these paths. A missing one is an error, unless the user has no way to remove it."""
-    found: dict[str, dict[str, Any]] = {}
-    for path in paths:
+def check(folders: list[dict[str, Any]], wanted: list[str | dict[str, Any]], *, skip_missing: bool = False) -> list[dict[str, Any]]:
+    """The tags for these paths, or for {"path", "lines", "text"}. A missing one is an error, unless the user has no way to remove it."""
+    found = []
+    for one in wanted:
+        one = {"path": one} if isinstance(one, str) else one
+        path = one["path"]
         item = tag(folders, path)
         if item:
-            found.setdefault(os.path.normcase(item["path"]), item)
+            if one.get("lines") and not item["dir"]:
+                item.update(lines=list(one["lines"]), text=one.get("text") or "")
+            found.append(item)
         elif not skip_missing:
             raise TagError(f"{path} is no longer in this project, so the message was not sent.")
-    return list(found.values())
+    return merge(found)
 
 
 def missing(folders: list[dict[str, Any]], paths: list[str]) -> list[str]:
@@ -79,8 +85,17 @@ def missing(folders: list[dict[str, Any]], paths: list[str]) -> list[str]:
 
 
 def merge(*groups: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """All of them, each path once."""
-    return list({os.path.normcase(item["path"]): item for group in groups for item in group or []}.values())
+    """All of them, each file or part of it once."""
+    return list({(os.path.normcase(item["path"]), *(item.get("lines") or [])): item for group in groups for item in group or []}.values())
+
+
+def _told(item: dict[str, Any]) -> str:
+    if not item.get("lines"):
+        return f"- `{item['path']}`{' (a folder: look in it for what you need)' if item['dir'] else ''}"
+    first, last = item["lines"]
+    # The text can have a block of its own, so the marks around it must be longer.
+    fence = "`" * max(3, *(len(run) + 1 for run in re.findall("`+", item["text"])), 3)
+    return f"- `{item['path']}`, {f'line {first}' if first == last else f'lines {first} to {last}'}. {QUOTED}\n{fence}\n{item['text']}\n{fence}"
 
 
 def text(items: list[dict[str, Any]] | None) -> str:
@@ -88,7 +103,7 @@ def text(items: list[dict[str, Any]] | None) -> str:
     if not items:
         return ""
     # No double quotes: cmd.exe would take them for the end of the message.
-    listed = "\n".join(f"- `{item['path']}`{' (a folder: look in it for what you need)' if item['dir'] else ''}" for item in items)
+    listed = "\n".join(_told(item) for item in items)
     return f"\n\nThe user tagged these for this request. Read the ones your task needs, as they are now:\n{listed}"
 
 

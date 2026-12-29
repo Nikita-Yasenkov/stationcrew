@@ -197,6 +197,43 @@ class RequestTests(unittest.TestCase):
         self.wait_turns()
         self.assertEqual(self.last(), "Something else")
 
+    def test_lines_go_along_with_their_text(self) -> None:
+        code = "if a:\n    b = '```'"
+        part = {"path": self.file, "lines": (3, 4), "text": code}
+        chat = agents.send_chat(None, "Explain", files=[part, self.file, {**part, "lines": (3, 3), "text": "if a:"}, part])["id"]
+        self.wait_turns()
+        self.assertIn(f"- `{self.file}`, lines 3 to 4. {tags.QUOTED}\n````\n{code}\n````\n- `{self.file}`\n- `{self.file}`, line 3. ", self.last())
+        self.assertEqual([item.get("lines") for item in chats.read_events(chat)[0]["files"]], [[3, 4], None, [3, 3]])
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: Look")
+        self.assertIn(code, self.last())
+        agents.stop_chat(chat)
+        agents.write_state(f"master-c{chat}", {**agents.read_state(f"master-c{chat}"), "status": "idle"})
+        agents.send_chat(chat, "Go on", again=True)
+        self.wait_turns()
+        self.assertIn(code, self.last())
+        # A folder has no lines.
+        self.assertNotIn("lines", tags.check(agents.chat_folders(chats.get_chat(chat)), [{"path": self.docs, "lines": (1, 2), "text": ""}])[0])
+
+    def test_lines_reach_codex_and_cursor_with_their_line_breaks(self) -> None:
+        chat = agents.send_chat(None, "Hi")["id"]
+        self.wait_turns()
+        name, started = f"master-c{chat}", []
+        cfg = agents.load_config()
+        next(item for item in cfg["agents"] if item["name"] == name)["runtime"] = "cursor"
+        agents.save_config(cfg)
+
+        def popen(cmd: list[str], **_) -> None:
+            started.append(" ".join(cmd))
+            raise OSError("not started")
+
+        prompt = "Explain" + tags.text(tags.check([{"path": str(self.project), "name": "p", "exists": True}], [{"path": str(self.project / "a b.ts"), "lines": (1, 2), "text": "one\n  zwei_drei"}]))
+        with mock.patch.object(agents, "which_runtime", side_effect=lambda runtime: runtime), mock.patch.object(agents.subprocess, "Popen", side_effect=popen), self.assertRaisesRegex(OSError, "not started"):
+            test_chats.RUN_TURN(name, prompt)
+        self.assertNotIn("zwei_drei", started[0])
+        file = next(Path(self.root).rglob("TASK.md"))
+        self.assertIn(str(file), started[0])
+        self.assertIn("one\n  zwei_drei", file.read_text(encoding="utf-8"))
+
     def test_a_file_that_is_gone_stops_the_message(self) -> None:
         Path(self.file).unlink()
         with self.assertRaisesRegex(agents.AgentError, "no longer in this project"):

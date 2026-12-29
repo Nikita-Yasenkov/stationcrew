@@ -1,7 +1,7 @@
 // The cards for things that wait for the user: an agent's question, and work that failed.
 import { t, el, icon, iconButton, setText, agentName } from "./util.js";
 import { suggest } from "./suggest.js";
-import { tagging } from "./tags.js";
+import { tagging, sending as toSend } from "./tags.js";
 import { markdown } from "./markdown.js";
 import { silentText, signText, pageText } from "./status.js";
 import { NAMES, offerOf } from "./models.js";
@@ -36,7 +36,7 @@ export function questionCard({ who, text, options = [], asked, chat, onAnswer, p
     const tags = tagging({ field, place, get: () => files, set: (next) => { files = next; }, redraw: () => list.draw() });
     const list = suggest({ field, label: t("tag.suggest"), sources: [tags.source], onUse() {} });
     field.addEventListener("keydown", (e) => { if (!e.isComposing) list.key(e); });
-    const form = el("form", { class: "reply", onsubmit: async (e) => { e.preventDefault(); if (field.value.trim() && !sending && await tags.ready()) answer(field.value, files.map((file) => file.path)); }, onkeydown: (e) => {
+    const form = el("form", { class: "reply", onsubmit: async (e) => { e.preventDefault(); if (field.value.trim() && !sending && await tags.ready()) answer(field.value, toSend(files)); }, onkeydown: (e) => {
       if (e.defaultPrevented) return;
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();

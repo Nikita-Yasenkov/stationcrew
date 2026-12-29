@@ -1554,6 +1554,60 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((api / "other.go").read_text(encoding="utf-8"), "NEW go\n")
         self.assertEqual(self.tagged, [[str(api), str(api / "other.go")]])
 
+    async def test_tagging_from_files_and_from_the_editor(self) -> None:
+        web, api = await self.shops()
+        (api / "src" / "same.ts").write_text("".join(f"line {n}\n" for n in range(1, 9)), encoding="utf-8")
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.js("document.querySelector('.tooling [aria-label=Files]').click()")
+        # The button in the row, and the menu from the keyboard.
+        api_row = "[...document.querySelectorAll('[role=treeitem]')].find(e => e.offsetParent && e.textContent.trim() === 'api')"
+        await self.until(api_row)
+        await self.js(f"{api_row}.querySelector('.add').dispatchEvent(new MouseEvent('click', {{ bubbles: true }}))")
+        await self.until(f"{self.LABELS}.join() === 'api'")
+        self.assertEqual(await self.js(f"{api_row}.getAttribute('aria-expanded')"), "false")
+        await self.row("api")
+        go = api_row.replace("'api'", "'main.go'")
+        await self.until(go)
+        await self.js(f"{go}.focus(); {go}.dispatchEvent(new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true }}))")
+        await self.menu("Add to message")
+        self.assertEqual(await self.js(self.LABELS), ["api", "main.goapi"])
+        self.assertTrue(await self.js(f"document.activeElement === {go}"))
+        # Lines of a file outside the main folder, with changes that are not saved.
+        src = api_row.replace("'api'", "'src'")
+        await self.until(src)
+        await self.js(f"{src}.click()")
+        await self.row("same.ts")
+        await self.until(f"{self.CODE}?.innerText.includes('line 8')")
+        add = "[...document.querySelectorAll('.own button')].find(e => e.offsetParent && /^Add/.test(e.title))"
+        await self.js(f"{add}.click()")
+        self.assertEqual((await self.js(self.LABELS))[2:], ["same.tsapi/src"])
+        await self.js("[...document.querySelectorAll('.cm-content')].find(e => e.offsetParent).focus()")
+        await self.browser.press(self.tab, "Control+Home")
+        await self.type("NEW ")
+        await self.browser.press(self.tab, "ArrowDown")
+        await self.browser.press(self.tab, "Home")
+        # Down twice ends at the start of line 4, which is not meant.
+        await self.browser.press(self.tab, "Shift+ArrowDown")
+        await self.browser.press(self.tab, "Shift+ArrowDown")
+        await self.js(f"{add}.dispatchEvent(new PointerEvent('pointerenter'))")
+        self.assertEqual(await self.js(f"{add}.title"), "Add lines 2 to 3 to message")
+        await self.js(f"{add}.click(); {add}.click()")
+        self.assertEqual((await self.js(self.LABELS))[2:], ["same.tsapi/src", "same.ts:2-3api/src"])
+        await self.wait_for(lambda: ((views.load().get("1") or {}).get("tags") or [{}])[-1].get("text") == "line 2\nline 3")
+        await self.js("document.querySelector('textarea').focus()")
+        await self.type("Why?")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('dialog[open]')")
+        self.assertEqual((await self.js("document.querySelector('dialog[open] p').innerText")).count("same.ts"), 1)
+        await self.js("[...document.querySelectorAll('dialog[open] button')].find(e => e.innerText === 'Send without saving').click()")
+        await self.until("document.querySelectorAll('.me .ref').length === 4")
+        same = str(api / "src" / "same.ts")
+        self.assertEqual(self.tagged, [[str(api), str(api / "main.go"), same, {"path": same, "lines": (2, 3), "text": "line 2\nline 3"}]])
+        # The label in the sent message goes to the line.
+        await self.js("[...document.querySelectorAll('.me .ref a')].at(-1).click()")
+        await self.until(f"{self.CODE}.querySelector('.cm-at')?.innerText === 'line 2'")
+
     async def test_tagging_in_an_answer(self) -> None:
         web, api = await self.shops()
         answered: list[tuple[Any, ...]] = []

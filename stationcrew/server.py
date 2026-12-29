@@ -87,9 +87,15 @@ class CreateAgentBody(BaseModel):
     parallel: bool | None = None
 
 
+class TaggedLines(BaseModel):
+    path: str
+    lines: tuple[int, int]
+    text: str
+
+
 class SendBody(BaseModel):
     message: str = Field(min_length=1)
-    files: list[str] = []  # Full paths the user tagged.
+    files: list[str | TaggedLines] = []  # Full paths the user tagged, or lines of a file.
     again: bool = False  # Go on with the last request, with what was tagged for it.
 
 
@@ -117,7 +123,7 @@ class AgentBody(BaseModel):
     to: str = Field("", max_length=80)
     text: str = Field("", max_length=100_000)
     asked: int = 0
-    files: list[str] = []
+    files: list[str | TaggedLines] = []
 
 
 class NameBody(BaseModel):
@@ -165,6 +171,8 @@ class TagItem(BaseModel):
     path: str
     name: str
     dir: bool = False
+    lines: tuple[int, int] | None = None
+    text: str = ""
 
 
 class ViewBody(BaseModel):
@@ -297,7 +305,7 @@ def get_start() -> dict:
 
 @app.post("/api/chats")
 def post_chat(body: NewChatBody) -> dict:
-    return {"chat": agents.send_chat(None, body.message, body.project, body.models, body.group, files=body.files)}
+    return {"chat": agents.send_chat(None, body.message, body.project, body.models, body.group, files=tagged(body.files))}
 
 
 @app.get("/api/folders")
@@ -372,9 +380,13 @@ def post_view(chat_id: str, body: ViewBody) -> dict:
     return {"ok": True}
 
 
+def tagged(items: list[str | TaggedLines]) -> list[str | dict[str, Any]]:
+    return [item if isinstance(item, str) else item.model_dump() for item in items]
+
+
 @app.post("/api/chats/{chat_id}/send")
 def post_chat_message(chat_id: str, body: SendBody) -> dict:
-    return {"chat": agents.send_chat(chat_id, body.message, files=body.files, again=body.again)}
+    return {"chat": agents.send_chat(chat_id, body.message, files=tagged(body.files), again=body.again)}
 
 
 @app.post("/api/chats/{chat_id}/stop")
@@ -393,7 +405,7 @@ def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", 
         agents.swap_provider(chat_id, alias, body.to)
         return {"ok": True}
     if action == "answer":
-        agents.answer_job(chat_id, alias, body.text, body.asked, body.files)
+        agents.answer_job(chat_id, alias, body.text, body.asked, tagged(body.files))
         return {"ok": True}
     {"stop": agents.stop_job, "resume": agents.resume_job, "skip": agents.skip_job, "restart": agents.restart_agent, "wait": agents.keep_waiting}[action](chat_id, alias)
     return {"ok": True}
