@@ -54,6 +54,8 @@ def out(**e): print(json.dumps(e), flush=True)
 out(type="assistant", message={"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "npm test"}}]})
 if "no sign of life" in text or mode == "fine":
     out(type="result", result="DONE: went on" if name.startswith("master") else "Went on")
+elif mode == "asks" and not name.startswith("master"):
+    out(type="result", result="Used CSV" if "Their answer:\nCSV" in text else "ASK: Which format?\nOPTION: CSV")
 elif mode == "leaves":  # a program it started keeps the output open
     out(type="result", result="DONE: ready")
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], stdin=subprocess.DEVNULL, cwd=sys.prefix)
@@ -61,7 +63,7 @@ elif mode == "busy":
     for n in range(30):
         time.sleep(0.1); out(type="assistant", message={"content": [{"type": "text", "text": "Still at it"}]})
     out(type="result", result="DONE: slow but fine")
-elif name.startswith("master") and mode == "job":
+elif name.startswith("master") and mode in ("job", "asks"):
     out(type="result", result="DONE: ok" if "RESULT from" in text else "HANDOFF researcher\nTASK: Look")
 else:
     time.sleep(60)
@@ -193,6 +195,77 @@ class JobTests(unittest.TestCase):
             self.assertIn(part, prompt)
         self.assertEqual([event["text"] for event in chats.read_events(chat) if event["kind"] == "note"], ["You gave researcher's task to planner.", "The team goes on without researcher-3."])
 
+    def questions(self, chat: str) -> dict[str, dict]:
+        return {job["who"]: job for job in agents.chat_detail(chat)["chat"]["jobs"] if job["state"] == "asking"}
+
+    def test_two_agents_ask_while_a_third_works(self) -> None:
+        chat = self.begin(self.THREE)
+        self.assertIn("a line that starts with ASK:", agents.role_prompt(agents.require_agent(f"researcher-c{chat}"), "x"))
+        self.end(self.turn("researcher"), "I looked around.\n\n**ASK:** Which **format**?\nOPTION: CSV\nOPTION: Excel", False)
+        self.end(self.turn("researcher-2"), "Both work.\nOPTION: Fast\nOPTION: Safe", False)  # without the marker
+        asked = self.questions(chat)
+        self.assertEqual([(who, job["text"], job["options"]) for who, job in asked.items()], [("researcher", "Which **format**?", ["CSV", "Excel"]), ("researcher-2", "Both work.", ["Fast", "Safe"])])
+        self.assertEqual([item["who"] for item in agents.chat_detail(chat)["chat"]["working"]["all"]], ["researcher-3"])
+        agents.answer_job(chat, "researcher", "CSV", asked["researcher"]["asked"])
+        name, prompt = self.last()
+        self.assertEqual(name, f"researcher-c{chat}")
+        for part in ("Which **format**?", "- Excel", "Their answer:\nCSV", "Part 1"):
+            self.assertIn(part, prompt)
+        with self.assertRaises(agents.AgentError):  # a second page
+            agents.answer_job(chat, "researcher", "Excel", asked["researcher"]["asked"])
+        # It asks once more. The answer to its first question no longer counts.
+        self.end(self.turn("researcher"), "ASK: Which separator?", False)
+        with self.assertRaisesRegex(agents.AgentError, "already answered"):
+            agents.answer_job(chat, "researcher", "Excel", asked["researcher"]["asked"])
+        self.end(self.turn("researcher-3"), "Done with three", False)
+        self.settle()
+        self.assertTrue(self.turns[-1][0].startswith("researcher"), "the master waits for the answers")
+        # A restart keeps the questions.
+        agents.resume_loop()
+        self.assertEqual(set(self.questions(chat)), {"researcher", "researcher-2"})
+        # Whoever takes over knows what the user already said.
+        agents.create_agent("planner", "claude", "planner")
+        agents.give_job(chat, "researcher", "planner")
+        for part in ("Which **format**?", "CSV", "Which separator?", "Part 1"):
+            self.assertIn(part, self.last()[1])
+        self.end(self.turn("planner"), "Planned", False)
+        agents.answer_job(chat, "researcher-2", "Safe", asked["researcher-2"]["asked"])
+        self.settle()
+        self.end(self.turn("researcher-2"), "Did it safely", False)
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("master"))
+        for part in ("Planned", "Did it safely", "Done with three"):
+            self.assertIn(part, prompt)
+
+    def test_a_question_can_be_left_open(self) -> None:
+        # The team goes on without it.
+        chat = self.begin("HANDOFF researcher\nTASK: Look around")
+        self.end(self.turn("researcher"), "ASK: Where?", False)
+        agents.skip_job(chat, "researcher")
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("master"))
+        for part in ("go on without this result", "Look around", "ASK: Where?"):
+            self.assertIn(part, prompt)
+        # A message to the master is read at once, together with the question.
+        self.end(self.turn("master"), "HANDOFF researcher\nTASK: Look again", False)
+        self.settle()
+        self.end(self.turn("researcher"), "ASK: Where exactly?", False)
+        asked = self.questions(chat)["researcher"]["asked"]
+        agents.send_chat(chat, "In the garden")
+        for part in ("In the garden", "Where exactly?", "Look again"):
+            self.assertIn(part, self.last()[1])
+        self.assertEqual(self.questions(chat), {})
+        with self.assertRaises(agents.AgentError):
+            agents.answer_job(chat, "researcher", "Here", asked)
+
+    def test_what_counts_as_a_question(self) -> None:
+        find = agents.commands.find_question
+        self.assertEqual(find("Some notes\n> **ASK:** Now?\nOr later?"), "Now?\nOr later?")
+        for text in ("The master writes ASK: and the question.", "```\nASK: Now?\n```", "`ASK:` is the marker", "Task: done", "ASKED: yes"):
+            self.assertEqual(find(text), "", text)
+        with mock.patch.object(agents.commands, "ask_name", return_value=""):
+            self.assertEqual(find("ASK: Now?"), "")
+
     def test_a_message_reaches_the_master_when_everyone_left_is_stopped(self) -> None:
         chat = self.begin("HANDOFF researcher\nTASK: Look around")
         agents.stop_job(chat, "researcher")
@@ -296,6 +369,15 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.finished(chat), "ok")
         self.assertEqual([event["text"] for event in chats.read_events(chat) if event["kind"] == "result"], ["researcher was stopped.", "Went on"])
 
+    def test_an_agent_asks_and_goes_on_with_real_processes(self) -> None:
+        chat = self.hanging("asks", 60)
+        asked = self.wait(lambda: self.questions(chat))["researcher"]
+        self.assertEqual((asked["text"], asked["options"], agents.PROCS), ("Which format?", ["CSV"], {}))
+        agents.answer_job(chat, "researcher", "CSV", asked["asked"])
+        self.assertEqual(self.finished(chat), "ok")
+        self.assertEqual([(event["kind"], event["text"]) for event in chats.read_events(chat)][2:5:2], [("ask", "Which format?\n\n- CSV"), ("handoff", "Look")])
+        self.assertIn("Used CSV", [event["text"] for event in chats.read_events(chat)])
+
     def test_a_silent_master_is_restarted(self) -> None:
         chat = self.hanging("hang")
         self.assertEqual([item["who"] for item in self.wait(lambda: self.silent(chat))], ["master"])
@@ -391,6 +473,8 @@ class JobTests(unittest.TestCase):
         def answer(turn: tuple[str, str], number: int) -> tuple[str, bool]:
             failed = dice.random() < 0.15
             if not turn[0].startswith("master"):
+                if dice.random() < 0.25:
+                    return f"found-{number}.\nASK: Which?\nOPTION: A", failed
                 return f"found-{number}. {dice.choice(['', '', 'STATUS: fix_requested', 'STATUS: fix_done', 'STATUS: passed'])}", failed
             many = "\n\n".join(f"HANDOFF researcher\nTASK: Look {n}" for n in range(dice.randint(2, 4)))
             one = f"HANDOFF {dice.choice(['tester', 'implementer', 'researcher', 'nobody'])}\nTASK: Do it"
@@ -403,8 +487,10 @@ class JobTests(unittest.TestCase):
                 what = dice.random()
                 jobs = (agents.chat_loop(chat) or {}).get("jobs") or {}
                 if what < 0.30 and jobs:
-                    alias = agents.require_agent(dice.choice(list(jobs)))["alias"]
+                    picked = dice.choice(list(jobs))
+                    alias, asked = agents.require_agent(picked)["alias"], jobs[picked].get("asked") or 0
                     actions.append(dice.choice([
+                        *[(self.may_be_late, (agents.answer_job, chat, alias, f"told-{count}.", asked))] * (3 if jobs[picked]["state"] == "asking" else 1),
                         (self.may_be_late, (agents.stop_job, chat, alias)), (self.may_be_late, (agents.resume_job, chat, alias)), (self.may_be_late, (agents.skip_job, chat, alias)),
                         (self.may_be_late, (agents.give_job, chat, alias, dice.choice(["researcher", "tester", "implementer"]))),
                     ]))
@@ -428,7 +514,7 @@ class JobTests(unittest.TestCase):
             loop = agents.chat_loop(chat)
             if loop:
                 waiting = agents.waiting_names(loop)
-                stopped = [job for job in (loop["jobs"] or {}).values() if job["state"] == "stopped"]
+                stopped = [job for job in (loop["jobs"] or {}).values() if job["state"] in {"stopped", "asking"}]
                 self.assertTrue(waiting or stopped, f"nobody works on the request: {loop}")
                 for name in waiting:
                     self.assertTrue(any(who == name and agents.is_current(name, run) for who, run in self.open), f"{name} never started: {loop}")
@@ -440,6 +526,9 @@ class JobTests(unittest.TestCase):
         stops = [event["n"] for event in events if event["kind"] == "stopped"]
         results = [re.search(r"found-\d+\.", event["text"])[0] for event in events if event["kind"] == "result" and event["outcome"] in {"finished", "failed"}]
         self.assertEqual(len(results), len(set(results)))
+        for event in events:
+            if event["kind"] == "answer":  # reached the agent, exactly once as an answer
+                self.assertEqual(handed.count(f"Their answer:\n{event['text']}"), 1, event["text"])
         open_now = agents.chat_loop(chat)
         for event in events:
             mark = re.search(r"(found|say)-\d+\.", event["text"]) if event["kind"] in {"result", "user"} else None

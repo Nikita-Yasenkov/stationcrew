@@ -3,10 +3,10 @@ import { t, el, icon, iconButton, setText, agentName } from "./util.js";
 import { markdown } from "./markdown.js";
 import { silentText } from "./status.js";
 
-// onAnswer(text) returns true once the answer is sent.
-export function questionCard({ who, text, options = [], chat, onAnswer }) {
+// onAnswer(text, question) returns true once the answer is sent.
+export function questionCard({ who, text, options = [], asked, chat, onAnswer }) {
   const agent = agentName(who), row = el("div", { class: "row wrap" });
-  const card = el("section", { class: "card", "aria-label": t("ask.title", { agent }) + (chat ? `: ${chat.title}` : "") },
+  const card = el("section", { class: "card", "data-who": who, "aria-label": t("ask.title", { agent }) + (chat ? `: ${chat.title}` : "") },
     el("h3", {}, icon("message-circle-question-mark"), el("span", { class: "grow" }, t("ask.title", { agent }))),
     chat ? el("a", { class: "where", href: `#/chat/${encodeURIComponent(chat.id)}` }, chat.title) : null, markdown(text), row);
   let sending = false;
@@ -14,7 +14,7 @@ export function questionCard({ who, text, options = [], chat, onAnswer }) {
     if (sending || !value.trim()) return;
     sending = true;
     for (const part of row.querySelectorAll("button, input")) part.disabled = true;
-    if (await onAnswer(value.trim())) return;
+    if (await onAnswer(value.trim(), { who, asked })) return;
     sending = false;
     for (const part of row.querySelectorAll("button, input")) part.disabled = false;
   }

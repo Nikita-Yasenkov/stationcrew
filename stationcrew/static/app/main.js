@@ -19,7 +19,7 @@ import { openPalette } from "./palette.js";
 import { toast, toastFocus } from "./toast.js";
 import { loadEdits, sendEdits, watchDocs, unsaved } from "./docs.js";
 import { say, sayNow } from "./say.js";
-import { asking, held, needsYou, endOf, silent } from "./status.js";
+import { questions, held, needsYou, endOf, silent } from "./status.js";
 
 const $ = (id) => document.getElementById(id), root = document.documentElement;
 const wide = matchMedia("(min-width: 1000px)");
@@ -286,15 +286,18 @@ async function send(text) {
   });
 }
 // Returns true once it is sent, from the open chat or from the list of chats that need the user.
-async function answer(chat, text) {
-  const agent = agentName(chat.last_who), here = chat.id === openId();
-  const sent = await run(async () => { await api(`chats/${chat.id}/send`, { message: text }); await tick(true); });
+// question.asked is set for an agent's question. Everything else is a message to the master.
+async function answer(chat, question, text) {
+  const agent = agentName(question.who || chat.last_who), here = chat.id === openId();
+  const sent = await run(async () => {
+    try { await (question.asked ? api(`chats/${chat.id}/agents/${encodeURIComponent(question.who)}/answer`, { text, asked: question.asked }) : api(`chats/${chat.id}/send`, { message: text })); } finally { await tick(true); }
+  });
   if (sent && here) { say(t("say.sent", { agent })); log.toEnd(); }
   else if (sent) toast(t("toast.answered", { agent, chat: chat.title }));
   return sent;
 }
-async function answerHere(text) {
-  const sent = await answer(openChat(), text);
+async function answerHere(text, question = {}) {
+  const sent = await answer(openChat(), question, text);
   if (sent) box.focus(true);
   return sent;
 }
@@ -327,10 +330,10 @@ async function giveMenu(who, button, all = false, chat = openChat()) {
   const own = members.find((member) => member.alias === who)?.copy_of || who;
   const team = [...new Set([...presets().filter((agent) => !agent.master).map((agent) => agent.name), ...members.map((member) => member.alias)])].filter((name) => !["master", who, own].includes(name) && !copies.has(name));
   const working = chat.working?.all?.find((item) => item.who === who);
-  const others = chat.working?.all?.some((item) => item.who !== who) || chat.jobs?.some((item) => item.who !== who && item.state === "stopped");
+  const others = chat.working?.all?.some((item) => item.who !== who) || chat.jobs?.some((item) => item.who !== who && ["stopped", "asking"].includes(item.state));
   const alone = new Set(others ? presets().filter((agent) => agent.parallel === false).map((agent) => agent.name) : []);
   openMenu(button, [
-    ...(all ? [...(working?.silent ? [{ icon: "activity", label: t("job.wait"), run: () => act(who, "wait", chat) }] : []), ...(job?.state === "stopped" ? [{ icon: "arrow-right", label: t("job.skip"), run: () => act(who, "skip", chat) }] : []), { icon: "scroll-text", label: t("fail.open"), run: () => openRun(who) }] : []),
+    ...(all ? [...(working?.silent ? [{ icon: "activity", label: t("job.wait"), run: () => act(who, "wait", chat) }] : []), ...(["stopped", "asking"].includes(job?.state) ? [{ icon: "arrow-right", label: t("job.skip"), run: () => act(who, "skip", chat) }] : []), { icon: "scroll-text", label: t("fail.open"), run: () => openRun(who) }] : []),
     ...(who === "master" ? [] : [...(all ? ["-"] : []), { head: t("fail.give") }, ...(team.length ? team.map((name) => ({ icon: "bot", label: agentName(name), off: alone.has(name), title: alone.has(name) ? t("job.alone") : null, run: () => act(who, "give", chat, { to: name }) })) : [{ icon: "bot", label: t("crew.none"), off: true, run() {} }])]),
   ], t(all ? "crew.more" : "fail.give", { agent: agentName(who) }));
 }
@@ -368,7 +371,7 @@ function build() {
   down = downScreen({ onTry: () => tick(true) });
   log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu });
   docked = dock({ onAnswer: answerHere, onOpen: toChat });
-  work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onAct: act, onGive: giveMenu, onFile: (path) => work.openFile(path) });
+  work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onAct: act, onGive: giveMenu, onQuestion: (who) => { if (isDocked() || !wide.matches) toChat(); log.focusCard(who); }, onFile: (path) => work.openFile(path) });
   manage = manageArea({ onChange: () => {
     const left = !manage.area() && manage.node.contains(document.activeElement);
     if (!manage.area()) side = work.has() ? sideBefore : "chat";
@@ -432,10 +435,14 @@ function announce() {
     const old = before.get(chat.id) || { count: 0, updated: "" }, here = talk?.chat.id === chat.id;
     for (const agent of silent(chat)) if (!old.silent?.includes(agent.who)) sayNow(t("say.silent", { agent: agentName(agent.who), chat: chat.title }));
     if (chat.count <= old.count) continue;
+    // The list has every open question, and only the latest message.
+    const asks = here ? [] : questions(chat).filter((question) => question.asked > old.count);
+    for (const question of asks) sayNow(t("say.ask", { agent: agentName(question.who), chat: chat.title, question: plain(question.text) }));
     // The open chat has every event. For the others, the list has the latest one.
     const news = here ? talk.events.filter((e) => e.n > old.count) : chat.updated === old.updated ? []
       : [{ kind: chat.last_kind, who: chat.last_who, text: chat.last_text, outcome: chat.last_outcome }];
     for (const e of news) {
+      if (e.kind === "ask" && asks.some((question) => question.who === e.who)) continue;
       const agent = agentName(e.who), values = { agent, chat: chat.title };
       const failed = (e.kind === "result" || e.kind === "stopped") && endOf(e.kind, e.outcome, e.text) === "fail";
       if (failed) sayNow(t("say.fail", { ...values, reason: plain(e.text) }));

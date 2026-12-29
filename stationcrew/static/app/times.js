@@ -8,24 +8,34 @@ const seconds = (from, to) => Math.max(0, (new Date(to) - new Date(from)) / 1000
 export function turnsOf(events, working) {
   const turns = new Map();
   let parts = null, who = "", at = "", group = null;
-  // Once an agent is stopped, the time until it goes on is nobody's.
-  const after = (e) => ["stopped", "interrupted"].includes(e.outcome) ? "" : "master";
+  // While an agent waits for the user, the time is nobody's.
+  const held = new Set(), after = () => held.size ? "" : "master";
+  const go = (e) => { if (!held.size && !group && !who) { who = "master"; at = e.at; } };
   const close = (to) => { if (who && !group && seconds(at, to) >= 1) parts.push({ who, from: at, to }); at = to; };
   const endGroup = (to, lost) => { for (const lane of group.lanes) if (!lane.to) Object.assign(lane, { to, lost }); group.to = to; group = null; };
-  for (const e of events) {
+  for (const event of events) {
+    const asks = event.kind === "ask" && event.who !== "master", e = asks ? { ...event, kind: "result" } : event;
+    if (asks || ["stopped", "interrupted"].includes(e.outcome) && e.kind === "result") held.add(e.who);
+    if (e.kind === "handoff") held.delete(e.who);
+    if (e.kind === "user") held.clear();
+    if (e.left) held.delete(e.left);
     // A message sent while agents work doesn't start a new turn.
-    if (e.kind === "user") { if (!parts) { parts = []; who = "master"; at = e.at; group = null; } }
-    else if (!parts || e.kind === "note") continue;
+    if (e.kind === "user") { if (!parts) { parts = []; who = "master"; at = e.at; group = null; } else go(e); }
+    else if (!parts || e.kind === "answer") continue;
+    else if (e.kind === "note") { if (e.left) go(e); }
     else if (e.kind === "handoff" && e.again && group) { group.size++; group.lanes.push({ who: e.who, from: e.at, to: null }); }
     else if (e.kind === "handoff" && e.batch) {
       if (!group) { close(e.at); parts.push(group = { lanes: [], size: e.batch, from: e.at, to: null }); }
       group.lanes.push({ who: e.who, from: e.at, to: null });
+    } else if (e.kind === "handoff" && e.again && who && who !== "master") {
+      // A second agent goes on while the first one still works.
+      parts.push(group = { lanes: [{ who, from: at, to: null }, { who: e.who, from: e.at, to: null }], size: 2, from: at, to: null });
     } else if (e.kind === "result" && group) {
       const lane = group.lanes.find((item) => item.who === e.who && !item.to);
       if (lane) Object.assign(lane, { to: e.at, lost: e.outcome === "interrupted" });
-      if (group.lanes.length === group.size && group.lanes.every((item) => item.to)) { endGroup(e.at, false); who = after(e); at = e.at; }
+      if (group.lanes.length === group.size && group.lanes.every((item) => item.to)) { endGroup(e.at, false); who = after(); at = e.at; }
     } else if (e.kind === "handoff") { close(e.at); who = e.who; }
-    else if (e.kind === "result") { close(e.at); if (e.outcome === "interrupted" && parts.length) parts.at(-1).lost = true; who = after(e); }
+    else if (e.kind === "result") { close(e.at); if (e.outcome === "interrupted" && parts.length) parts.at(-1).lost = true; who = after(); }
     else {
       // When stationcrew was closed in the middle of a turn, nobody knows when the work really ended.
       const lost = e.kind === "stopped" && /controller restarted/i.test(e.text);

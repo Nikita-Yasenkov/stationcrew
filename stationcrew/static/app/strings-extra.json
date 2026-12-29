@@ -74,6 +74,7 @@
   "file.outside": "That folder is outside this project.",
   "file.since": "This file changed since you last looked",
   "job.alone": "Can’t work at the same time as others",
+  "job.answer": "Answer",
   "job.files": "Files it edited: {files}. Commands it ran may have changed others.",
   "job.given": "{other} has {agent}’s task now",
   "job.goOn": "Go on from where you stopped.",

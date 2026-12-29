@@ -2,7 +2,7 @@
 import { t, el, icon, setText, setAttr, arrange, keys } from "./util.js";
 import { openPanel, closeMenu } from "./menu.js";
 import { questionCard, failureCard, jobCard, silentCard } from "./cards.js";
-import { asking, held, needsYou, silent } from "./status.js";
+import { questions, held, needsYou, silent } from "./status.js";
 
 export function needsButton({ onAnswer, onDone, onAct, onGive }) {
   const count = el("span"), quiet = icon("bell"), loud = icon("message-circle-question-mark");
@@ -16,28 +16,23 @@ export function needsButton({ onAnswer, onDone, onAct, onGive }) {
     if (panel?.isConnected && !waiting.length) { closeMenu(false); onDone(); }
     return true;
   };
-  function cardFor(chat) {
-    const [quiet] = silent(chat);
-    if (quiet) {
-      const id = `${chat.id} ${chat.title} ${quiet.who} ${quiet.doing}`;
-      if (!cards.has(id)) cards.set(id, silentCard({ ...quiet, chat, onAct: deal(chat), onGive: (who, button) => onGive(who, button, false, chat) }));
-      cards.get(id).draw(quiet);
-      return cards.get(id);
-    }
-    const ask = asking(chat), text = ask ? chat.question?.text || chat.last_text : chat.last_text;
-    const key = `${chat.id} ${chat.count} ${chat.title} ${chat.jobs?.length || 0}`;
-    if (!cards.has(key)) cards.set(key, ask
-      ? questionCard({ who: chat.last_who, text, options: chat.question?.options, chat, onAnswer: async (answer) => {
-        if (!await onAnswer(chat, answer)) return false;
+  // One card for each question and each agent that waits. A failed chat has one card.
+  function cardsFor(chat) {
+    const kept = (key, make) => { const id = `${chat.id} ${chat.title} ${key}`; if (!cards.has(id)) cards.set(id, make()); return cards.get(id); };
+    const give = (who, button) => onGive(who, button, false, chat);
+    const found = [
+      ...questions(chat).map((question) => kept(`ask ${question.asked || chat.count}`, () => questionCard({ ...question, chat, onAnswer: async (answer) => {
+        if (!await onAnswer(chat, question, answer)) return false;
         const next = panel?.isConnected && panel.querySelector(".card button:not(:disabled), .card a.tb");
         if (next) next.focus(); else { closeMenu(false); onDone(); }
         return true;
-      } })
-      : held(chat) ? jobCard({ ...chat.jobs[0], text: "", chat, onAct: deal(chat), onGive: (who, button) => onGive(who, button, false, chat) })
-      : failureCard({ text, chat }));
-    return cards.get(key);
+      } }))),
+      ...silent(chat).map((agent) => { const card = kept(`silent ${agent.who} ${agent.doing}`, () => silentCard({ ...agent, chat, onAct: deal(chat), onGive: give })); card.draw(agent); return card; }),
+      ...(held(chat) ? chat.jobs.filter((job) => job.restarted) : []).map((job) => kept(`job ${job.who} ${chat.count}`, () => jobCard({ ...job, text: "", chat, onAct: deal(chat), onGive: give }))),
+    ];
+    return found.length ? found : [kept(`fail ${chat.count}`, () => failureCard({ text: chat.last_text, chat }))];
   }
-  const fill = () => arrange(panel, waiting.length ? waiting.map(cardFor) : [none]);
+  const fill = () => arrange(panel, waiting.length ? waiting.flatMap(cardsFor) : [none]);
   function open() {
     cards = new Map();
     panel = el("div", { class: "pop needs", role: "dialog", "aria-label": button.getAttribute("aria-label"), tabindex: -1 });

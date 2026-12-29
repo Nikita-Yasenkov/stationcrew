@@ -881,6 +881,78 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("[...document.querySelectorAll('.runs li')].at(-1).innerText.includes('Planner')")
         self.assertEqual(self.acted, [("stop", "1", "tester"), ("resume", "1", "tester"), ("stop", "1", "tester"), ("give", "1", "tester", "planner")])
 
+    async def test_agents_ask_while_another_works(self) -> None:
+        self.agents_can()
+        def answered(number: str, alias: str, text: str, asked: int) -> None:
+            if self.send_error:
+                raise agents.AgentError(self.send_error)
+            self.acted.append(("answer", number, alias, text, asked))
+            with chats.LOCK:
+                self.jobs[number] = [job for job in self.jobs[number] if job["who"] != alias]
+                chats.append_event(number, "answer", "you", text, to=alias)
+                chats.append_event(number, "handoff", alias, "Go on", again=True)
+                self.working[number]["all"].append({"who": alias, "since": datetime.now(timezone.utc).isoformat(), "note": ""})
+        patch = mock.patch.object(agents, "answer_job", side_effect=answered)
+        patch.start()
+        self.addCleanup(patch.stop)
+        batch = {"batch": 3}
+        self.write("1", [("user", "you", "Go"), ("handoff", "tester", "Test", batch), ("handoff", "researcher", "Look", batch), ("handoff", "planner", "Plan", batch)])
+        for who in ("tester", "researcher", "planner"):
+            self.member("1", who)
+        await self.open("5")
+        def ask(who: str, text: str, *options: str) -> None:
+            with chats.LOCK:
+                n = chats.append_event("1", "ask", who, text, question=text, options=list(options))["n"]
+                self.jobs["1"] = [*self.jobs.get("1", []), {"who": who, "state": "asking", "restarted": False, "text": text, "options": list(options), "asked": n}]
+                self.working["1"]["all"] = [item for item in self.working["1"]["all"] if item["who"] != who]
+        self.working["1"]["all"].append({**self.working["1"]["all"][0], "who": "planner"})
+        with chats.LOCK:
+            ask("tester", "Which **browser**?", "Chrome", "Firefox")
+            ask("researcher", "How deep?")
+        # Both are said and shown, with another chat open.
+        await self.until("(e => e.includes('Tester asks in CSV export: Which browser?') && e.includes('Researcher asks in CSV export: How deep?'))(document.querySelector('[role=alert].sr').textContent)")
+        row = "document.querySelector('.cr a[href=\"#/chat/1\"]')"
+        self.assertEqual(await self.js(f"[{row}.querySelector('.st').getAttribute('aria-label'), {row}.querySelector('.now').innerText]"), ["Needs you", "Tester: Which browser?"])
+        # Answered from there, with only the keyboard.
+        await self.js("document.querySelector('.att').focus()")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.activeElement.closest('.needs .card')")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.needs .card h3')].map(e => e.innerText)"), ["Tester asks", "Researcher asks", "Master asks"])
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelectorAll('.needs .card').length === 2 && document.activeElement.closest('.needs .card')")
+        self.assertEqual([item[:4] for item in self.acted], [("answer", "1", "tester", "Chrome")])
+        await self.browser.press(self.tab, "Escape")
+        # In the chat, the open question stays at the end, and the answered one is part of the conversation.
+        await self.open("1")
+        await self.until("document.querySelectorAll('.log .card').length === 1")
+        self.assertIn("You told Tester: Chrome", await self.js("document.querySelector('.log').innerText"))
+        self.assertEqual(await self.js("[...document.querySelectorAll('.runs .st')].map(e => e.getAttribute('aria-label'))"), ["Finished", "Needs you", "Working", "Working"])
+        self.assertTrue(await self.js("!!(document.querySelector('.log .card').compareDocumentPosition([...document.querySelectorAll('.runs')].at(-1)) & 2)"))
+        # The crew leads to the question.
+        await self.js("document.querySelector('[aria-label=Crew]').click()")
+        await self.until("document.querySelector('.li [aria-label=\"Answer: Researcher\"]:not([hidden])')")
+        self.assertIn("How deep?", await self.js("document.querySelector('.li [aria-label=\"Answer: Researcher\"]').closest('.li').innerText"))
+        await self.js("document.querySelector('.li [aria-label=\"Answer: Researcher\"]').click()")
+        await self.until("document.activeElement.closest('.log .card')")
+        # What is typed survives a refusal and news from the others.
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.activeElement.matches('.log .card input')")
+        await self.type("Two levels")
+        chats.append_event("1", "note", "controller", "Something else happened.")
+        await self.until("document.querySelector('.log').innerText.includes('Something else')")
+        self.assertEqual(await self.js("document.activeElement.value"), "Two levels")
+        self.send_error = "This question was already answered."
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.body.innerText.includes('already answered')")
+        self.send_error = ""
+        await self.until("!document.querySelector('.log .card input').disabled")
+        self.assertEqual(await self.js("document.querySelector('.log .card input').value"), "Two levels")
+        await self.js("document.querySelector('.log .card input').focus()")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("!document.querySelector('.log .card')")
+        self.assertEqual([item[:4] for item in self.acted][1:], [("answer", "1", "researcher", "Two levels")])
+        self.assertFalse(await self.js("document.documentElement.scrollWidth > innerWidth"))
+
     async def test_an_agent_without_a_sign_of_life(self) -> None:
         self.agents_can()
         for name, action in (("keep_waiting", "wait"), ("restart_agent", "restart")):

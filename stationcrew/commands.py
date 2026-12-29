@@ -240,6 +240,22 @@ def enabled_commands() -> list[dict[str, Any]]:
     return [item for item in load_commands() if item.get("enabled")]
 
 
+def ask_name() -> str:
+    """What the command for asking the user is called, or nothing if it is switched off."""
+    return next((item["name"] for item in enabled_commands() if item["action"] == "ask"), "")
+
+
+def find_question(text: str) -> str:
+    """The question in an agent's answer: everything after the first line that starts with ASK:, outside code blocks."""
+    name, in_code, lines = ask_name(), False, (text or "").splitlines()
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+        elif name and not in_code and (match := re.match(rf"^[\s*_#>]*{name}[*_]*:[*_]*[ \t]*(.*)$", line)):
+            return "\n".join([match[1], *lines[index + 1 :]]).strip()
+    return ""
+
+
 def command_names() -> str:
     names = [item["name"] for item in enabled_commands()]
     return ", ".join(names) if names else "none"

@@ -94,8 +94,10 @@ class ModelBody(BaseModel):
     effort: str = ""
 
 
-class GiveBody(BaseModel):
+class AgentBody(BaseModel):
     to: str = Field("", max_length=80)
+    text: str = Field("", max_length=100_000)
+    asked: int = 0
 
 
 class FolderBody(BaseModel):
@@ -325,11 +327,14 @@ def post_chat_stop(chat_id: str) -> dict:
 
 
 @app.post("/api/chats/{chat_id}/agents/{alias}/{action}")
-def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip", "restart", "wait"], body: GiveBody) -> dict:
+def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip", "restart", "wait", "answer"], body: AgentBody) -> dict:
     """Decide about one agent of the running request."""
     chats.get_chat(chat_id)
     if action == "give":
         return {"to": agents.give_job(chat_id, alias, body.to)}
+    if action == "answer":
+        agents.answer_job(chat_id, alias, body.text, body.asked)
+        return {"ok": True}
     {"stop": agents.stop_job, "resume": agents.resume_job, "skip": agents.skip_job, "restart": agents.restart_agent, "wait": agents.keep_waiting}[action](chat_id, alias)
     return {"ok": True}
 

@@ -1,5 +1,5 @@
 // What a chat or an agent run is doing, and how that is shown.
-import { t, icon, setAttr, agentName } from "./util.js";
+import { t, icon, setAttr, agentName, plain } from "./util.js";
 
 const ICONS = {
   run: "loader-circle", ask: "message-circle-question-mark", fail: "triangle-alert",
@@ -21,18 +21,22 @@ export function endOf(kind, outcome, text = "") {
 }
 
 // Questions in imported history were settled long ago.
-export const asking = (chat) => !chat.working && chat.last_kind === "ask" && chat.count > (chat.imported_count || 0);
-// A request whose agents are all stopped. After a restart that is news to the user, and they have to decide.
+const asking = (chat) => !chat.working && !chat.jobs?.length && chat.last_kind === "ask" && chat.count > (chat.imported_count || 0);
+// Every open question: the master's, which ends its request, or those of agents, which have the number of their message.
+export const questions = (chat) => asking(chat) ? [{ who: chat.last_who, text: chat.question?.text || chat.last_text, options: chat.question?.options }]
+  : (chat.jobs || []).filter((job) => job.state === "asking");
+export const questionText = (question) => `${agentName(question.who)}: ${plain(question.text)}`;
+// A request whose agents all wait for the user. After a restart that is news to the user, and they have to decide.
 export const held = (chat) => !chat.working && !!chat.jobs?.length;
 const cutOff = (chat) => held(chat) && chat.jobs.some((job) => job.restarted);
 // Agents that have shown no sign of life for a long time. They may hang.
 export const silent = (chat) => (chat.working?.all || []).filter((agent) => agent.silent);
 export const silentText = (agent) => t("job.silent", { agent: agentName(agent.who), n: Math.floor(agent.silent / 60) });
 // A failure stops counting once its chat was opened. A question counts until it is answered.
-export const needsYou = (chat) => !chat.archived && (asking(chat) || silent(chat).length > 0 || cutOff(chat) || (chat.unread > 0 && chatStatus(chat) === "fail"));
+export const needsYou = (chat) => !chat.archived && (questions(chat).length > 0 || silent(chat).length > 0 || cutOff(chat) || (chat.unread > 0 && chatStatus(chat) === "fail"));
 export function chatStatus(chat) {
-  if (chat.working) return silent(chat).length ? "ask" : "run";
-  if (asking(chat)) return "ask";
+  if (questions(chat).length || silent(chat).length) return "ask";
+  if (chat.working) return "run";
   if (held(chat)) return "stop";
   if (chat.last_kind === "stopped") return endOf("stopped", chat.last_outcome, chat.last_text);
   return chat.unread ? "ok" : "idle";

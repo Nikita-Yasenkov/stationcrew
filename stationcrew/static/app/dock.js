@@ -1,7 +1,7 @@
 // While work has the full width, the chat is one line above the message box: the open question, or what is going on.
 import { t, el, icon, setText, agentName, plain } from "./util.js";
 import { questionCard } from "./cards.js";
-import { showStatus, chatStatus, asking, held, silent, silentText } from "./status.js";
+import { showStatus, chatStatus, questions, held, silent, silentText } from "./status.js";
 
 export function dock({ onAnswer, onOpen }) {
   const status = el("span", { class: "st", role: "img" }), text = el("span", { class: "el grow" });
@@ -16,10 +16,10 @@ export function dock({ onAnswer, onOpen }) {
       if (!shown) return;
       line.hidden = !chat;   // a new chat has nothing to say yet
       if (!chat) { key = ""; card = null; node.replaceChildren(line); return; }
-      const next = asking(chat) ? `${chat.id} ${chat.count}` : "";
+      const [question] = questions(chat), next = question ? `${chat.id} ${question.asked || chat.count}` : "";
       if (next !== key) {
         key = next;
-        card = next ? questionCard({ who: chat.last_who, text: chat.question?.text || chat.last_text, options: chat.question?.options, onAnswer }) : null;
+        card = next ? questionCard({ ...question, onAnswer }) : null;
         node.replaceChildren(card || line);
       }
       showStatus(status, chatStatus(chat));
