@@ -156,6 +156,12 @@ PAGES = {
     "/two": "<title>Two</title><p>Second page</p><button>Only here</button>",
     "/frame": "<button onclick=\"this.textContent='Frame clicked'\">In frame</button>",
     "/covered": "<button>Under</button><div style='position:fixed;inset:0;background:#fff'>Cookie banner</div>",
+    "/pop": """<title>Shop login</title><button onclick="window.open('/signin')">Sign in</button><p id="who">Signed out</p>
+      <script>onmessage = (e) => { who.textContent = e.data }</script>""",
+    "/flood": "<title>Flood</title><button onclick=\"for (let i = 0; i < 25; i++) window.open('/two')\">Go</button>",
+    "/signin": """<title>Provider</title><button onclick="opener.postMessage('Signed in as Sam'); window.close()">Yes, it is me</button>""",
+    "/count": """<title>Count</title><button style="position:absolute;left:0;top:0;width:400px;height:300px" onmousedown="down.textContent=++window.d||(window.d=1)" onclick="n.textContent=++window.c||(window.c=1)">More</button>
+      <p style="margin-top:320px">clicks <b id="n">0</b> downs <b id="down">0</b></p>""",
     "/long": "<p>" + "word " * 8000 + "</p><p>The end</p>",
 }
 
@@ -274,7 +280,7 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
 
         await self.browser.user_action(viewer, {"do": "pick", "who": "tester"})
         await self.browser.update_casts()
-        tab = self.browser.shown(viewer)
+        tab = self.browser.seen(viewer)
         for _ in range(50):
             if tab.frame:
                 break
@@ -296,6 +302,184 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         await release
         self.assertIn('button "yes"', await self.use("snapshot"))
 
+    async def test_an_agent_works_in_several_tabs(self) -> None:
+        first = await self.use("open", url=f"{self.site}/count")
+        self.assertIn("Tab: 1\n", first)
+        second = await self.use("open", url=f"{self.site}/count", new_tab=True)
+        self.assertIn("Tab: 2 (you have 2 tabs", second)
+        # The same address twice: a ref from one tab is refused in the other, and nothing is clicked.
+        self.assertIn("is in tab 1, but your current tab is 2", await self.use("click", fails=True, ref=self.ref(first, "More")))
+        self.assertIn("clicks 1", await self.use("click", ref=self.ref(second, "More")))
+        self.assertIn("clicks 0", await self.use("switch", tab=1))
+        self.assertIn("clicks 1", await self.use("click", ref=self.ref(first, "More")))
+        await self.use("open", url=f"{self.site}/two", new_tab=True)
+        tabs = await self.use("tabs")
+        self.assertIn('Tab 1: "Count"', tabs)
+        self.assertIn('Tab 3 (current): "Two"', tabs)
+        self.assertIn("no tab 9", await self.use("close", fails=True, tab=9))
+        # Closing another tab leaves the current one alone. Closing the current one goes to one the agent has to look at first.
+        self.assertNotIn("You are now in", await self.use("close", tab=2))
+        self.assertIn("You are now in tab 1", await self.use("close"))
+        for tool, args in (("press", {"key": "Enter"}), ("click", {"x": 5, "y": 5})):
+            self.assertIn("not read it since it changed", await self.use(tool, fails=True, **args))
+        self.assertIn("clicks 1", await self.use("snapshot"))
+        await self.use("click", x=5, y=5)
+        # Two calls at the same time stay in order.
+        await asyncio.gather(self.use("snapshot"), self.use("tabs"), self.use("screenshot"))
+        self.assertIn("no tabs open", await self.use("close"))
+        self.assertIn("browser_open", await self.use("snapshot", fails=True))
+        self.assertIn("Tab: 4", await self.use("open", url=f"{self.site}/two"))  # Numbers are not used twice.
+
+    async def test_a_sign_in_window_leads_back(self) -> None:
+        page = await self.use("open", url=f"{self.site}/pop")
+        self.assertIn("Tab: 2", await self.read_until("Yes, it is me", await self.use("click", ref=self.ref(page, "Sign in"))))
+        window = await self.use("snapshot")
+        # The tab below still works while the window is open.
+        self.assertIn("Signed out", await self.use("switch", tab=1))
+        await self.use("screenshot")
+        await self.use("switch", tab=2)
+        after = await self.read_until("Signed in as Sam", await self.use("click", ref=self.ref(window, "Yes, it is me")))
+        self.assertIn("Tab: 1\n", after)
+        self.assertEqual(len(self.browser.spaces[("1", "tester")].pages), 1)
+
+    async def test_a_page_that_floods_windows_is_stopped(self) -> None:
+        page = await self.use("open", url=f"{self.site}/flood")
+        said = await self.use("click", ref=self.ref(page, "Go"))
+        await asyncio.sleep(2)
+        said += await self.use("snapshot")
+        self.assertLessEqual(len(self.browser.spaces[("1", "tester")].pages), browser.POPUPS + 1)
+        targets = (await self.browser.cdp.send("Target.getTargets"))["targetInfos"]
+        self.assertLessEqual(sum(item["url"].endswith("/two") for item in targets), browser.POPUPS)
+
+    async def read_until(self, text: str, page: str) -> str:
+        for _ in range(40):
+            if text in page:
+                return page
+            await asyncio.sleep(0.1)
+            page = await self.use("snapshot")
+        self.fail(f"never showed {text}: {page}")
+
+    async def test_taking_over_in_the_middle_of_a_click(self) -> None:
+        viewer = browser.Viewer("1")
+        self.browser.viewers.add(viewer)
+        page = await self.use("open", url=f"{self.site}/count")
+        tab = self.browser.seen(viewer)
+        counts = "document.querySelector('p').innerText"
+        real, sent = self.browser.mouse, []
+
+        async def slow(where, kind, x, y, **more):
+            sent.append(kind)
+            await real(where, kind, x, y, **more)
+            if kind == at:
+                began.set()
+                await asyncio.sleep(0.3)
+
+        for at, clicked in (("none", 0), ("mouseMoved", 0), ("mousePressed", 1)):
+            sent.clear()
+            began = asyncio.Event()
+            with mock.patch.object(self.browser, "mouse", slow):
+                click = asyncio.create_task(self.use("click", fails=True, ref=self.ref(page, "More")))
+                # "none": while the pointer is still on its way.
+                await (asyncio.sleep(0.15) if at == "none" else began.wait())
+                await self.browser.user_action(viewer, {"do": "take"})
+                self.assertIn("The user took over tab 1 while you used it", await click)
+                await asyncio.sleep(0.6)
+            # A press that had begun is let go, so the page isn't left with a button held down. Nothing else gets there.
+            self.assertEqual(sent.count("mousePressed"), sent.count("mouseReleased"), at)
+            self.assertEqual(await self.browser._evaluate(tab, counts), f"clicks {clicked} downs {clicked}", at)
+            await self.browser.user_action(viewer, {"do": "hand"})
+            page = await self.use("snapshot")
+            self.assertIn("The user handed tab 1 back", page)
+
+    async def test_nothing_reaches_a_page_the_user_has(self) -> None:
+        viewer = browser.Viewer("1")
+        self.browser.viewers.add(viewer)
+        page = await self.use("open", url=self.site)
+        tab = self.browser.seen(viewer)
+        await self.browser.user_action(viewer, {"do": "take"})
+        await self.browser._evaluate(tab, "document.title = 'My secret account'")
+        await asyncio.sleep(0.3)
+        ref = self.ref(page, "Email")
+        calls = [("snapshot", {}), ("screenshot", {}), ("console", {}), ("click", {"ref": ref}), ("type", {"ref": ref, "text": "x"}), ("press", {"key": "a"}), ("scroll", {}), ("hover", {"ref": ref}),
+                 ("back", {}), ("wait", {"seconds": 1}), ("open", {"url": f"{self.site}/two"}), ("close", {}), ("close", {"tab": 1}), ("switch", {"tab": 1}), ("select", {"ref": ref, "option": "x"}), ("dialog", {"accept": True})]
+        self.assertEqual({name for name, _ in calls} | {"tabs"}, {tool["name"].removeprefix("browser_") for tool in browser.TOOLS}, "a new tool needs a line here")
+        real = self.browser.cdp.send
+        with mock.patch.object(browser, "HOLD_SECONDS", 0.2), mock.patch.object(self.browser.cdp, "send", side_effect=real) as sent:
+            for name, args in calls:
+                said = await self.use(name, fails=True, **args)
+                self.assertIn("The user is using tab 1", said, name)
+                self.assertNotIn("secret", said, name)
+            self.assertFalse([call for call in sent.call_args_list if not call.args[0].endswith("ScreencastFrameAck") and not call.args[0].endswith("screencastFrameAck")])
+        said = await self.use("tabs")
+        self.assertIn("Tab 1 (current): the user has taken it over", said)
+        self.assertNotIn("secret", said)
+        self.assertTrue(self.browser.state(viewer)["wanted"])
+        # The pane is closed or shows another tab: then the chat says that the agent waits.
+        self.assertEqual(self.browser.waiting("1"), [])
+        self.browser.viewers.clear()
+        self.assertEqual(self.browser.waiting("1"), ["tester"])
+        self.browser.viewers.add(viewer)
+        # The agent can work in another tab, and the user goes on looking at theirs.
+        self.assertIn("Second page", await self.use("open", url=f"{self.site}/two", new_tab=True))
+        self.assertIs(self.browser.seen(viewer), tab)
+        self.assertFalse(self.browser.state(viewer)["wanted"])
+        # It never lands in the user's tab by closing its own.
+        self.assertIn("You are now in tab 1", await self.use("close"))
+        # A call that waits goes on as soon as the page is handed back.
+        waits = asyncio.create_task(self.use("snapshot"))
+        await asyncio.sleep(0.3)
+        self.assertFalse(waits.done())
+        await self.browser.user_action(viewer, {"do": "hand"})
+        self.assertIn("# Shop", await asyncio.wait_for(waits, 5))
+
+    async def test_the_user_and_the_agent_look_at_different_tabs(self) -> None:
+        viewer = browser.Viewer("1")
+        self.browser.viewers.add(viewer)
+        page = await self.use("open", url=f"{self.site}/count")
+        space = self.browser.spaces[("1", "tester")]
+        mine = space.current
+        await self.browser.user_action(viewer, {"do": "open", "url": f"{self.site}/two", "fresh": True, "take": True})
+        other = self.browser.seen(viewer)
+        self.assertEqual((other.number, other.held, space.current), (2, True, mine))
+        self.assertIn("clicks 1", await self.use("click", ref=self.ref(page, "More")))
+        state = self.browser.state(viewer)
+        self.assertEqual((state["title"], state["spot"], [tab["current"] for tab in state["pages"]]), ("Two", None, [True, False]))
+        # What the user does names the tab they saw, wherever the pane went meanwhile.
+        await self.browser.user_action(viewer, {"do": "pick", "page": mine.target})
+        self.assertIsNone(viewer.page)  # Follows the agent again.
+        await self.browser.user_action(viewer, {"do": "close", "page": other.target})
+        self.assertEqual(space.pages, [mine])
+        await self.browser.user_action(viewer, {"do": "reload", "page": other.target})  # Gone: nothing happens.
+        # The user closes the tab the agent is waiting in.
+        waits = asyncio.create_task(self.use("wait", fails=True, text="never", seconds=20))
+        await asyncio.sleep(0.4)
+        await self.browser.user_action(viewer, {"do": "close"})
+        self.assertIn("The user closed tab 1", await asyncio.wait_for(waits, 5))
+
+    async def test_an_agent_does_not_read_what_the_user_is_typing(self) -> None:
+        viewer = browser.Viewer("1")
+        self.browser.viewers.add(viewer)
+        await self.browser.user_action(viewer, {"do": "open", "url": self.site})
+        await self.browser.user_action(viewer, {"do": "text", "text": "hi"})
+        with mock.patch.object(browser, "TYPING_SECONDS", 1.0):
+            began = asyncio.get_running_loop().time()
+            self.assertIn("# Shop", await self.use("snapshot"))
+        self.assertGreater(asyncio.get_running_loop().time() - began, 0.8)
+        self.assertEqual(viewer.picked, "")
+        self.assertEqual(self.browser.state(viewer)["who"], "tester")
+
+    async def test_tabs_nobody_uses_are_closed_and_the_agent_hears_it(self) -> None:
+        await self.use("open", url=self.site)
+        await self.use("open", url=f"{self.site}/two", new_tab=True)
+        space = self.browser.spaces[("1", "tester")]
+        for page in space.pages:
+            page.used -= browser.IDLE_SECONDS + 1
+        self.browser.take(space.pages[1])  # The user has this one, so it stays.
+        await self.browser.close_idle()
+        self.assertEqual([page.number for page in space.pages], [2])
+        self.browser.hand(space.pages[0])
+        self.assertIn("Tab 1 was closed, because nobody used it for 30 minutes", await self.use("snapshot"))
+
     async def test_pages_and_popups_do_not_say_headless(self) -> None:
         Site.agents.clear()
         page = await self.use("open", url=self.site)
@@ -305,7 +489,7 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         for sent in Site.agents:
             self.assertIn("Chrome/", sent)
             self.assertNotIn("Headless", sent)
-        for page in self.browser.tabs[("1", "tester")].pages:
+        for page in self.browser.spaces[("1", "tester")].pages:
             seen = await self.browser.cdp.send("Runtime.evaluate", {"expression": "navigator.userAgent", "returnByValue": True}, page.session)
             self.assertNotIn("Headless", seen["result"]["value"])
 

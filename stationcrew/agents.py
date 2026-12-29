@@ -1613,7 +1613,9 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
         protocol += (
             " You have a web browser that the user watches live: the browser_ tools of the stationcrew-browser MCP server. "
             "Use it, and not another browser, to open pages and to check web apps you work on. "
-            "If a page needs the user, such as to sign in, ask them to do it in the Browser panel."
+            "You can keep several tabs open; close those you no longer need. "
+            "If a page needs the user, such as to sign in, ask them to do it in the Browser panel. "
+            "When the user has taken over a tab, leave it to them until they hand it back."
         )
     role = str(agent.get("role") or "").lower()
     status_text = ""

@@ -387,6 +387,11 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .web .pad { margin: auto; max-width: 460px; }
 .note.foot { border: 0; border-top: 1px solid var(--line); background: var(--chrome); }
 .bot { color: var(--run); }
+.webtabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; padding-block: 6px; }
+.still { flex: none; }
+.webtabs .fc { flex: none; max-width: 200px; }
+.hint { animation: hint .5s ease-out 2; }
+@keyframes hint { 50% { box-shadow: 0 0 0 3px var(--focus); } }
 .leave { display: none; }
 .fill:has(canvas:focus) .leave { display: block; }
 .note.asks { flex-wrap: wrap; color: var(--ask); }

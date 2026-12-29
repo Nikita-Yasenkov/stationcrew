@@ -1,6 +1,6 @@
 // The chat list: every chat, grouped by project. Rows are kept and updated in place.
 import { t, el, icon, iconButton, setText, setAttr, arrange, clock, leaf, parts, agentName, plain, load, save } from "./util.js";
-import { showStatus, chatStatus, questions, questionText, held, silent, silentText, signs, signText } from "./status.js";
+import { showStatus, chatStatus, questions, questionText, held, silent, silentText, signs, signText, pagesOf, pageText } from "./status.js";
 
 const newsText = (n) => n ? t("list.unread", { n }) : "";
 const pathKey = (path) => (/^([a-z]:|\\\\)/i.test(path) ? path.toLowerCase() : path).replaceAll("\\", "/");
@@ -9,6 +9,7 @@ function nowText(chat) {
   const team = chat.working?.all || [], [quiet] = silent(chat), [question] = questions(chat);
   if (question) return questionText(question);
   if (quiet) return silentText(quiet);
+  if (pagesOf(chat).length) return pageText(pagesOf(chat)[0]);
   if (signs(chat).length) return signText(signs(chat)[0]);
   if (team.length > 1) return t("list.working", { n: team.length });
   if (chat.working) return t("dock.one", { agent: agentName(chat.working.who) });

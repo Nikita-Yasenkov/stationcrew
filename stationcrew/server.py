@@ -100,6 +100,10 @@ class AgentBody(BaseModel):
     asked: int = 0
 
 
+class NameBody(BaseModel):
+    who: str = Field(min_length=1, max_length=80)
+
+
 class FolderBody(BaseModel):
     path: str = Field(min_length=1, max_length=1000)
     pinned: bool = True
@@ -229,9 +233,9 @@ def user_error(_request: Request, exc: Exception) -> JSONResponse:
 @app.get("/api/chats")
 def get_chats() -> dict:
     project = agents.current_project()
-    tabs = list(app.state.browser.tabs.values()) if hasattr(app.state, "browser") else []
-    browsing = sorted({tab.chat for tab in tabs if tab.pages})
-    return {"chats": agents.list_chats(), "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder()}
+    shared = getattr(app.state, "browser", None)
+    browsing = sorted({space.chat for space in list(shared.spaces.values()) if space.pages}) if shared else []
+    return {"chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder()}
 
 
 @app.get("/api/settings")
@@ -365,8 +369,8 @@ def post_chat_archive(chat_id: str, body: FlagBody) -> dict:
 async def post_chat_delete(chat_id: str) -> dict:
     await asyncio.to_thread(agents.delete_chat, chat_id)
     if hasattr(app.state, "browser"):
-        for tab in [tab for tab in app.state.browser.tabs.values() if tab.chat == chat_id]:
-            await app.state.browser.close_tab(tab)
+        for space in [space for space in app.state.browser.spaces.values() if space.chat == chat_id]:
+            await app.state.browser.close_space(space)
     return {"ok": True}
 
 
@@ -833,6 +837,16 @@ async def post_browser_mcp(name: str, request: Request) -> Response:
     return JSONResponse(reply) if reply else Response(status_code=202)
 
 
+@app.post("/api/chats/{chat_id}/pages/hand")
+async def post_pages_back(chat_id: str, body: NameBody) -> dict:
+    """Give an agent the tabs back that it waits for."""
+    shared: browser.Browser = app.state.browser
+    space = shared.spaces.get((chat_id, body.who))
+    for page in [page for page in space.pages if page.wanted] if space else []:
+        shared.hand(page)
+    return {"ok": True}
+
+
 @app.websocket("/api/chats/{chat_id}/browser")
 async def live_browser(socket: WebSocket, chat_id: str) -> None:
     """The Browser panel: pictures of the page one way, the user's mouse and keyboard the other."""
@@ -851,17 +865,19 @@ async def live_browser(socket: WebSocket, chat_id: str) -> None:
     viewer.wake.set()
 
     async def show() -> None:
-        state = frame = None
+        state = frame = last = None
         while True:
             await viewer.wake.wait()
             viewer.wake.clear()
             await shared.update_casts()
-            now, tab = shared.state(viewer), shared.shown(viewer)
+            now, page = shared.state(viewer), shared.seen(viewer)
+            if page is not last:
+                last, frame = page, None
             if now != state:
                 state = now
                 await socket.send_json(state)
-            if tab and tab.frame and tab.frame is not frame:
-                frame = tab.frame
+            if page and page.frame and page.frame is not frame:
+                frame = page.frame
                 await socket.send_bytes(frame)
 
     async def act(data: Any) -> None:

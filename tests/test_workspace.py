@@ -164,7 +164,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         self.assertTrue(web.started, "the test server did not start")
         port = web.servers[0].sockets[0].getsockname()[1]
-        self.tab = await self.browser.tab("1", "tester")
+        self.tab = await self.browser.new_page(await self.browser.space("1", "tester"))
         self.address = f"http://127.0.0.1:{port}/"
         await self.browser.navigate(self.tab, f"{self.address}?token={security.token()}")
         await self.until("document.querySelectorAll('.cr').length === 4")
@@ -228,7 +228,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until(f"document.querySelector('[aria-current]')?.href.endsWith('/{number}') && document.querySelector('.log').childElementCount")
 
     async def type(self, text: str) -> None:
-        await self.browser.cdp.send("Input.insertText", {"text": text}, self.tab.page.session)
+        await self.browser.cdp.send("Input.insertText", {"text": text}, self.tab.session)
 
     async def menu(self, label: str) -> None:
         """Press an item in the open menu, by its text."""
@@ -260,7 +260,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
 
     async def size(self, width: int, height: int = 800) -> None:
-        await self.browser.cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, self.tab.page.session)
+        await self.browser.cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, self.tab.session)
         await self.until(f"innerWidth === {width}")
 
     async def test_chats_are_grouped_and_updated_in_place(self) -> None:
@@ -504,8 +504,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.type("Half a sentence")
         await self.js("window.kept = document.querySelector('textarea')")
         offline = {"latency": 0, "downloadThroughput": -1, "uploadThroughput": -1}
-        await self.browser.cdp.send("Network.enable", {}, self.tab.page.session)
-        await self.browser.cdp.send("Network.emulateNetworkConditions", {"offline": True, **offline}, self.tab.page.session)
+        await self.browser.cdp.send("Network.enable", {}, self.tab.session)
+        await self.browser.cdp.send("Network.emulateNetworkConditions", {"offline": True, **offline}, self.tab.session)
         await self.until("document.querySelector('.down')?.open", 10)
         self.assertEqual(await self.js("document.activeElement.innerText"), "Try now")
         command = await self.js("document.querySelector('.down code').innerText")
@@ -517,7 +517,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("[...document.querySelectorAll('.down button')].find(e => e.innerText === 'Try now').click()")
         await asyncio.sleep(1)
         self.assertTrue(await self.js("document.querySelector('.down').open"))
-        await self.browser.cdp.send("Network.emulateNetworkConditions", {"offline": False, **offline}, self.tab.page.session)
+        await self.browser.cdp.send("Network.emulateNetworkConditions", {"offline": False, **offline}, self.tab.session)
         await self.until("!document.querySelector('.down')", 12)
         self.assertEqual(await self.js("[location.hash, document.activeElement === kept, kept.value, document.querySelector('#notice').hidden]"), ["#/chat/3", True, "Half a sentence", True])
 
@@ -1159,7 +1159,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         saved["layout"]["panes"][0]["tabs"].append("run:gone")
         views.save("1", **saved)
         await self.browser.navigate(self.tab, "about:blank")
-        await self.browser.cdp.send("Storage.clearDataForOrigin", {"origin": self.address.rsplit("/", 1)[0], "storageTypes": "local_storage"}, self.tab.page.session)
+        await self.browser.cdp.send("Storage.clearDataForOrigin", {"origin": self.address.rsplit("/", 1)[0], "storageTypes": "local_storage"}, self.tab.session)
         await self.browser.navigate(self.tab, f"{self.address}#/chat/1")
         await self.until("document.querySelectorAll('.work:not(.manage) [role=tab]').length === 3")
         self.assertEqual(await self.js(tabs), [["Crew", "Tester*"], ["Implementer*"]])
@@ -1600,12 +1600,14 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.browser.press(self.tab, "Enter")
         await self.until("document.querySelector('canvas').offsetParent && document.querySelector('canvas').width === 1280 && document.querySelector('canvas').getAttribute('aria-label') === 'Page: Orders'", 30)
         self.assertIn("You are using this page", await self.js("document.querySelector('.foot').innerText + document.querySelector('.note.foot').innerText"))
-        live = next(tab for tab in shared.tabs.values() if tab.chat == "1")
+        live = shared.spaces[("1", "You")].current
+
+        async def on_server(work: Any) -> Any:
+            # The server's browser belongs to the server's own event loop.
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(work, shared.cdp.reader.get_loop()))
 
         async def inside(code: str) -> Any:
-            # The server's browser belongs to the server's own event loop.
-            loop = shared.cdp.reader.get_loop()
-            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(shared._evaluate(live, code), loop))
+            return await on_server(shared._evaluate(live, code))
 
         async def press_at(x: float, y: float) -> None:
             box = await self.js("(b => [b.left, b.top, b.width / 1280])(document.querySelector('canvas').getBoundingClientRect())")
@@ -1634,7 +1636,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.browser.press(self.tab, "Shift+Escape")
         await self.until("document.activeElement === document.querySelector('.addr input')")
         # An agent takes over the same page. While it is hidden, no pictures are sent.
-        live.who, shared.tabs = "tester", {("1", "tester"): live}
+        working = {**self.working["1"], "all": [{"who": "tester"}]} if "1" in self.working else {"who": "tester", "since": datetime.now(timezone.utc).isoformat(), "note": "", "queued": False, "all": [{"who": "tester"}]}
+        self.working["1"] = working
+        await on_server(shared.space("1", "tester"))
         await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
         end = time.monotonic() + 5
         while shared.viewers and time.monotonic() < end:
@@ -1644,6 +1648,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.querySelector('.note.foot')?.innerText.includes('Tester is using this page')")
         # Its pointer goes where it clicks, and the list says what it did.
         self.assertTrue(await self.js("document.querySelector('.pointer').hidden"))
+        await on_server(browser.run_tool(shared, "1", "tester", "browser_snapshot", {}))
         asyncio.run_coroutine_threadsafe(browser.run_tool(shared, "1", "tester", "browser_click", {"x": 640, "y": 600}), shared.cdp.reader.get_loop())
         await self.until("document.querySelector('.pointer .hit')")
         await asyncio.sleep(0.5)
@@ -1657,6 +1662,120 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             # The page rearranges itself just after the window changes.
             await self.until(f"document.documentElement.dataset.docked === '{str(width < 1000).lower()}' && document.documentElement.scrollWidth <= innerWidth")
 
+
+    async def test_tabs_and_taking_over(self) -> None:
+        class Site(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(f"<title>{self.path[1:]}</title><body style='margin:0;background:{'#fdd' if self.path == '/one' else '#dfd'}'><button style='width:600px;height:300px' onclick=\"document.title += '!'\">Press</button>".encode())
+
+            def log_message(self, *_: Any) -> None:
+                pass
+
+        site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        address, shared = f"127.0.0.1:{site.server_address[1]}", server.app.state.browser
+        self.working["1"] = {"who": "tester", "since": datetime.now(timezone.utc).isoformat(), "note": "", "queued": False, "all": [{"who": "tester"}]}
+        await self.size(1440)
+        await self.open("1")
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        await self.until("document.querySelector('.web')?.innerText.includes('Enter a web address')")
+        loop = next(iter(shared.viewers)).wake._loop  # the server's own, where its browser lives
+
+        async def on_server(work: Any) -> Any:
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(work, loop))
+
+        async def agent(tool: str, **args: Any) -> str:
+            result = await on_server(browser.run_tool(shared, "1", "tester", f"browser_{tool}", args))
+            return result["content"][0]["text"]
+
+        async def press_at(x: float, y: float) -> None:
+            box = await self.js("(b => [b.left, b.top, b.width / 1280])(document.querySelector('canvas').getBoundingClientRect())")
+            await self.browser.click(self.tab, box[0] + x * box[2], box[1] + y * box[2])
+
+        tabs = "[...document.querySelectorAll('.webtabs .fc')].map(e => e.innerText.replace(/\\s+/g, ' ').trim() + (e.ariaPressed === 'true' ? '*' : '')).join('|')"
+        foot, control = "document.querySelector('.note.foot').innerText", "[...document.querySelectorAll('.note.foot .tb')].find(e => e.offsetParent)"
+        painted = "(p => p[0] > 200)(document.querySelector('canvas').getContext('2d').getImageData(900, 600, 1, 1).data)"
+        await agent("open", url=f"{address}/one")
+        await self.until(f"{foot}.includes('Tester is using this page') && {painted}", 20)
+        self.assertFalse(await self.js("!!document.querySelector('.webtabs').offsetParent"))
+        # While the agent has the page, the user can't disturb it by accident.
+        self.assertTrue(await self.js("document.querySelector('.addr input').readOnly && document.querySelector('[aria-label=Refresh]').disabled"))
+        await press_at(200, 100)
+        await self.browser.press(self.tab, "x")
+        await self.until("document.querySelector('.hint')")
+        await asyncio.sleep(0.4)
+        self.assertEqual(shared.spaces[("1", "tester")].current.title, "one")
+        # The keys of the workspace go on working there.
+        await self.browser.press(self.tab, "Control+k")
+        await self.until("document.querySelector('.pal')")
+        await self.browser.press(self.tab, "Escape")
+        await self.until("!document.querySelector('.pal')")
+        # Taking over: the agent's next call waits, and the user's click arrives.
+        await self.js(f"{control}.click()")
+        await self.until(f"{foot}.includes('You are using this page') && {control}.innerText === 'Hand to Tester'")
+        self.assertTrue(await self.js("document.activeElement === document.querySelector('canvas')"))
+        waits = asyncio.create_task(agent("snapshot"))
+        await self.until(f"{foot}.includes('You are using the page. Tester is waiting.')")
+        await press_at(200, 100)
+        await self.wait_for(lambda: shared.spaces[("1", "tester")].current.title == "one!")
+        self.assertFalse(waits.done())
+        # Nobody has to remember it: with the pane closed, the chat asks for the page.
+        self.assertFalse(await self.js("!!document.querySelector('.log .card')"))
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        card = "document.querySelector('.log .card')"
+        await self.until(f"{card}?.innerText.includes('You are using the page. Tester is waiting.')")
+        self.assertIn("2", await self.js("document.querySelector('.att').innerText"))  # another chat has a question
+        await self.js(f"[...{card}.querySelectorAll('button')].find(e => e.innerText === 'Show the page').click()")
+        await self.until(f"document.querySelector('canvas')?.offsetParent && {foot}.includes('Tester is waiting') && !{card}")
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        await self.until(card)
+        await self.js(f"[...{card}.querySelectorAll('button')].find(e => e.innerText === 'Hand to Tester').click()")
+        self.assertIn("one!", await asyncio.wait_for(waits, 8))
+        await self.until(f"!{card}")
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        await self.until(f"document.querySelector('canvas')?.offsetParent && {foot}.includes('Tester is using this page') && document.activeElement.role === 'tab'")
+        # A tab of the user's own beside it. The agent goes on in its tab.
+        await self.js("document.querySelector('[aria-label=\"New tab\"]').click()")
+        await self.until("document.activeElement === document.querySelector('.addr input') && document.activeElement.value === ''")
+        self.assertEqual(await self.js(tabs), "1 one!|New tab*")
+        await self.browser.press(self.tab, "Escape")
+        await self.until(f"!document.querySelector('.webtabs').offsetParent && {foot}.includes('Tester is using')")
+        await self.js("document.querySelector('[aria-label=\"New tab\"]').click()")
+        await self.type(f"{address}/two")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{tabs} === '1 one!|2 two*' && {foot}.includes('You are using this page')", 20)
+        self.assertIn("Tab: 1", await agent("snapshot"))
+        self.assertEqual(await self.js(tabs), "1 one!|2 two*")
+        # Looking at another tab than the one the agent waits for: the card brings that one back.
+        await self.js("document.querySelector('.webtabs .fc').click()")
+        await self.until(f"{tabs} === '1 one!*|2 two'")
+        waits = asyncio.create_task(agent("switch", tab=2))
+        await self.until(card)
+        await self.js(f"[...{card}.querySelectorAll('button')].find(e => e.innerText === 'Show the page').click()")
+        await self.until(f"{tabs} === '1 one!|2 two*' && {foot}.includes('Tester is waiting')")
+        # Handing it over keeps it on screen, and says where the agent is.
+        await self.js(f"{control}.click()")
+        self.assertIn("Tab: 2", await asyncio.wait_for(waits, 8))
+        await agent("switch", tab=1)
+        await self.until(f"{foot}.includes('Tester is working in tab 1') && {control}.innerText === 'Take over'")
+        self.assertEqual(await self.js("document.querySelector('.webtabs .fc').getAttribute('aria-label')"), "Tab 1: one!. Tester works in this tab")
+        # Each tab shows its own picture.
+        await self.js("document.querySelector('.webtabs .fc').click()")
+        await self.until(f"{tabs} === '1 one!*|2 two' && (p => p[0] > 240 && p[1] < 235)(document.querySelector('canvas').getContext('2d').getImageData(900, 600, 1, 1).data)")
+        await agent("switch", tab=2)   # the pane follows the agent again
+        await self.until(f"{tabs} === '1 one!|2 two*' && (p => p[1] > 240 && p[0] < 235)(document.querySelector('canvas').getContext('2d').getImageData(900, 600, 1, 1).data)")
+        await self.js("document.querySelector('[aria-label=\"Close tab\"]').click()")
+        await self.until(f"!document.querySelector('.webtabs').offsetParent && document.querySelector('canvas').getAttribute('aria-label') === 'Page: one!'")
+        # When the agent is done, the page is the user's without any taking over.
+        self.working.pop("1")
+        await self.until(f"{foot}.includes('You are using this page') && !({control})")
+        await self.size(390)
+        await self.until("document.documentElement.scrollWidth <= innerWidth")
 
     LINES = "[...document.querySelectorAll('.manage .li .open b')].map(e => e.innerText)"
     ALERT = "document.querySelector('.manage .bad').innerText"

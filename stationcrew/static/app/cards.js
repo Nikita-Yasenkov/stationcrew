@@ -1,7 +1,7 @@
 // The cards for things that wait for the user: an agent's question, and work that failed.
 import { t, el, icon, iconButton, setText, agentName } from "./util.js";
 import { markdown } from "./markdown.js";
-import { silentText, signText } from "./status.js";
+import { silentText, signText, pageText } from "./status.js";
 import { NAMES, offerOf } from "./models.js";
 import { signInTo, waits } from "./providers.js";
 
@@ -82,6 +82,16 @@ export function signCard({ provider, who, chat, onSwap, onOpen }) {
   card.draw = () => { setText(note, waits(provider) ? t("sign.wait") : ""); note.hidden = !waits(provider); for (const [id, button] of others) button.hidden = !offerOf(id)?.available; };
   card.draw();
   return card;
+}
+
+// An agent that needs a page the user took over. The page is in the Browser pane, which is closed or shows another one.
+export function pageCard({ who, chat, onHand, onShow }) {
+  const row = el("div", { class: "row wrap" },
+    el("button", { type: "button", class: "tb pri", onclick: () => onShow(who, chat) }, t("web.show")),
+    el("button", { type: "button", class: "tb", onclick: () => press(row, () => onHand(who, chat)) }, t("web.hand", { agent: agentName(who) })));
+  return el("section", { class: "card", "aria-label": pageText(who) + (chat ? `: ${chat.title}` : "") },
+    el("h3", {}, icon("globe"), pageText(who)),
+    chat ? el("a", { class: "where", href: `#/chat/${encodeURIComponent(chat.id)}` }, chat.title) : null, row);
 }
 
 // An agent that stopped or failed while its request is still open. The user decides what happens with its task.

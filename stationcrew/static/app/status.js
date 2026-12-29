@@ -40,10 +40,13 @@ const cutOff = (chat) => held(chat) && chat.jobs.some((job) => job.restarted);
 // Agents that have shown no sign of life for a long time. They may hang.
 export const silent = (chat) => (chat.working?.all || []).filter((agent) => agent.silent);
 export const silentText = (agent) => t("job.silent", { agent: agentName(agent.who), n: Math.floor(agent.silent / 60) });
+// Agents that need a page the user has taken over and is not looking at.
+export const pagesOf = (chat) => (chat.pages || []).filter((who) => chat.working?.all?.some((agent) => agent.who === who));
+export const pageText = (who) => t("say.web", { agent: agentName(who) });
 // A failure stops counting once its chat was opened. A question counts until it is answered.
-export const needsYou = (chat) => !chat.archived && (questions(chat).length > 0 || signs(chat).length > 0 || silent(chat).length > 0 || cutOff(chat) || (chat.unread > 0 && chatStatus(chat) === "fail"));
+export const needsYou = (chat) => !chat.archived && (questions(chat).length > 0 || signs(chat).length > 0 || pagesOf(chat).length > 0 || silent(chat).length > 0 || cutOff(chat) || (chat.unread > 0 && chatStatus(chat) === "fail"));
 export function chatStatus(chat) {
-  if (questions(chat).length || silent(chat).length) return "ask";
+  if (questions(chat).length || pagesOf(chat).length || silent(chat).length) return "ask";
   if (signs(chat).length) return "sign";
   if (chat.working) return "run";
   if (held(chat)) return "stop";

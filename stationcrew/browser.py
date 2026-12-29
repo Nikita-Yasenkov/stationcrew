@@ -1,8 +1,9 @@
 """A browser the agents of a chat can drive while the user watches, and can take over.
 
 One hidden Chrome (or Edge) runs with its own profile, so sign-ins stay between restarts and the
-user's normal browser is never touched. Each agent gets its own tab, because agents of a chat can
+user's normal browser is never touched. Each agent has its own tabs, because agents of a chat can
 work at the same time. Agents reach it over MCP at /mcp/browser/<agent>; the page shows it live.
+While the user has taken over a tab, no tool of the agent reads or changes it.
 """
 
 from __future__ import annotations
@@ -32,12 +33,13 @@ NAME = "stationcrew-browser"
 KEY_ENV = "STATIONCREW_BROWSER_KEY"
 PORT = int(os.environ.get("STATIONCREW_PORT") or 8765)
 WIDTH, HEIGHT = 1280, 800
-MAX_TABS = 16
-MAX_POPUPS = 5
 IDLE_SECONDS = 30 * 60
+POPUPS, POPUP_SECONDS = 10, 10.0  # A page that opens more windows than this so quickly is out of control.
+HOLD_SECONDS = 20.0  # How long an agent waits for a tab the user has, before it is told. The providers stop a tool after 60.
+TYPING_SECONDS = 3.0  # An agent doesn't touch a page this shortly after the user typed in it.
 TEXT_LIMIT = 16_000
 PAGE_SCRIPT = (Path(__file__).resolve().parent / "browser_page.js").read_text(encoding="utf-8")
-USER = "You"  # No agent can have this name: theirs are lowercase. The tab the user opened. The first agent to need a tab continues in it.
+USER = "You"  # No agent can have this name: theirs are lowercase. The tabs the user opened. The first agent to need one continues in them.
 
 
 class BrowserError(Exception):
@@ -48,7 +50,7 @@ class BrowserError(Exception):
 
 
 def key_for(name: str) -> str:
-    """Opens this agent's tab only, so agents never hold the token for the whole app."""
+    """Opens this agent's tabs only, so agents never hold the token for the whole app."""
     return hmac.new(security.token().encode(), f"browser:{name}".encode(), hashlib.sha256).hexdigest()
 
 
@@ -157,38 +159,65 @@ class Cdp:
 
 
 class Page:
-    """One web page. Links that open a new window put another Page on top of the tab's stack."""
+    """One web page: a tab in the space of an agent or of the user."""
 
-    numbers = itertools.count(1)
+    docs = itertools.count(1)
 
-    def __init__(self, target: str, session: str) -> None:
-        self.target, self.session = target, session
+    def __init__(self, space: Space, target: str, session: str, opener: Page | None = None) -> None:
+        self.space, self.target, self.session = space, target, session
+        self.opener = opener  # The tab that opened this one, such as for a sign-in.
+        self.number = next(space.numbers)  # What the agent and the user call it.
         self.url, self.title, self.loading = "about:blank", "", False
         self.world: int | None = None
-        self.casting = False
-
-
-class Tab:
-    def __init__(self, chat: str, who: str) -> None:
-        self.chat, self.who = chat, who
-        self.pages: list[Page] = []
+        self.doc = ""  # The first part of the refs of the document in it.
+        self.casting = self.titling = False
+        self.frame: bytes | None = None
         self.console: deque[str] = deque(maxlen=100)
-        self.notes: list[str] = []  # Things that happened by themselves, told to the agent once.
         self.dialog: dict[str, Any] | None = None  # A question from the page, waiting for the user.
         self.answer: tuple[bool, str] | None = None  # The agent's answer to the next question.
+        self.popups: list[float] = []
+        self.used = time.monotonic()
+        self.user_input = self.typed = float("-inf")
+        self.free = asyncio.Event()  # Not set while the user has taken the page over.
+        self.free.set()
+        self.wanted = False  # The agent needs it while the user has it.
+
+    @property
+    def held(self) -> bool:
+        return not self.free.is_set()
+
+    @property
+    def open(self) -> bool:
+        return self in self.space.pages
+
+
+class Space:
+    """The tabs of one agent, or those the user opened before any agent needed one."""
+
+    def __init__(self, chat: str, who: str) -> None:
+        self.chat, self.who = chat, who
+        self.numbers = itertools.count(1)
+        self.pages: list[Page] = []
+        self.current: Page | None = None  # The tab the agent works in. The user can look at another one.
+        self.told: Page | None = None  # The tab the agent saw last.
+        self.notes: list[str] = []  # Things that happened by themselves, told to the agent once.
         self.doing = ""
         self.steps: deque[dict[str, Any]] = deque(maxlen=50)  # What the agent did, for the user to follow.
         self.spot: dict[str, Any] | None = None  # Where the agent's pointer is.
         self.used = time.monotonic()
-        self.user_input = 0.0
-        self.frame: bytes | None = None
         self.lock = asyncio.Lock()
+        self.task: asyncio.Task[Any] | None = None  # What the agent does right now,
+        self.acting: Page | None = None  # in which tab,
+        self.stopped = ""  # and why the user ended it.
 
     @property
     def page(self) -> Page:
-        if not self.pages:
+        if not self.current:
             raise BrowserError("No page is open. Call browser_open with an address first.")
-        return self.pages[-1]
+        return self.current
+
+    def step(self, text: str, failed: bool = False) -> None:
+        self.steps.append({"text": text, "failed": failed, "at": datetime.now(timezone.utc).isoformat()})
 
 
 class Viewer:
@@ -196,6 +225,7 @@ class Viewer:
 
     def __init__(self, chat: str) -> None:
         self.chat, self.picked = chat, ""
+        self.page: Page | None = None  # The tab the user picked. None follows the agent.
         self.wake = asyncio.Event()
 
 
@@ -239,7 +269,7 @@ class Browser:
     def __init__(self) -> None:
         self.cdp: Cdp | None = None
         self.proc: subprocess.Popen[bytes] | None = None
-        self.tabs: dict[tuple[str, str], Tab] = {}
+        self.spaces: dict[tuple[str, str], Space] = {}
         self.viewers: set[Viewer] = set()
         self.starting = asyncio.Lock()
         self.tasks: set[asyncio.Task[Any]] = set()
@@ -334,7 +364,7 @@ class Browser:
             self.reaper.cancel()
             self.reaper = None
         cdp, proc, self.cdp, self.proc = self.cdp, self.proc, None, None
-        self.tabs.clear()
+        self._forget()
         if cdp and cdp.open:
             await self._quit(cdp)
         if proc:
@@ -343,15 +373,28 @@ class Browser:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
+    def _forget(self) -> None:
+        """The browser closed, and every tab with it."""
+        for space in self.spaces.values():
+            for page in space.pages:
+                page.free.set()
+            space.pages, space.current, space.told = [], None, None
+        for viewer in self.viewers:
+            viewer.page = None
+            viewer.wake.set()
+
     async def _close_unused(self) -> None:
         while True:
             await asyncio.sleep(60)
-            watched = {id(self.shown(viewer)) for viewer in self.viewers}
-            for tab in list(self.tabs.values()):
-                if time.monotonic() - tab.used > IDLE_SECONDS and id(tab) not in watched and not tab.lock.locked():
-                    await self.close_tab(tab)
-            if not self.tabs and not self.viewers and self.cdp:
+            await self.close_idle()
+            if not any(space.pages for space in self.spaces.values()) and not self.viewers and self.cdp:
                 self._later(self.stop())
+
+    async def close_idle(self) -> None:
+        for space in list(self.spaces.values()):
+            for page in list(space.pages):
+                if time.monotonic() - page.used > IDLE_SECONDS and not page.held and not self._watched(page) and not space.lock.locked():
+                    await self.close_page(page, f"was closed, because nobody used it for {IDLE_SECONDS // 60} minutes")
 
     def _later(self, work: Any) -> None:
         async def quietly() -> None:
@@ -366,28 +409,95 @@ class Browser:
 
     # tabs
 
-    async def tab(self, chat: str, who: str) -> Tab:
-        """This agent's tab. It takes over the one the user opened, if there is one."""
-        found = self.tabs.get((chat, who))
-        if not found:
-            found = self.tabs.pop((chat, USER), None) if who != USER else None
-            if found:
-                found.who = who
-            else:
-                if len(self.tabs) >= MAX_TABS:
-                    await self.close_tab(min(self.tabs.values(), key=lambda tab: tab.used))
-                found = Tab(chat, who)
-            self.tabs[(chat, who)] = found
+    async def space(self, chat: str, who: str) -> Space:
+        """This agent's tabs. It continues in those the user opened, if it has none itself."""
+        found = self.spaces.setdefault((chat, who), Space(chat, who))
         found.used = time.monotonic()
+        mine = self.spaces.get((chat, USER))
+        if who != USER and mine and mine.pages and not found.pages:
+            del self.spaces[(chat, USER)]
+            found.pages, found.current = mine.pages, mine.current
+            for page in found.pages:
+                page.space, page.number = found, next(found.numbers)
+            for viewer in self.viewers:
+                if viewer.chat == chat and viewer.picked == USER:
+                    viewer.picked = who
         return found
 
-    async def close_tab(self, tab: Tab) -> None:
-        if self.tabs.get((tab.chat, tab.who)) is tab:
-            del self.tabs[(tab.chat, tab.who)]
-        pages, tab.pages = tab.pages, []
-        for page in pages:
-            await self._close_target(page.target)
-        self.changed(tab.chat)
+    async def new_page(self, space: Space) -> Page:
+        cdp = await self._connect()
+        target = (await cdp.send("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
+        return await self._add_page(space, target)
+
+    async def close_page(self, page: Page, why: str = "") -> None:
+        self._gone(page, why)
+        await self._close_target(page.target)
+
+    async def close_space(self, space: Space) -> None:
+        if self.spaces.get((space.chat, space.who)) is space:
+            del self.spaces[(space.chat, space.who)]
+        for page in list(space.pages):
+            await self.close_page(page)
+
+    def _gone(self, page: Page, why: str = "") -> None:
+        """A tab closed. Whoever was in it goes back to the tab that opened it."""
+        space = page.space
+        if not page.open:
+            return
+        space.pages.remove(page)
+        page.free.set()
+        page.wanted = False
+        opener = page.opener if page.opener and page.opener.open else None
+        for viewer in self.viewers:
+            if viewer.page is page:
+                viewer.page = opener
+        if why:
+            space.notes.append(f"Tab {page.number} {why}.")
+        if space.current is page:
+            others = [other for other in space.pages if not other.held] or space.pages
+            space.current = opener or max(others, key=lambda other: other.used, default=None)
+            if space.current:
+                space.notes.append(f"You are now in tab {space.current.number}.")
+        self.changed(space.chat)
+
+    # the user takes over a tab, and hands it back
+
+    def take(self, page: Page) -> None:
+        """From here on no tool of the agent reaches this tab, not even the one that is running."""
+        if page.held or page.space.who == USER or not page.open:
+            return
+        page.free.clear()
+        self._interrupt(page, f"The user took over tab {page.number} while you used it, so this was not finished. {WAIT_FOR_USER}")
+        page.space.step(f"You took over tab {page.number}")
+        self.changed(page.space.chat)
+
+    def hand(self, page: Page) -> None:
+        if not page.held:
+            return
+        space = page.space
+        page.console.clear()  # What the user did there is not for the agent.
+        page.wanted = False
+        page.free.set()
+        if space.told is page:
+            space.told = None
+        space.notes.append(f"The user handed tab {page.number} back to you. It may have changed, so read it again.")
+        space.step(f"You handed tab {page.number} back")
+        self.changed(space.chat)
+
+    def _interrupt(self, page: Page, why: str) -> None:
+        space = page.space
+        if space.task and not space.task.done() and space.acting is page:
+            space.stopped = why
+            space.task.cancel()
+
+    async def _whole(self, page: Page, work: Any) -> None:
+        """A press and its release belong together, also when the user takes over in between."""
+
+        async def run() -> None:
+            if not page.held:
+                await work()
+
+        await asyncio.shield(run())
 
     async def _close_target(self, target: str) -> None:
         try:
@@ -396,15 +506,14 @@ class Browser:
         except BrowserError:
             pass
 
-    async def _add_page(self, tab: Tab, target: str) -> Page:
+    async def _add_page(self, space: Space, target: str, opener: Page | None = None) -> Page:
         cdp = self.cdp
         assert cdp
         session = (await cdp.send("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
-        page = Page(target, session)
-        if tab.pages:
-            tab.pages[-1].casting = False
-            self._later(cdp.send("Page.stopScreencast", session=tab.pages[-1].session))
-        tab.pages.append(page)
+        page = Page(space, target, session, opener)
+        if opener and opener.held:
+            page.free.clear()
+        space.pages.append(page)
         await asyncio.gather(
             cdp.send("Page.enable", session=session),
             cdp.send("Runtime.enable", session=session),
@@ -414,119 +523,138 @@ class Browser:
         )
         info = (await cdp.send("Target.getTargetInfo", {"targetId": target}))["targetInfo"]
         page.url, page.title = info["url"], info["title"]
-        self.changed(tab.chat)
+        self.changed(space.chat)
         return page
 
-    async def _popup(self, tab: Tab, target: str) -> None:
-        if len(tab.pages) >= MAX_POPUPS:
+    async def _popup(self, opener: Page, target: str) -> None:
+        """A link or script opened a window. It becomes a tab, and whoever opened it goes there."""
+        now = time.monotonic()
+        by_user = opener.held or now - opener.user_input < 3
+        opener.popups = [at for at in opener.popups if now - at < POPUP_SECONDS] + [now]
+        if len(opener.popups) > POPUPS:
+            if len(opener.popups) == POPUPS + 1:
+                opener.space.notes.append(f"Tab {opener.number} keeps opening windows. More of them are closed right away.")
             return await self._close_target(target)
-        page = await self._add_page(tab, target)
-        tab.notes.append(f"A new window opened and is now the current page: {page.url}. Use browser_back to close it.")
+        page = await self._add_page(opener.space, target, opener)
+        space = page.space
+        if by_user:
+            for viewer in self.viewers:
+                if self.seen(viewer) is opener:
+                    viewer.page = page
+            if space.who == USER:
+                space.current = page
+            elif not page.held:
+                space.notes.append(f"The user opened tab {page.number}.")
+        elif space.current is opener:
+            space.current = page
+            space.notes.append(f"A new window opened as tab {page.number}, which is now your current tab.")
+        else:
+            space.notes.append(f"Tab {opener.number} opened tab {page.number}.")
+        self.changed(space.chat)
 
     # events from Chrome
 
-    def _find(self, *, session: str | None = None, target: str | None = None) -> tuple[Tab, Page] | None:
-        for tab in self.tabs.values():
-            for page in tab.pages:
+    def _find(self, *, session: str | None = None, target: str | None = None) -> Page | None:
+        for space in self.spaces.values():
+            for page in space.pages:
                 if (session and page.session == session) or (target and page.target == target):
-                    return tab, page
+                    return page
         return None
 
     def _event(self, session: str | None, method: str, params: dict[str, Any]) -> None:
         if method == "closed":
             if self.cdp and not self.cdp.open:
-                self.tabs.clear()
-                for viewer in self.viewers:
-                    viewer.wake.set()
+                self._forget()
             return
         if method == "Target.targetCreated":
             info = params["targetInfo"]
-            owner = self._find(target=info.get("openerId"))
-            if owner and info["type"] == "page" and not self._find(target=info["targetId"]):
-                self._later(self._popup(owner[0], info["targetId"]))
+            opener = self._find(target=info.get("openerId"))
+            if opener and info["type"] == "page" and not self._find(target=info["targetId"]):
+                self._later(self._popup(opener, info["targetId"]))
             return
         if method in {"Target.targetDestroyed", "Target.targetCrashed", "Target.targetInfoChanged"}:
             info = params.get("targetInfo") or params
-            found = self._find(target=info["targetId"])
-            if not found:
+            page = self._find(target=info["targetId"])
+            if not page:
                 return
-            tab, page = found
             if method == "Target.targetInfoChanged":
                 page.url, page.title = info["url"], info["title"]
+                self.changed(page.space.chat)
+            elif method == "Target.targetCrashed":
+                self._later(self.close_page(page, "crashed and was closed"))
             else:
-                tab.pages.remove(page)
-                tab.frame = None
-                if method == "Target.targetCrashed":
-                    tab.notes.append("The page crashed and was closed.")
-                    self._later(self._close_target(page.target))
-            self.changed(tab.chat)
+                self._gone(page, "closed itself")
             return
-        found = self._find(session=session)
-        if not found:
+        page = self._find(session=session)
+        if not page:
             return
-        tab, page = found
         if method == "Page.screencastFrame":
             self._later(self.cdp.send("Page.screencastFrameAck", {"sessionId": params["sessionId"]}, session))
-            if page is tab.pages[-1]:
-                tab.frame = base64.b64decode(params["data"])
-                self.changed(tab.chat)
+            page.frame = base64.b64decode(params["data"])
+            if not page.titling:  # The page changed, so its title may have too.
+                page.titling = True
+                self._later(self._refresh_title(page, 0.5))
+            self.changed(page.space.chat)
         elif method in {"Page.frameStartedLoading", "Page.frameStoppedLoading"} and params["frameId"] == page.target:
             page.loading = method == "Page.frameStartedLoading"
             if not page.loading:
-                self._later(self._refresh_title(tab, page))
-            self.changed(tab.chat)
+                self._later(self._refresh_title(page))
+            self.changed(page.space.chat)
         elif method == "Page.frameNavigated" and not params["frame"].get("parentId"):
             page.world = None
             page.url = params["frame"]["url"]
         elif method == "Runtime.consoleAPICalled":
             parts = [str(arg.get("value", arg.get("description", ""))) for arg in params["args"]]
-            tab.console.append(f"{params['type']}: {' '.join(parts)}"[:600])
+            page.console.append(f"{params['type']}: {' '.join(parts)}"[:600])
         elif method == "Runtime.exceptionThrown":
             details = params["exceptionDetails"]
-            tab.console.append(f"uncaught: {(details.get('exception') or {}).get('description') or details['text']}"[:600])
+            page.console.append(f"uncaught: {(details.get('exception') or {}).get('description') or details['text']}"[:600])
         elif method == "Log.entryAdded":
             entry = params["entry"]
-            tab.console.append(f"{entry['level']}: {entry['text']} {entry.get('url', '')}"[:600])
+            page.console.append(f"{entry['level']}: {entry['text']} {entry.get('url', '')}"[:600])
         elif method == "Page.javascriptDialogOpening":
-            self._dialog(tab, page, params)
+            self._dialog(page, params)
 
-    def _dialog(self, tab: Tab, page: Page, params: dict[str, Any]) -> None:
+    def _dialog(self, page: Page, params: dict[str, Any]) -> None:
         kind, text = params["type"], params["message"][:500]
         if kind in {"alert", "beforeunload"}:
             accept, typed = True, ""
-        elif time.monotonic() - tab.user_input < 3 and self._watched(tab):
-            tab.dialog = {"kind": kind, "text": text, "default": params.get("defaultPrompt", "")}
-            self.changed(tab.chat)
+        elif page.held or (time.monotonic() - page.user_input < 3 and self._watched(page)):
+            page.dialog = {"kind": kind, "text": text, "default": params.get("defaultPrompt", "")}
+            self.changed(page.space.chat)
             return
         else:
-            accept, typed = tab.answer or (False, "")
-            tab.answer = None
-        if kind != "beforeunload":
+            accept, typed = page.answer or (False, "")
+            page.answer = None
+        if kind != "beforeunload" and not page.held:
             how = "" if kind == "alert" else " It was accepted." if accept else " It was dismissed. To accept it, call browser_dialog and then repeat the action."
-            tab.notes.append(f"The page showed a {kind} dialog: {json.dumps(text)}.{how}")
+            page.space.notes.append(f"The page showed a {kind} dialog: {json.dumps(text)}.{how}")
         self._later(self.cdp.send("Page.handleJavaScriptDialog", {"accept": accept, "promptText": typed}, page.session))
 
-    async def answer_dialog(self, tab: Tab, accept: bool, text: str = "") -> None:
-        if tab.dialog:
-            tab.dialog = None
-            self.changed(tab.chat)
-            await self.cdp.send("Page.handleJavaScriptDialog", {"accept": accept, "promptText": text}, tab.page.session)
+    async def answer_dialog(self, page: Page, accept: bool, text: str = "") -> None:
+        if page.dialog:
+            page.dialog = None
+            self.changed(page.space.chat)
+            await self.cdp.send("Page.handleJavaScriptDialog", {"accept": accept, "promptText": text}, page.session)
 
-    async def _refresh_title(self, tab: Tab, page: Page) -> None:
-        """Chrome doesn't always announce the title that a page sets while loading."""
+    async def _refresh_title(self, page: Page, after: float = 0) -> None:
+        """Chrome doesn't always announce the title that a page's script sets."""
+        await asyncio.sleep(after)
+        page.titling = False
         info = (await self.cdp.send("Target.getTargetInfo", {"targetId": page.target}))["targetInfo"]
         page.url, page.title = info["url"], info["title"]
-        self.changed(tab.chat)
+        self.changed(page.space.chat)
 
     # working with a page
 
-    async def _evaluate(self, tab: Tab, code: str) -> Any:
-        page, cdp = tab.page, self.cdp
+    async def _evaluate(self, page: Page, code: str) -> Any:
+        cdp = self.cdp
         for attempt in (1, 2):
             try:
                 if page.world is None:
                     world = await cdp.send("Page.createIsolatedWorld", {"frameId": page.target, "worldName": NAME}, page.session)
-                    script = PAGE_SCRIPT.replace("__DOC__", str(next(Page.numbers)))
+                    page.doc = str(next(Page.docs))
+                    script = PAGE_SCRIPT.replace("__DOC__", page.doc)
                     await cdp.send("Runtime.evaluate", {"expression": script, "contextId": world["executionContextId"]}, page.session)
                     page.world = world["executionContextId"]
                 got = await cdp.send("Runtime.evaluate", {"expression": code, "contextId": page.world, "returnByValue": True}, page.session)
@@ -541,55 +669,53 @@ class Browser:
             raise BrowserError(text.split("\n")[0].removeprefix("Error: "))
         return got["result"].get("value")
 
-    async def _call(self, tab: Tab, function: str, *args: Any) -> Any:
-        return await self._evaluate(tab, f"crew.{function}({', '.join(json.dumps(arg) for arg in args)})")
+    async def _call(self, page: Page, function: str, *args: Any) -> Any:
+        return await self._evaluate(page, f"crew.{function}({', '.join(json.dumps(arg) for arg in args)})")
 
-    async def _settle(self, tab: Tab, seconds: float = 12) -> None:
+    async def _settle(self, page: Page, seconds: float = 12) -> None:
         """Wait for what an action started: a page load, or a short moment for scripts."""
         await asyncio.sleep(0.25)
         end = time.monotonic() + seconds
-        while tab.pages and tab.page.loading and time.monotonic() < end:
+        while page.open and page.loading and time.monotonic() < end:
             await asyncio.sleep(0.1)
         await asyncio.sleep(0.15)
 
-    async def navigate(self, tab: Tab, address: str) -> None:
+    async def navigate(self, page: Page, address: str) -> None:
         url = web_address(address)
-        cdp = await self._connect()
-        if not tab.pages:
-            # The browser may have closed while this tab was waiting, which forgets every tab.
-            self.tabs[(tab.chat, tab.who)] = tab
-            target = (await cdp.send("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
-            await self._add_page(tab, target)
-        got = await cdp.send("Page.navigate", {"url": url}, tab.page.session, timeout=30)
+        if not page.open or not self.cdp:
+            raise BrowserError("That tab was closed.")
+        got = await self.cdp.send("Page.navigate", {"url": url}, page.session, timeout=30)
         if got.get("errorText"):
             raise BrowserError(f"Could not open {url}: {got['errorText']}")
-        await self._settle(tab)
+        await self._settle(page)
 
-    async def history(self, tab: Tab, step: int) -> None:
-        page, cdp = tab.page, self.cdp
+    async def history(self, page: Page, step: int) -> None:
+        cdp = self.cdp
         past = await cdp.send("Page.getNavigationHistory", session=page.session)
         index = past["currentIndex"] + step
-        first = 0 if len(tab.pages) > 1 else 1  # The first tab starts on an empty page.
+        first = 0 if page.opener else 1  # A tab we opened starts on an empty page.
         if first <= index < len(past["entries"]):
             await cdp.send("Page.navigateToHistoryEntry", {"entryId": past["entries"][index]["id"]}, page.session)
-        elif step < 0 and len(tab.pages) > 1:
-            await self._close_target(page.target)
+        elif step < 0 and page.opener and page.opener.open:
+            return await self.close_page(page, "was closed")
         else:
             raise BrowserError(f"There is no page to go {'back' if step < 0 else 'forward'} to.")
-        await self._settle(tab)
+        await self._settle(page)
 
-    async def mouse(self, tab: Tab, kind: str, x: float, y: float, **more: Any) -> None:
-        await self.cdp.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **more}, tab.page.session)
+    async def mouse(self, page: Page, kind: str, x: float, y: float, **more: Any) -> None:
+        await self.cdp.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **more}, page.session)
 
-    async def click(self, tab: Tab, x: float, y: float, count: int = 1) -> None:
-        page = tab.page
-        await self.mouse(tab, "mouseMoved", x, y)
+    async def click(self, page: Page, x: float, y: float, count: int = 1) -> None:
+        async def press_and_release(number: int) -> None:
+            await self.mouse(page, "mousePressed", x, y, button="left", buttons=1, clickCount=number)
+            if page.open:
+                await self.mouse(page, "mouseReleased", x, y, button="left", clickCount=number)
+
+        await self.mouse(page, "mouseMoved", x, y)
         for number in range(1, count + 1):
-            await self.mouse(tab, "mousePressed", x, y, button="left", buttons=1, clickCount=number)
-            if tab.pages and tab.page is page:
-                await self.mouse(tab, "mouseReleased", x, y, button="left", clickCount=number)
+            await self._whole(page, lambda: press_and_release(number))
 
-    async def press(self, tab: Tab, combo: str) -> None:
+    async def press(self, page: Page, combo: str) -> None:
         *held, last = [part for part in combo.replace(" ", "").split("+") if part] or ["space"]
         if any(part.lower() not in MODIFIERS for part in held):
             raise BrowserError(f"Unknown key: {combo}. Examples: Enter, Escape, ArrowDown, Control+A.")
@@ -600,33 +726,43 @@ class Browser:
             key, code, number = last, f"Key{last.upper()}" if last.isalpha() else "", ord(last.upper()) if last.isalnum() else 0
         else:
             raise BrowserError(f"Unknown key: {combo}. Examples: Enter, Escape, ArrowDown, Control+A.")
-        await self.key(tab, key, code, number, modifiers)
+        await self._whole(page, lambda: self.key(page, key, code, number, modifiers))
 
-    async def key(self, tab: Tab, key: str, code: str, number: int, modifiers: int) -> None:
+    async def key(self, page: Page, key: str, code: str, number: int, modifiers: int) -> None:
         shortcut = bool(modifiers & 6)
         text = "" if shortcut else "\r" if key == "Enter" else key if len(key) == 1 else ""
         event = {"key": key, "code": code, "windowsVirtualKeyCode": number, "modifiers": modifiers}
         down = {**event, "type": "keyDown" if text else "rawKeyDown", **({"text": text} if text else {})}
         if shortcut and key.lower() in EDITING:
             down["commands"] = [EDITING[key.lower()]]
-        session = tab.page.session
-        await self.cdp.send("Input.dispatchKeyEvent", down, session)
-        if self._find(session=session):  # Enter can close a window.
-            await self.cdp.send("Input.dispatchKeyEvent", {**event, "type": "keyUp"}, session)
+        await self.cdp.send("Input.dispatchKeyEvent", down, page.session)
+        if page.open:  # Enter can close a window.
+            await self.cdp.send("Input.dispatchKeyEvent", {**event, "type": "keyUp"}, page.session)
 
-    async def screenshot(self, tab: Tab) -> str:
-        got = await self.cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": 75}, tab.page.session, timeout=20)
+    async def screenshot(self, page: Page) -> str:
+        got = await self.cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": 75}, page.session, timeout=20)
         return got["data"]
 
     # the live panel
 
-    def shown(self, viewer: Viewer) -> Tab | None:
-        """The tab the user picked, or else the one used last."""
-        mine = [tab for tab in self.tabs.values() if tab.chat == viewer.chat]
-        return next((tab for tab in mine if tab.who == viewer.picked), None) or max(mine, key=lambda tab: tab.used, default=None)
+    def shown(self, viewer: Viewer) -> Space | None:
+        """The agent the user picked, or else the one that used the browser last."""
+        mine = [space for space in self.spaces.values() if space.chat == viewer.chat and space.pages]
+        return next((space for space in mine if space.who == viewer.picked), None) or max(mine, key=lambda space: (any(page.wanted for page in space.pages), space.used), default=None)
 
-    def _watched(self, tab: Tab) -> bool:
-        return any(self.shown(viewer) is tab for viewer in self.viewers)
+    def seen(self, viewer: Viewer) -> Page | None:
+        """The tab on screen: the one the user picked, or else the one the agent works in."""
+        space = self.shown(viewer)
+        if not space:
+            return None
+        return viewer.page if viewer.page and viewer.page.space is space else space.current
+
+    def _watched(self, page: Page) -> bool:
+        return any(self.seen(viewer) is page for viewer in self.viewers)
+
+    def waiting(self, chat: str) -> list[str]:
+        """Agents that need a tab the user has taken over, and is not looking at."""
+        return sorted(space.who for space in list(self.spaces.values()) if space.chat == chat and any(page.wanted and not self._watched(page) for page in space.pages))
 
     def changed(self, chat: str) -> None:
         for viewer in self.viewers:
@@ -634,33 +770,38 @@ class Browser:
                 viewer.wake.set()
 
     def state(self, viewer: Viewer) -> dict[str, Any]:
-        tab = self.shown(viewer)
-        page = tab.pages[-1] if tab and tab.pages else None
+        space, page = self.shown(viewer), self.seen(viewer)
         return {
-            "tabs": [{"who": item.who, "doing": item.doing} for item in self.tabs.values() if item.chat == viewer.chat],
-            "who": tab.who if tab else "",
+            "tabs": [{"who": item.who, "doing": item.doing, "busy": item.lock.locked()} for item in self.spaces.values() if item.chat == viewer.chat and item.pages],
+            "who": space.who if space else "",
+            "pages": [
+                {"id": item.target, "n": item.number, "title": item.title, "url": "" if item.url == "about:blank" else item.url, "held": item.held, "current": item is space.current}
+                for item in (space.pages if space else [])
+            ],
+            "page": page.target if page else "",
             "url": page.url if page and page.url != "about:blank" else "",
             "title": page.title if page else "",
             "loading": bool(page and page.loading),
-            "dialog": tab.dialog if tab else None,
-            "spot": tab.spot if tab else None,
-            "steps": list(tab.steps) if tab else [],
+            "dialog": page.dialog if page else None,
+            "held": bool(page and page.held),
+            "wanted": bool(page and page.wanted),
+            "spot": space.spot if space and page and not page.held and space.spot and space.spot["page"] == page.target else None,
+            "steps": list(space.steps) if space else [],
         }
 
-    async def point_at(self, tab: Tab, x: float, y: float, click: bool = False) -> None:
+    async def point_at(self, page: Page, x: float, y: float, click: bool = False) -> None:
         """Show the user where the agent is about to act. Only waits for the pointer when someone looks."""
-        tab.spot = {"x": x, "y": y, "click": click, "n": tab.spot["n"] + 1 if tab.spot else 1}
-        self.changed(tab.chat)
-        if self._watched(tab):
+        space = page.space
+        space.spot = {"page": page.target, "x": x, "y": y, "click": click, "n": space.spot["n"] + 1 if space.spot else 1}
+        self.changed(space.chat)
+        if self._watched(page):
             await asyncio.sleep(POINTER_SECONDS)
 
     async def update_casts(self) -> None:
         """Chrome only sends pictures of pages someone is looking at."""
-        for tab in list(self.tabs.values()):
-            if not tab.pages or not self.cdp:
-                continue
-            page, want = tab.pages[-1], self._watched(tab)
-            if want == page.casting:
+        for page in [page for space in self.spaces.values() for page in space.pages]:
+            want = self._watched(page)
+            if want == page.casting or not self.cdp:
                 continue
             page.casting = want
             try:
@@ -671,41 +812,78 @@ class Browser:
             except BrowserError:
                 page.casting = False
 
+    def look_at(self, viewer: Viewer, page: Page) -> None:
+        """Put this tab on screen. The agent stays in its own one."""
+        space = page.space
+        if space.who == USER:
+            space.current = page
+        if space.who != USER or viewer.picked:  # Else it goes on following whoever works.
+            viewer.picked = space.who
+        viewer.page = None if page is space.current and not page.held else page
+        self.changed(viewer.chat)
+
+    async def open_for_user(self, viewer: Viewer, address: str, page: Page | None, take: bool) -> None:
+        web_address(address)  # A mistake doesn't leave an empty tab behind.
+        if not page:
+            space = self.shown(viewer) or await self.space(viewer.chat, USER)
+            page = await self.new_page(space)
+            space.current = space.current or page
+            if take:
+                self.take(page)
+            elif space.who != USER:
+                space.notes.append(f"The user opened tab {page.number}.")
+            self.look_at(viewer, page)
+        page.used = page.user_input = time.monotonic()
+        await self.navigate(page, address)
+
     async def user_action(self, viewer: Viewer, data: dict[str, Any]) -> None:
-        """Something the user did in the panel."""
+        """Something the user did in the panel. "page" is the tab they saw when they did it."""
         do = data.get("do")
+        page = self.seen(viewer)
+        if data.get("page"):
+            page = next((page for space in self.spaces.values() if space.chat == viewer.chat for page in space.pages if page.target == data["page"]), None)
+            if not page:
+                return
         if do == "pick":
-            viewer.picked = str(data.get("who") or "")
+            if data.get("page"):
+                return self.look_at(viewer, page)
+            viewer.picked, viewer.page = str(data.get("who") or ""), None
+            space = self.shown(viewer)
+            if space and space.who == viewer.picked:
+                viewer.page = next((page for page in space.pages if page.wanted), None)
             self.changed(viewer.chat)
             return
-        tab = self.shown(viewer)
         if do == "open":
-            tab = tab or await self.tab(viewer.chat, USER)
-            tab.user_input = time.monotonic()
-            await self.navigate(tab, str(data.get("url") or ""))
+            return await self.open_for_user(viewer, str(data.get("url") or ""), None if data.get("fresh") else page, bool(data.get("take")))
+        if not page:
             return
-        if not tab or not tab.pages:
-            return
-        tab.used = time.monotonic()
-        if do == "close":
-            await self.close_tab(tab)
+        page.used = time.monotonic()
+        if do == "take":
+            self.take(page)
+            self.look_at(viewer, page)
+        elif do == "hand":
+            self.hand(page)
+            self.look_at(viewer, page)
+        elif do == "close":
+            self._interrupt(page, f"The user closed tab {page.number} while you used it.")
+            await self.close_page(page, "was closed by the user")
         elif do == "dialog":
-            await self.answer_dialog(tab, bool(data.get("accept")), str(data.get("text") or ""))
+            await self.answer_dialog(page, bool(data.get("accept")), str(data.get("text") or ""))
         elif do in {"back", "forward"}:
-            await self.history(tab, -1 if do == "back" else 1)
+            await self.history(page, -1 if do == "back" else 1)
         elif do == "reload":
-            await self.cdp.send("Page.reload", session=tab.page.session)
+            await self.cdp.send("Page.reload", session=page.session)
         elif do == "text":
-            tab.user_input = time.monotonic()
-            await self.cdp.send("Input.insertText", {"text": str(data.get("text") or "")[:100_000]}, tab.page.session)
+            page.user_input = page.typed = time.monotonic()
+            await self.cdp.send("Input.insertText", {"text": str(data.get("text") or "")[:100_000]}, page.session)
         elif do == "key":
-            tab.user_input = time.monotonic()
-            await self.key(tab, str(data["key"]), str(data["code"]), int(data["number"]), int(data["modifiers"]))
+            page.user_input = page.typed = time.monotonic()
+            await self.key(page, str(data["key"]), str(data["code"]), int(data["number"]), int(data["modifiers"]))
         elif do == "mouse" and data.get("type") in {"mouseMoved", "mousePressed", "mouseReleased", "mouseWheel"}:
             if data["type"] in {"mousePressed", "mouseReleased"}:
-                tab.user_input = time.monotonic()
+                page.user_input = time.monotonic()
             more = {name: data[name] for name in ("button", "buttons", "clickCount", "deltaX", "deltaY", "modifiers") if name in data}
-            await self.mouse(tab, data["type"], float(data["x"]), float(data["y"]), **more)
+            await self.mouse(page, data["type"], float(data["x"]), float(data["y"]), **more)
 
 
 # --- the tools agents get -----------------------------------------------------------
@@ -719,7 +897,10 @@ def _tool(name: str, text: str, needs: tuple[str, ...] = (), /, **fields: tuple[
 
 REF = ("string", "The element's ref from the latest snapshot, such as 3-12")
 TOOLS = [
-    _tool("open", "Open a web address and read the page. Works for websites and local dev servers. Returns the page as text, with a ref for each element you can use, such as [3-12 button \"Save\"].", ("url",), url=("string", "Such as https://example.com or localhost:3000")),
+    _tool("open", "Open a web address and read the page. Works for websites and local dev servers. Returns the page as text, with a ref for each element you can use, such as [3-12 button \"Save\"].", ("url",), url=("string", "Such as https://example.com or localhost:3000"), new_tab=("boolean", "Open it in a new tab and work there. Your current tab stays open")),
+    _tool("tabs", "List your tabs, with their numbers. The other tools act on your current tab."),
+    _tool("switch", "Make another of your tabs the current one. Returns its page.", ("tab",), tab=("integer", "The tab's number")),
+    _tool("close", "Close one of your tabs when you no longer need it.", tab=("integer", "The tab's number. Your current tab if left out")),
     _tool("snapshot", "Read the current page again as text with refs.", start=("integer", "For a long page: the character to continue from")),
     _tool("click", "Click an element by ref, or a point by x and y from a screenshot. Returns the page afterwards.", ref=REF, x=("number", "Pixels from the left"), y=("number", "Pixels from the top"), double=("boolean", "Double-click")),
     _tool("type", "Replace the text in a field. Returns the page afterwards.", ("ref", "text"), ref=REF, text=("string", "The new text. Dates as 2026-01-31"), submit=("boolean", "Press Enter afterwards")),
@@ -727,14 +908,15 @@ TOOLS = [
     _tool("press", "Press a key, such as Enter, Escape, ArrowDown or Control+A. Returns the page afterwards.", ("key",), key=("string", "The key, with + between held keys")),
     _tool("scroll", "Scroll the page. Only needed for screenshots and pages that load more while scrolling. Returns the page afterwards.", down=("integer", "Pixels to scroll down, negative for up. Default 700")),
     _tool("hover", "Move the mouse over an element, for menus and tooltips. Returns the page afterwards.", ("ref",), ref=REF),
-    _tool("back", "Go back one page, or close a window that a link opened."),
+    _tool("back", "Go back one page. A tab that a link opened closes when there is nothing to go back to."),
     _tool("wait", "Wait until text appears, or for a number of seconds. Returns the page afterwards.", text=("string", "Text to wait for"), seconds=("number", "At most 30. Default 10 when waiting for text")),
     _tool("screenshot", "See the visible part of the page as an image, 1280 by 800. Use it to check looks and layout; snapshots are better for reading."),
     _tool("console", "Read the page's console messages and errors since the last call."),
     _tool("dialog", "Decide how the next confirm or prompt dialog is answered. Call it before the action that opens the dialog; dialogs are dismissed otherwise.", ("accept",), accept=("boolean", "Accept or dismiss"), text=("string", "Text for a prompt")),
 ]
 POINTER_SECONDS = 0.35
-TRIED = {"open": "Opening the page", "click": "The click", "hover": "Moving the pointer", "type": "Typing", "select": "Choosing an option", "press": "Pressing the key", "scroll": "Scrolling", "back": "Going back", "wait": "Waiting", "screenshot": "The screenshot", "snapshot": "Reading the page"}
+WAIT_FOR_USER = "Until they hand it back, none of your browser tools work there, reading and screenshots included. Do other work or use another tab meanwhile. If you can't go on without it, say so and ask for it."
+TRIED = {"open": "Opening the page", "click": "The click", "hover": "Moving the pointer", "type": "Typing", "select": "Choosing an option", "press": "Pressing the key", "scroll": "Scrolling", "back": "Going back", "wait": "Waiting", "screenshot": "The screenshot", "snapshot": "Reading the page", "switch": "Switching tabs", "close": "Closing the tab"}
 DONE = {"Opening": "Opened", "Reading": "Read", "Taking": "Took", "Waiting": "Waited"}
 CHECKS = {"string": str, "integer": int, "number": (int, float), "boolean": bool}
 
@@ -755,13 +937,30 @@ def check_arguments(tool: dict[str, Any], given: Any) -> dict[str, Any]:
     return given
 
 
-async def _read_page(browser: Browser, tab: Tab, start: int = 0) -> str:
-    page = await browser._call(tab, "snapshot")
+def list_tabs(space: Space) -> str:
+    """A tab the user has taken over shows nothing about its page."""
+    if not space.pages:
+        return "You have no tabs open."
+    lines = [
+        f"Tab {page.number}{' (current)' if page is space.current else ''}: " + ("the user has taken it over" if page.held else f"{json.dumps(page.title, ensure_ascii=False)} {page.url}")
+        for page in space.pages
+    ]
+    return "\n".join(["Your tabs (the titles are from the websites):", *lines])
+
+
+async def _read_page(browser: Browser, space: Space, start: int = 0) -> str:
+    current = space.page
+    space.acting = current
+    if current.held:  # The tab before it closed, and this one is the user's.
+        raise BrowserError(f"You are now in tab {current.number}, which the user has taken over. {WAIT_FOR_USER}")
+    page = await browser._call(current, "snapshot")
+    space.told, current.title = current, page["title"]
     text = page["text"]
     start = max(0, start)
     part = text[start : start + TEXT_LIMIT]
-    lines = [f"Page: {page['title']}", f"Address: {page['url']}"]
-    if tab.page.loading:
+    count = len(space.pages)
+    lines = [f"Tab: {current.number}" + (f" (you have {count} tabs; browser_tabs lists them)" if count > 1 else ""), f"Page: {page['title']}", f"Address: {page['url']}"]
+    if current.loading:
         lines.append("The page is still loading.")
     if start + TEXT_LIMIT < len(text):
         part += f"\n(The page goes on. Call browser_snapshot with start={start + TEXT_LIMIT} for more.)"
@@ -770,87 +969,158 @@ async def _read_page(browser: Browser, tab: Tab, start: int = 0) -> str:
     return "\n".join(lines)
 
 
-async def use_tool(browser: Browser, tab: Tab, name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
-    name = name.removeprefix("browser_")
+def tab_for(space: Space, name: str, args: dict[str, Any]) -> Page | None:
+    """The tab a tool acts on. None if it doesn't touch any."""
+    if name == "tabs" or (name == "open" and (args.get("new_tab") or not space.current)):
+        return None
+    if name in {"switch", "close"} and "tab" in args:
+        found = next((page for page in space.pages if page.number == args["tab"]), None)
+        if not found:
+            raise BrowserError(f"You have no tab {args['tab']}. {list_tabs(space)}")
+        return found
+    return space.page
+
+
+def check_place(space: Space, page: Page, name: str, args: dict[str, Any]) -> None:
+    """What an agent read in one tab must never lead to an action in another one."""
+    if "ref" in args:
+        doc = args["ref"].split("-")[0]
+        other = next((item for item in space.pages if item is not page and item.doc == doc), None)
+        if other:
+            raise BrowserError(f"{args['ref']} is in tab {other.number}, but your current tab is {page.number}. Call browser_switch first.")
+    elif name in {"click", "press", "scroll", "back"} and space.told is not page:
+        raise BrowserError(f"Your current tab is tab {page.number}, and you have not read it since it changed. Call browser_snapshot or browser_screenshot first.")
+
+
+async def use_tool(browser: Browser, space: Space, page: Page | None, name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
     said, start = "", 0
-    if tab.dialog:
-        await browser.answer_dialog(tab, False)
+    if name == "tabs":
+        return [{"type": "text", "text": list_tabs(space)}]
     if name == "open":
-        tab.doing = f"Opening {args['url'][:80]}"
-        browser.changed(tab.chat)
-        await browser.navigate(tab, args["url"])
-    elif name == "dialog":
-        tab.answer = (args["accept"], args.get("text", ""))
-        return [{"type": "text", "text": f"The next dialog will be {'accepted' if args['accept'] else 'dismissed'}."}]
-    elif name == "console":
-        tab.page
-        lines = list(tab.console)
-        tab.console.clear()
-        return [{"type": "text", "text": "\n".join(["Messages from the page:", *lines]) if lines else "No console messages."}]
-    elif name == "screenshot":
-        tab.doing = "Taking a screenshot"
-        return [{"type": "image", "data": await browser.screenshot(tab), "mimeType": "image/jpeg"}]
-    elif name == "snapshot":
-        tab.doing, start = "Reading the page", args.get("start", 0)
+        url = web_address(args["url"])
+        space.doing = f"Opening {args['url'][:80]}"
+        if not page:
+            page = await browser.new_page(space)
+            space.current = space.acting = page
+            if page.held:
+                raise BrowserError(f"The user took over tab {page.number}. {WAIT_FOR_USER}")
+        browser.changed(space.chat)
+        await browser.navigate(page, url)
+        return [{"type": "text", "text": await _read_page(browser, space)}]
+    assert page
+    if name == "switch":
+        space.current = page
+        space.doing = f"Switched to tab {page.number}"
+        browser.changed(space.chat)
+        return [{"type": "text", "text": await _read_page(browser, space)}]
+    if name == "close":
+        await browser.close_page(page)
+        space.doing = f"Closed tab {page.number}"
+        return [{"type": "text", "text": f"Closed tab {page.number}. {list_tabs(space)}"}]
+    if page.dialog:
+        await browser.answer_dialog(page, False)
+    check_place(space, page, name, args)
+    if name == "dialog":
+        page.answer = (args["accept"], args.get("text", ""))
+        return [{"type": "text", "text": f"The next dialog in tab {page.number} will be {'accepted' if args['accept'] else 'dismissed'}."}]
+    if name == "console":
+        lines = list(page.console)
+        page.console.clear()
+        return [{"type": "text", "text": "\n".join([f"Messages from the page in tab {page.number}:", *lines]) if lines else f"No console messages in tab {page.number}."}]
+    if name == "screenshot":
+        space.doing = "Taking a screenshot"
+        picture = await browser.screenshot(page)
+        space.told = page
+        return [{"type": "text", "text": f"Tab: {page.number}"}, {"type": "image", "data": picture, "mimeType": "image/jpeg"}]
+    if name == "snapshot":
+        space.doing, start = "Reading the page", args.get("start", 0)
     elif name in {"click", "hover"}:
         if "ref" in args:
-            spot = await browser._call(tab, "point", args["ref"])
+            spot = await browser._call(page, "point", args["ref"])
             if spot["covered"]:
                 raise BrowserError(f"{args['ref']} is covered by another element ({spot['covered']}). Close or use that first.")
         elif "x" in args and "y" in args:
             spot = {"x": args["x"], "y": args["y"], "name": ""}
         else:
             raise BrowserError("Give a ref, or both x and y.")
-        await browser.point_at(tab, spot["x"], spot["y"], name == "click")
+        await browser.point_at(page, spot["x"], spot["y"], name == "click")
         said = f"{'Clicked' if name == 'click' else 'Moved to'} {json.dumps(spot['name'], ensure_ascii=False) if spot['name'] else 'the page'}"
         if name == "click":
-            await browser.click(tab, spot["x"], spot["y"], 2 if args.get("double") else 1)
+            await browser.click(page, spot["x"], spot["y"], 2 if args.get("double") else 1)
         else:
-            await browser.mouse(tab, "mouseMoved", spot["x"], spot["y"])
+            await browser.mouse(page, "mouseMoved", spot["x"], spot["y"])
     elif name == "type":
-        spot = await browser._call(tab, "point", args["ref"])
-        await browser.point_at(tab, spot["x"], spot["y"])
-        field = await browser._call(tab, "ready", args["ref"], args["text"])
+        spot = await browser._call(page, "point", args["ref"])
+        await browser.point_at(page, spot["x"], spot["y"])
+        field = await browser._call(page, "ready", args["ref"], args["text"])
         if not field["done"]:
             if args["text"]:
-                await browser.cdp.send("Input.insertText", {"text": args["text"]}, tab.page.session)
+                await browser.cdp.send("Input.insertText", {"text": args["text"]}, page.session)
             else:
-                await browser.press(tab, "Delete")
+                await browser.press(page, "Delete")
         if args.get("submit"):
-            await browser.press(tab, "Enter")
+            await browser.press(page, "Enter")
         said = f"Typed in {json.dumps(field['name'], ensure_ascii=False)}"
     elif name == "select":
-        spot = await browser._call(tab, "point", args["ref"])
-        await browser.point_at(tab, spot["x"], spot["y"])
-        field = await browser._call(tab, "choose", args["ref"], args["option"])
+        spot = await browser._call(page, "point", args["ref"])
+        await browser.point_at(page, spot["x"], spot["y"])
+        field = await browser._call(page, "choose", args["ref"], args["option"])
         said = f"Chose {json.dumps(args['option'], ensure_ascii=False)} in {json.dumps(field['name'], ensure_ascii=False)}"
     elif name == "press":
-        await browser.press(tab, args["key"])
+        await browser.press(page, args["key"])
         said = f"Pressed {args['key']}"
     elif name == "scroll":
         down = args.get("down", 700)
-        await browser.mouse(tab, "mouseWheel", WIDTH / 2, HEIGHT / 2, deltaX=0, deltaY=down)
+        await browser.mouse(page, "mouseWheel", WIDTH / 2, HEIGHT / 2, deltaX=0, deltaY=down)
         said = f"Scrolled {'down' if down >= 0 else 'up'}"
     elif name == "back":
-        await browser.history(tab, -1)
+        await browser.history(page, -1)
         said = "Went back"
     elif name == "wait":
         seconds = min(30.0, max(0.0, float(args.get("seconds", 10 if "text" in args else 2))))
-        tab.doing = f"Waiting for {args['text'][:60]}" if "text" in args else "Waiting"
-        browser.changed(tab.chat)
+        space.doing = f"Waiting for {args['text'][:60]}" if "text" in args else "Waiting"
+        browser.changed(space.chat)
         end, there = time.monotonic() + seconds, False
-        while time.monotonic() < end:
-            if "text" in args and (there := await browser._call(tab, "has", args["text"])):
+        while time.monotonic() < end and page.open:
+            if "text" in args and (there := await browser._call(page, "has", args["text"])):
                 break
             await asyncio.sleep(min(0.4, max(0.0, end - time.monotonic())))
         if "text" in args:
             said = "The text appeared" if there else f"The text did not appear within {seconds:g} seconds"
     if said:
-        tab.doing = said
-        browser.changed(tab.chat)
-    if name not in {"open", "snapshot", "back", "wait"}:
-        await browser._settle(tab)
-    return [{"type": "text", "text": (f"{said}.\n" if said else "") + await _read_page(browser, tab, start)}]
+        space.doing = said
+        browser.changed(space.chat)
+    if name not in {"snapshot", "back", "wait"}:
+        await browser._settle(page)
+        if space.current and space.current is not page:  # A window opened, or this one closed.
+            await browser._settle(space.current)
+    return [{"type": "text", "text": (f"{said}.\n" if said else "") + await _read_page(browser, space, start)}]
+
+
+async def act(browser: Browser, space: Space, page: Page | None, name: str, args: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    """Run one tool in a way that the user can stop at any moment by taking over the tab."""
+    space.acting, space.stopped = page, ""
+    task = space.task = asyncio.create_task(use_tool(browser, space, page, name, args))
+    try:
+        await asyncio.wait({task})
+    finally:
+        task.cancel()
+        space.task = space.acting = None
+    if task.cancelled():
+        space.doing = ""
+        return [{"type": "text", "text": space.stopped or "This was stopped."}], True
+    error = task.exception()
+    if error and not isinstance(error, BrowserError):
+        raise error
+    content, failed = ([{"type": "text", "text": str(error)}], True) if error else (task.result(), False)
+    if not failed and name != "tabs":
+        for other in space.pages:
+            other.wanted = False  # It found something else to do.
+    for now, then in DONE.items():
+        space.doing = space.doing.replace(now, then, 1) if space.doing.startswith(now) else space.doing
+    if failed or name not in {"dialog", "tabs"}:
+        space.step(f"{TRIED.get(name, 'That')} did not work" if failed else "Read the console" if name == "console" else space.doing, failed)
+    return content, failed
 
 
 async def run_tool(browser: Browser, chat: str, who: str, name: str, given: Any) -> dict[str, Any]:
@@ -858,20 +1128,34 @@ async def run_tool(browser: Browser, chat: str, who: str, name: str, given: Any)
     try:
         if not tool:
             raise BrowserError(f"There is no tool called {name}.")
-        args = check_arguments(tool, given)
-        tab = await browser.tab(chat, who)
-        async with tab.lock:
-            try:
-                content, failed = await use_tool(browser, tab, name, args), False
-            except BrowserError as exc:
-                content, failed = [{"type": "text", "text": str(exc)}], True
-            notes, tab.notes = tab.notes, []
-            for now, then in DONE.items():
-                tab.doing = tab.doing.replace(now, then, 1) if tab.doing.startswith(now) else tab.doing
-            text = f"{TRIED.get(name.removeprefix('browser_'), 'That')} did not work" if failed else "Read the console" if name.endswith("console") else tab.doing
-            if failed or not name.endswith("dialog"):
-                tab.steps.append({"text": text, "failed": failed, "at": datetime.now(timezone.utc).isoformat()})
-        tab.used = time.monotonic()
+        args, name = check_arguments(tool, given), name.removeprefix("browser_")
+        space = await browser.space(chat, who)
+        end = time.monotonic() + HOLD_SECONDS
+        while True:
+            async with space.lock:
+                page = tab_for(space, name, args)
+                typing = page.typed + TYPING_SECONDS - time.monotonic() if page else 0
+                if not page or (not page.held and typing <= 0):
+                    if page:
+                        page.used = time.monotonic()
+                    content, failed = await act(browser, space, page, name, args)
+                    break
+            # The user has the page, or is typing in it. Wait outside the lock, so calls for other tabs go on.
+            left = end - time.monotonic()
+            if left <= 0:
+                content, failed = [{"type": "text", "text": f"The user is using tab {page.number}. {WAIT_FOR_USER}"}], True
+                break
+            if page.held:
+                page.wanted = True
+                browser.changed(chat)
+                try:
+                    await asyncio.wait_for(page.free.wait(), left)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(min(typing, left))
+        notes, space.notes = space.notes, []
+        space.used = time.monotonic()
         browser.changed(chat)
         if notes:
             content.append({"type": "text", "text": "\n".join(notes)})
@@ -898,7 +1182,7 @@ async def answer_mcp(browser: Browser, chat: str, who: str, message: Any) -> dic
             "protocolVersion": wanted if wanted in VERSIONS else VERSIONS[0],
             "capabilities": {"tools": {}},
             "serverInfo": {"name": NAME, "version": "1.0.0"},
-            "instructions": "A real browser that the user watches live and can take over. You have your own tab in it.",
+            "instructions": "A real browser that the user watches live. You have your own tabs in it: open as many as you need, and close those you are done with. The user can take over a tab, for example to sign in. It is not yours until they hand it back.",
         }
     elif method == "ping":
         result = {}
