@@ -1,0 +1,623 @@
+"""FastAPI UI for local Claude, Codex, and Cursor agents."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import agent_files
+from . import agents
+from . import browser
+from . import chats
+from . import files
+from . import security
+from . import mcps
+from . import skills
+
+ROOT = Path(__file__).resolve().parent
+STATIC = ROOT / "static"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.browser = browser.Browser()
+    agents.backfill_timeline()
+    agents.resume_loop()
+    yield
+    await app.state.browser.stop()
+
+
+app = FastAPI(title="stationcrew", lifespan=lifespan)
+app.middleware("http")(security.guard)
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+class CreateAgentBody(BaseModel):
+    name: str = Field(min_length=1, max_length=32)
+    runtime: str
+    role: str = Field(min_length=1, max_length=80)
+    instructions: str = ""
+    model: str = ""
+    parallel: bool | None = None
+
+
+class SendBody(BaseModel):
+    message: str = Field(min_length=1)
+
+
+class MemoryBody(BaseModel):
+    text: str = ""
+    project: str | None = None
+
+
+class NewChatBody(SendBody):
+    project: str | None = None
+    models: dict[str, str | dict[str, str]] = {}
+
+
+class ModelBody(BaseModel):
+    agent: str
+    model: str = ""
+    runtime: str = ""
+
+
+class FolderBody(BaseModel):
+    path: str = Field(min_length=1, max_length=1000)
+    pinned: bool = True
+
+
+class CommandItem(BaseModel):
+    name: str
+    action: str
+    usage: str = ""
+    help: str = ""
+    enabled: bool = True
+
+
+class CommandsBody(BaseModel):
+    commands: list[CommandItem]
+
+
+class PresetBody(BaseModel):
+    runtime: str
+    model: str | None = None
+    parallel: bool | None = None
+    role: str = Field(min_length=1, max_length=80)
+    instructions: str = ""
+
+
+class FlagBody(BaseModel):
+    value: bool = True
+
+
+class TitleBody(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+
+class SkillBody(BaseModel):
+    text: str = Field(min_length=1, max_length=500_000)
+    version: str
+
+
+class ImportBody(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=500)
+
+
+class McpAddBody(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+    runtimes: list[str]
+    url: str = Field(default="", max_length=2000)
+    command: str = Field(default="", max_length=4000)
+    fields: dict[str, str] = {}
+
+
+# Server names may contain almost any character, so they travel in the body, not the address.
+class McpBody(BaseModel):
+    id: str
+    on: bool = True
+
+
+class ReadBody(BaseModel):
+    upto: int
+
+
+def api_error(exc: agents.AgentError) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC / "next.html")
+
+
+@app.get("/classic")
+def classic() -> FileResponse:
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/api/agents")
+def get_agents() -> dict:
+    project = agents.current_project()
+    return {
+        "agents": agents.list_snapshots(),
+        "killed": agents.list_killed(),
+        "project": str(project) if project else None,
+        "loop": agents.loop_snapshot(),
+        "memory": agents.team.read_memory(),
+        "team_root": str(agents.team.team_root()),
+    }
+
+
+@app.exception_handler(agents.AgentError)
+@app.exception_handler(chats.ChatError)
+@app.exception_handler(skills.SkillError)
+@app.exception_handler(mcps.McpError)
+@app.exception_handler(files.FileError)
+def user_error(_request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.get("/api/chats")
+def get_chats() -> dict:
+    project = agents.current_project()
+    tabs = list(app.state.browser.tabs.values()) if hasattr(app.state, "browser") else []
+    browsing = sorted({tab.chat for tab in tabs if tab.pages})
+    return {"chats": agents.list_chats(), "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder()}
+
+
+@app.post("/api/chats")
+def post_chat(body: NewChatBody) -> dict:
+    return {"chat": agents.send_chat(None, body.message, body.project, body.models)}
+
+
+@app.get("/api/folders")
+def get_folders() -> dict:
+    return agents.list_folders()
+
+
+@app.post("/api/folders/pin")
+def post_folder_pin(body: FolderBody) -> dict:
+    agents.pin_folder(body.path, body.pinned)
+    return agents.list_folders()
+
+
+@app.post("/api/folders/default")
+def post_folder_default(body: FolderBody) -> dict:
+    return {"folder": agents.set_default_folder(body.path)}
+
+
+@app.post("/api/folders/pick")
+def post_folder_pick() -> dict:
+    start = agents.default_folder()
+    chosen = agents.choose_folder(Path(start) if start else Path.home())
+    return {"path": str(agents.check_folder(chosen)) if chosen else None}
+
+
+@app.post("/api/chats/{chat_id}/folder")
+def post_chat_folder(chat_id: str, body: FolderBody) -> dict:
+    return {"chat": agents.move_chat(chat_id, body.path)}
+
+
+@app.post("/api/chats/{chat_id}/model")
+def post_chat_model(chat_id: str, body: ModelBody) -> dict:
+    return {"models": agents.set_chat_models(chat_id, {body.agent: {"runtime": body.runtime, "model": body.model}})}
+
+
+@app.get("/api/models/{runtime}")
+def get_models(runtime: str) -> dict:
+    return agents.list_models(runtime)
+
+
+@app.get("/api/chats/{chat_id}")
+def get_chat(chat_id: str) -> dict:
+    return agents.chat_detail(chat_id)
+
+
+@app.post("/api/chats/{chat_id}/send")
+def post_chat_message(chat_id: str, body: SendBody) -> dict:
+    return {"chat": agents.send_chat(chat_id, body.message)}
+
+
+@app.post("/api/chats/{chat_id}/stop")
+def post_chat_stop(chat_id: str) -> dict:
+    agents.stop_chat(chat_id)
+    return {"ok": True}
+
+
+@app.post("/api/chats/{chat_id}/read")
+def post_chat_read(chat_id: str, body: ReadBody) -> dict:
+    return {"chat": chats.mark_read(chat_id, body.upto)}
+
+
+@app.post("/api/chats/{chat_id}/title")
+def post_chat_title(chat_id: str, body: TitleBody) -> dict:
+    return {"chat": chats.update_chat(chat_id, title=body.title.strip() or "Untitled")}
+
+
+@app.post("/api/chats/{chat_id}/archive")
+def post_chat_archive(chat_id: str, body: FlagBody) -> dict:
+    if body.value:
+        agents.stop_chat(chat_id)
+    return {"chat": chats.update_chat(chat_id, archived=body.value)}
+
+
+@app.get("/api/files")
+def get_files(root: str, path: str = "") -> dict:
+    return files.list_dir(root, path)
+
+
+@app.get("/api/files/open")
+def get_file(root: str, path: str) -> dict:
+    return files.open_path(root, path)
+
+
+@app.get("/api/files/search")
+def get_file_search(root: str, q: str) -> dict:
+    return files.search(root, q)
+
+
+@app.get("/api/files/image")
+def get_file_image(root: str, path: str) -> FileResponse:
+    full, kind = files.image(root, path)
+    # An SVG can carry scripts; the sandbox stops them if it is opened on its own.
+    headers = {"Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"}
+    return FileResponse(full, media_type=kind, headers=headers)
+
+
+@app.get("/api/catalog")
+def get_catalog() -> dict:
+    return {"skills": skills.catalog()}
+
+
+@app.get("/api/catalog/{skill_id}")
+def get_catalog_skill(skill_id: str) -> dict:
+    return skills.detail(skill_id)
+
+
+@app.get("/api/catalog/{skill_id}/file")
+def get_catalog_file(skill_id: str, name: str) -> dict:
+    return skills.read_file(skill_id, name)
+
+
+@app.post("/api/catalog/{skill_id}")
+def post_catalog_skill(skill_id: str, body: SkillBody) -> dict:
+    return skills.save(skill_id, body.text, body.version)
+
+
+@app.get("/api/agent-files")
+def get_agent_files() -> dict:
+    return {"files": agent_files.catalog()}
+
+
+@app.post("/api/agent-files/import")
+def post_agent_files(body: ImportBody) -> dict:
+    return agent_files.import_agents(body.ids)
+
+
+@app.get("/api/mcp")
+def get_mcp() -> dict:
+    return {"servers": mcps.catalog()}
+
+
+@app.post("/api/mcp")
+def post_mcp(body: McpAddBody) -> dict:
+    return mcps.add(body.name, body.runtimes, body.url, body.command, body.fields)
+
+
+@app.post("/api/mcp/switch")
+def post_mcp_switch(body: McpBody) -> dict:
+    return {"server": mcps.set_on(body.id, body.on)}
+
+
+@app.post("/api/mcp/remove")
+def post_mcp_remove(body: McpBody) -> dict:
+    mcps.remove(body.id)
+    return {"ok": True}
+
+
+@app.post("/api/mcp/check")
+def post_mcp_check() -> dict:
+    return mcps.check()
+
+
+@app.post("/api/mcp/sign-in")
+def post_mcp_sign_in(body: McpBody) -> dict:
+    mcps.sign_in(body.id)
+    return {"ok": True}
+
+
+@app.get("/api/presets")
+def get_presets() -> dict:
+    return {
+        "presets": [agents.preset_view(item) for item in agents.presets()],
+        "removed": [agents.preset_view(item) for item in agents.team_agents().values() if item["killed"]],
+    }
+
+
+@app.post("/api/presets/{name}")
+def post_preset(name: str, body: PresetBody) -> dict:
+    return {"preset": agents.save_preset(name, body.runtime, body.role, body.instructions, body.model, body.parallel)}
+
+
+@app.post("/api/presets/{name}/remove")
+def post_preset_remove(name: str, body: FlagBody) -> dict:
+    agents.remove_preset(name, body.value)
+    return {"ok": True}
+
+
+@app.post("/api/loop/stop")
+def stop_loop() -> dict:
+    agents.stop_loop("stopped from UI")
+    return {"loop": agents.loop_snapshot()}
+
+
+@app.post("/api/loop/pause")
+def pause_loop() -> dict:
+    try:
+        agents.pause_loop()
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+    return {"loop": agents.loop_snapshot()}
+
+
+@app.post("/api/loop/resume")
+def resume_loop() -> dict:
+    try:
+        agents.unpause_loop()
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+    return {"loop": agents.loop_snapshot()}
+
+
+@app.post("/api/loop/interrupt")
+def interrupt_loop(body: SendBody) -> dict:
+    try:
+        agents.interrupt_loop(body.message)
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+    return {"loop": agents.loop_snapshot()}
+
+
+@app.get("/api/timeline")
+def get_timeline() -> dict:
+    return {
+        "events": agents.team.read_timeline(),
+        "messages": agents.team.thread_messages(),
+    }
+
+
+@app.get("/api/master")
+def get_master() -> dict:
+    orchestrator = agents.find_orchestrator()
+    skills = []
+    if orchestrator:
+        skills = agents.list_skills(agents.require_agent(orchestrator)["runtime"])
+    return {
+        "orchestrator": orchestrator,
+        "messages": agents.team.thread_messages(),
+        "skills": skills,
+        "loop": agents.loop_snapshot(),
+    }
+
+
+@app.post("/api/master")
+def post_master(body: SendBody) -> dict:
+    try:
+        agents.send_master(body.message)
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+    return {
+        "orchestrator": agents.find_orchestrator(),
+        "messages": agents.team.thread_messages(),
+        "loop": agents.loop_snapshot(),
+    }
+
+
+@app.get("/api/commands")
+def get_commands() -> dict:
+    try:
+        return {
+            "commands": agents.commands.load_commands(),
+            "actions": sorted(agents.commands.ACTIONS),
+        }
+    except agents.commands.CommandError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/commands")
+def post_commands(body: CommandsBody) -> dict:
+    try:
+        saved = agents.commands.save_commands([item.model_dump() for item in body.commands])
+    except agents.commands.CommandError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"commands": saved, "actions": sorted(agents.commands.ACTIONS)}
+
+
+@app.post("/api/commands/reset")
+def reset_commands() -> dict:
+    return {
+        "commands": agents.commands.reset_commands(),
+        "actions": sorted(agents.commands.ACTIONS),
+    }
+
+
+@app.get("/api/memory")
+def get_memory(project: str | None = None) -> dict:
+    folder = agents.known_folder(project)
+    return {"text": agents.team.read_memory(folder), "path": str(agents.team.memory_path(folder))}
+
+
+@app.post("/api/memory")
+def post_memory(body: MemoryBody) -> dict:
+    folder = agents.known_folder(body.project)
+    return {"text": agents.team.write_memory(body.text, folder), "path": str(agents.team.memory_path(folder))}
+
+
+@app.post("/api/project/pick")
+def pick_project() -> dict:
+    try:
+        return agents.pick_project_folder()
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+
+
+@app.get("/api/skills")
+def get_skills(runtime: str | None = None) -> dict:
+    return {"skills": agents.list_skills(runtime)}
+
+
+@app.post("/api/agents")
+def post_agent(body: CreateAgentBody) -> dict:
+    try:
+        agent = agents.create_agent(
+            body.name,
+            body.runtime,
+            body.role,
+            body.instructions,
+            model=body.model,
+            parallel=body.parallel,
+        )
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+    return {"agent": agent}
+
+
+@app.get("/api/agents/{name}")
+def get_agent(name: str) -> dict:
+    try:
+        agent = agents.snapshot_agent(name)
+        return {
+            "agent": agent,
+            "messages": agents.chat_messages(name),
+            "skills": agents.list_skills(agent["runtime"]),
+        }
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+
+
+@app.post("/api/agents/{name}/start")
+def start_agent(name: str) -> dict:
+    try:
+        agents.start_agent(name, reopen_terminal=False)
+        return {"agent": agents.snapshot_agent(name)}
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+
+
+@app.post("/api/agents/{name}/send")
+def send_agent(name: str, body: SendBody) -> dict:
+    try:
+        agents.send_message(name, body.message)
+        return {
+            "agent": agents.snapshot_agent(name),
+            "messages": agents.chat_messages(name),
+        }
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+
+
+@app.post("/api/agents/{name}/kill")
+def kill_agent(name: str) -> dict:
+    try:
+        agents.kill_agent(name)
+        return {"ok": True, "name": name}
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+
+
+@app.post("/api/agents/{name}/restore")
+def restore_agent(name: str) -> dict:
+    try:
+        return {"agent": agents.restore_agent(name)}
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+
+
+@app.post("/api/agents/{name}/respawn")
+def respawn_agent(name: str) -> dict:
+    try:
+        agents.respawn_agent(name)
+        return {"agent": agents.snapshot_agent(name)}
+    except agents.AgentError as exc:
+        raise api_error(exc) from exc
+
+
+# --- the browser ---
+
+
+@app.post("/mcp/browser/{name}")
+async def post_browser_mcp(name: str, request: Request) -> Response:
+    """The browser tools of one agent, over MCP."""
+    if not browser.allowed(name, request.headers.get("authorization")):
+        return JSONResponse(status_code=401, content={"detail": "Wrong key."})
+    agent = agents.agent_configs().get(name)
+    if not agent or not agent.get("chat"):
+        return JSONResponse(status_code=404, content={"detail": "This agent has no browser."})
+    if request.headers.get("mcp-protocol-version", browser.VERSIONS[0]) not in browser.VERSIONS:
+        return Response(status_code=400)  # Newer clients then fall back to a version listed here.
+    try:
+        message = await request.json()
+    except ValueError:
+        return JSONResponse(status_code=400, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Not valid JSON"}})
+    reply = await browser.answer_mcp(app.state.browser, str(agent["chat"]), agent["alias"], message)
+    return JSONResponse(reply) if reply else Response(status_code=202)
+
+
+@app.websocket("/api/chats/{chat_id}/browser")
+async def live_browser(socket: WebSocket, chat_id: str) -> None:
+    """The Browser panel: pictures of the page one way, the user's mouse and keyboard the other."""
+    if not security.socket_allowed(socket):
+        await socket.close(1008)
+        return
+    try:
+        chats.get_chat(chat_id)
+    except chats.ChatError:
+        await socket.close(1008)
+        return
+    await socket.accept()
+    shared: browser.Browser = app.state.browser
+    viewer = browser.Viewer(chat_id)
+    shared.viewers.add(viewer)
+    viewer.wake.set()
+
+    async def show() -> None:
+        state = frame = None
+        while True:
+            await viewer.wake.wait()
+            viewer.wake.clear()
+            await shared.update_casts()
+            now, tab = shared.state(viewer), shared.shown(viewer)
+            if now != state:
+                state = now
+                await socket.send_json(state)
+            if tab and tab.frame and tab.frame is not frame:
+                frame = tab.frame
+                await socket.send_bytes(frame)
+
+    async def listen() -> None:
+        while True:
+            data = await socket.receive_json()
+            try:
+                await shared.user_action(viewer, data)
+            except browser.BrowserError as exc:
+                await socket.send_json({"error": str(exc)})
+            except (KeyError, TypeError, ValueError):
+                pass  # Not something our page sends.
+
+    jobs = [asyncio.create_task(show()), asyncio.create_task(listen())]
+    try:
+        done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+        for job in done:
+            if not isinstance(job.exception(), (WebSocketDisconnect, RuntimeError, type(None))):
+                raise job.exception()
+    finally:
+        for job in jobs:
+            job.cancel()
+        shared.viewers.discard(viewer)
+        await shared.update_casts()

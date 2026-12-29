@@ -1,0 +1,10 @@
+{
+  "name": "stationcrew",
+  "version": "0.1.0",
+  "description": "Run a team of coding agents (Claude Code, Codex, Cursor) on your own computer, from the browser.",
+  "keywords": ["agents", "claude-code", "codex", "cursor", "orchestrator"],
+  "license": "Apache-2.0",
+  "bin": { "stationcrew": "stationcrew.js" },
+  "files": ["stationcrew.js"],
+  "engines": { "node": ">=18" }
+}

@@ -1,0 +1,1354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>stationcrew</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#ffffff, #171717);
+  --side: light-dark(#f3f3f3, #101010);
+  --hover: light-dark(#e8e8e8, #222222);
+  --pick: light-dark(#dedede, #2d2d2d);
+  --line: light-dark(#dcdcdc, #303030);
+  --ink: light-dark(#161616, #f0f0f0);
+  --soft: light-dark(#5c5c5c, #a6a6a6);
+  --run: light-dark(#1d56d8, #7ea6ff);
+  --run-bg: light-dark(#dfe8ff, #1d2c52);
+  --ask: light-dark(#b8320a, #ff9468);
+  --ask-bg: light-dark(#ffeae1, #3a1f14);
+  --bad: light-dark(#b3142b, #ff8593);
+  --strip: light-dark(#e6e6e6, #333333);
+  --work: light-dark(#262626, #d8d8d8);
+  --work-ink: light-dark(#ffffff, #161616);
+  --mono: "Cascadia Code", Consolas, monospace;
+}
+* { box-sizing: border-box; min-width: 0; scrollbar-width: thin; scrollbar-color: light-dark(#b8b8b8, #4a4a4a) transparent; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  display: grid; grid-template: auto minmax(0, 1fr) / 272px minmax(0, 1fr) 256px;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: 0; background: none; padding: 0; text-align: inherit; }
+:focus-visible { outline: 2px solid var(--run); outline-offset: 2px; }
+h1, h2, h3, p { margin: 0; }
+.soft { color: var(--soft); }
+.small { font-size: 13px; }
+.num { font-variant-numeric: tabular-nums; }
+
+.btn { border: 1px solid var(--line); background: var(--bg); border-radius: 6px; padding: 5px 12px; font-weight: 600; white-space: nowrap; }
+.btn:hover { background: var(--hover); }
+.btn.main { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.btn.main:hover { opacity: .85; }
+.btn.bad { color: var(--bad); }
+.btn:disabled { opacity: .45; cursor: default; }
+.field { width: 100%; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); padding: 7px 10px; }
+textarea.field { resize: vertical; }
+body { grid-template: auto minmax(0, 1fr) / 296px minmax(0, 1fr); }
+.offline { grid-column: 1 / -1; background: var(--bad); color: var(--bg); padding: 8px 16px; font-weight: 600; }
+
+/* chat list */
+.side { grid-row: 2; background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.side .head { padding: 12px; display: grid; gap: 8px; }
+.side .head .btn { text-align: center; padding: 8px; }
+.list { flex: 1; overflow: auto; padding: 0 8px 12px; }
+.item { display: block; width: 100%; padding: 9px 10px; border-radius: 8px; }
+.item:hover { background: var(--hover); }
+.item.on { background: var(--pick); }
+.chatrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; }
+.chatrow > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chatrow .p, .chatrow time { font-size: 13px; color: var(--soft); }
+.chatrow.new b { font-weight: 700; }
+.chatrow b { font-weight: 400; }
+.chatrow.new .p { color: var(--ink); }
+.chatrow .p.run { color: var(--run); font-weight: 600; }
+.chatrow .p.ask { color: var(--ask); font-weight: 600; }
+.count { justify-self: end; background: var(--run); color: var(--bg); border-radius: 10px; min-width: 20px; text-align: center; font-size: 13px; line-height: 20px; padding: 0 6px; font-weight: 700; }
+.foot { border-top: 1px solid var(--line); padding: 8px; }
+.archived summary { cursor: pointer; padding: 12px 10px 4px; font-size: 13px; font-weight: 600; color: var(--soft); }
+
+main { grid-row: 2; display: flex; flex-direction: column; min-height: 0; position: relative; }
+.view { flex: 1; overflow: auto; scrollbar-gutter: stable both-edges; padding: 28px 32px 32px; }
+.col { max-width: 760px; margin: 0 auto; }
+.title { font-size: 26px; line-height: 1.25; font-weight: 650; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.meta { color: var(--soft); margin-top: 6px; overflow-wrap: anywhere; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
+.bar .grow { flex: 1 1 260px; }
+.chathead { display: flex; align-items: center; gap: 8px; padding: 9px 16px; border-bottom: 1px solid var(--line); }
+.chathead .names { flex: 1; }
+.chathead h1 { font-size: 15px; font-weight: 650; }
+.chathead h1, .chathead p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* conversation */
+.talk { display: grid; gap: 22px; font-size: 15px; line-height: 1.6; }
+.you { justify-self: end; max-width: 85%; background: var(--side); border-radius: 12px; padding: 10px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.from { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 0 12px; }
+.face { width: 32px; height: 32px; border-radius: 8px; background: var(--strip); display: grid; place-items: center; font-weight: 700; font-size: 14px; }
+.face.m { background: var(--work); color: var(--work-ink); }
+.who { font-size: 14px; line-height: 20px; margin-bottom: 4px; }
+.who span { color: var(--soft); font-size: 13px; }
+.asked { background: var(--ask-bg); border-radius: 10px; padding: 14px 16px; }
+.asked .who b { color: var(--ask); }
+.cut { max-height: 300px; overflow: hidden; -webkit-mask: linear-gradient(#000 78%, transparent); mask: linear-gradient(#000 78%, transparent); }
+.more { font-weight: 600; font-size: 13px; text-decoration: underline; margin-top: 6px; }
+.hand, .line { margin-left: 44px; font-size: 13px; color: var(--soft); overflow-wrap: anywhere; }
+.hand summary { cursor: pointer; list-style: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hand summary::-webkit-details-marker { display: none; }
+.hand summary b { color: var(--ink); }
+.hand .md { margin-top: 8px; color: var(--ink); font-size: 14px; }
+.line.stop { color: var(--bad); }
+.new-line { display: flex; align-items: center; gap: 10px; color: var(--run); font-size: 13px; font-weight: 600; }
+.new-line::after { content: ""; flex: 1; border-top: 1px solid var(--run); }
+.live { color: var(--run); }
+/* who worked: one segment per turn, width = time taken */
+.relay { display: flex; gap: 2px; overflow-x: auto; border-radius: 8px; margin: 4px 0 24px; }
+.seg { flex: 1 1 0; min-width: 104px; padding: 8px 12px; background: var(--strip); font-size: 14px; line-height: 20px; }
+.seg b, .seg span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.seg span { font-size: 13px; }
+.seg.w { background: var(--work); color: var(--work-ink); }
+.seg.now { background: var(--run-bg); color: var(--run); }
+/* agents that worked at the same time: one lane each, on a shared time scale */
+.lanes { flex: 1 1 0; min-width: 220px; display: grid; gap: 2px; }
+.lane { display: flex; background: var(--strip); }
+.lane .seg { flex-basis: 0; min-width: 170px; padding: 4px 12px; display: flex; gap: 8px; align-items: baseline; }
+.lane .seg span { flex: none; }
+.lane i { flex: 0 1 0; }
+.check { display: flex !important; align-items: baseline; gap: 8px; }
+.check span { font-weight: 400; color: var(--soft); }
+.live .face { background: var(--run-bg); }
+.live p.note { color: var(--soft); font-size: 13px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.jump { position: absolute; bottom: 132px; left: 50%; transform: translateX(-50%); background: var(--run); color: var(--bg); border-radius: 16px; padding: 5px 14px; font-weight: 600; z-index: 2; }
+
+/* files panel */
+body.files { grid-template-columns: 296px minmax(0, 1fr) minmax(320px, 40%); }
+body.files.wide { grid-template-columns: 296px 0 minmax(0, 1fr); }
+body.files.wide main { visibility: hidden; }
+.fpanel { grid-row: 2; grid-column: 3; border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+.fpanel .ftop { display: flex; align-items: center; gap: 6px; padding: 9px 10px 9px 16px; border-bottom: 1px solid var(--line); }
+.fpanel .ftop .grow { flex: 1; }
+.fpanel .ftop h2 { font-size: 15px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fpanel .ftop p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.fpanel .ftop .btn { padding: 4px 10px; }
+.ftree { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.ftree .field { margin: 10px 12px 6px; width: auto; }
+.frows { flex: 1; overflow: auto; padding: 0 8px 16px; }
+.frow { display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 8px; border-radius: 6px; }
+.frow:hover { background: var(--hover); }
+.frow.on { background: var(--pick); }
+.frow .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.frow .sz { flex: none; font-size: 13px; color: var(--soft); }
+.frow::before { content: ""; flex: none; width: 6px; height: 6px; margin: 0 3px; }
+.frow.dir::before { border: solid var(--soft); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.frow.dir.open::before { transform: translateY(-2px) rotate(45deg); }
+.frow.dir .n { font-weight: 600; }
+.fview { flex: 1; min-height: 0; overflow: auto; }
+.fview .doc { padding: 18px 20px 32px; font-size: 15px; line-height: 1.6; max-width: 860px; }
+.fview .code { display: grid; grid-template-columns: auto minmax(0, 1fr); font: 13px/20px var(--mono); padding: 10px 0 24px; }
+.fview .code pre { margin: 0; font: inherit; tab-size: 4; }
+.fview .code .nums { padding: 0 12px 0 16px; text-align: right; color: var(--soft); user-select: none; }
+.fview .code .src { overflow-x: auto; padding-right: 16px; position: relative; }
+.fview .code .mark { position: absolute; left: 0; right: 0; height: 20px; background: var(--run-bg); z-index: -1; }
+.fview .code .src { z-index: 0; }
+.fview img { display: block; max-width: calc(100% - 40px); margin: 20px; background: repeating-conic-gradient(light-dark(#eee, #333) 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
+.fnote { padding: 12px 16px; color: var(--soft); }
+.fview:focus { outline: none; }
+.filelink { color: inherit; text-decoration: none; overflow-wrap: anywhere; }
+.filelink code { text-decoration: underline; text-underline-offset: 3px; }
+.filelink:hover code { background: var(--run-bg); }
+
+/* browser panel */
+.bbar { display: flex; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line); margin: 0; }
+.bbar .field { flex: 1; padding: 4px 10px; }
+.bbar .btn { padding: 4px 10px; }
+.btabs { display: flex; gap: 4px; padding: 8px 10px 0; overflow-x: auto; flex: none; }
+.btabs button { padding: 3px 10px; border-radius: 6px; font-weight: 600; white-space: nowrap; }
+.btabs button:hover { background: var(--hover); }
+.btabs button[aria-pressed="true"] { background: var(--pick); }
+.bstage { flex: 1; min-height: 0; overflow: auto; padding: 10px; }
+.bstage canvas { display: block; width: 100%; height: auto; border: 1px solid var(--line); background: #fff; cursor: default; }
+.bstage canvas:focus { outline: 2px solid var(--run); outline-offset: 1px; }
+.bnote { padding: 6px 16px 10px; min-height: 34px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bask { padding: 12px 16px; background: var(--ask-bg); display: grid; gap: 10px; }
+.bask p { overflow-wrap: anywhere; }
+.bask div { display: flex; gap: 8px; }
+.btn.live::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--run); margin-right: 7px; vertical-align: 1px; }
+
+/* skills page */
+.view.split { padding: 0; overflow: hidden; scrollbar-gutter: auto; display: grid; grid-template-columns: minmax(260px, 2fr) minmax(0, 3fr); }
+.slist { display: flex; flex-direction: column; min-height: 0; }
+.slist .tools { padding: 20px 20px 10px; display: grid; gap: 10px; }
+.slist .rows { flex: 1; overflow: auto; padding: 0 12px 20px; }
+.slist h2 { font-size: 13px; font-weight: 600; color: var(--soft); padding: 14px 10px 4px; }
+.slist .d { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 13px; color: var(--soft); }
+.panel { border-left: 1px solid var(--line); overflow: auto; padding: 20px 28px 32px; display: flex; flex-direction: column; }
+.panel > * { flex: none; }
+.panel h1 { font-size: 21px; font-weight: 650; overflow-wrap: anywhere; }
+.panel .def { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 18px; }
+.panel textarea { flex: 1 0 320px; margin-top: 14px; font: 13px/1.6 var(--mono); padding: 14px; tab-size: 2; }
+.panel .files { margin-top: 24px; }
+.panel .files summary { cursor: pointer; font-weight: 600; }
+.panel .files button { display: block; padding: 3px 0; font: 13px var(--mono); overflow-wrap: anywhere; }
+.panel .def button { font-weight: 600; text-decoration: underline; }
+.panel .files button:hover { text-decoration: underline; }
+.panel pre.raw { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.6 var(--mono); }
+
+/* agents page */
+.agent { border-bottom: 1px solid var(--line); padding: 14px 0; }
+.agent summary { cursor: pointer; list-style: none; }
+.agent summary::-webkit-details-marker { display: none; }
+.agent summary p { color: var(--soft); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.agent[open] summary p { display: none; }
+.panel .back { display: none; margin-bottom: 12px; align-self: flex-start; }
+
+/* markdown */
+.md { overflow-wrap: anywhere; }
+.md > * + * { margin-top: .7em; }
+.md > :first-child { margin-top: 0; }
+.md ul, .md ol { margin-bottom: 0; padding-left: 1.4em; }
+.md li + li { margin-top: .25em; }
+.md li.deep { margin-left: 1.4em; list-style-type: circle; }
+.md h4 { margin-bottom: 0; font-size: 1.05em; }
+.md code { font: .88em var(--mono); background: light-dark(#0000000f, #ffffff1a); border-radius: 4px; padding: 1px 4px; }
+.md pre { margin-bottom: 0; overflow-x: auto; background: light-dark(#0000000a, #ffffff12); border-radius: 6px; padding: 12px; }
+.md pre code { background: none; padding: 0; }
+.md .tbl { overflow-x: auto; }
+.md table { border-collapse: collapse; font-size: .93em; }
+.md th, .md td { border-bottom: 1px solid var(--line); padding: 5px 14px 5px 0; text-align: left; vertical-align: top; min-width: 80px; }
+/* commands */
+.cmd { border-bottom: 1px solid var(--line); display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 8px; padding: 12px 0; }
+.cmd > input { margin: 4px 0 0; width: 16px; height: 16px; accent-color: var(--ink); }
+.cmd summary { cursor: pointer; list-style: none; }
+.cmd summary::-webkit-details-marker { display: none; }
+.cmd summary code { font: 600 13px var(--mono); }
+.cmd.off summary { opacity: .5; }
+.form { display: grid; gap: 12px; margin-top: 12px; }
+.form label { display: grid; gap: 4px; font-weight: 600; }
+.form label .field { font-weight: 400; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+/* composer */
+.send { padding: 0 32px 20px; }
+.send .box { position: relative; max-width: 760px; margin: 0 auto; border: 1px solid light-dark(#a8a8a8, #555555); border-radius: 10px; background: var(--bg); }
+.send .box:focus-within { border-color: var(--ink); }
+.send textarea { display: block; width: 100%; border: 0; outline: 0; background: none; resize: none; padding: 12px 14px 4px; font-size: 15px; min-height: 48px; max-height: 40vh; field-sizing: content; }
+.send .under { display: flex; align-items: center; gap: 10px; padding: 4px 8px 8px 14px; }
+.send .under .hint { flex: 1; font-size: 13px; color: var(--soft); }
+.send .hint.warn { color: var(--ask); }
+.send select { border: 1px solid var(--line); background: var(--bg); border-radius: 6px; padding: 5px 8px; max-width: 200px; }
+.where { display: inline-flex; align-items: center; gap: 6px; max-width: 220px; flex: none; margin-left: -6px; padding: 5px 8px; border-radius: 6px; font-size: 13px; font-weight: 600; }
+.where:hover:not(:disabled) { background: var(--hover); }
+.where:disabled { opacity: .6; cursor: default; }
+.where span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.where::after { content: ""; flex: none; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); }
+.folders { position: absolute; inset: auto auto calc(100% + 6px) 0; width: min(460px, 100%); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 4px; box-shadow: 0 8px 24px #0002; z-index: 4; }
+.folders .field { margin: 4px; width: calc(100% - 8px); }
+.folders h2 { font-size: 13px; font-weight: 600; color: var(--soft); padding: 10px 10px 2px; }
+.folders #folderRows { max-height: 300px; overflow: auto; }
+.folders #folderRows > div { display: flex; align-items: center; border-radius: 6px; }
+.folders #folderRows > div:hover { background: var(--hover); }
+.folders .pickf { flex: 1; padding: 7px 10px; }
+.folders .pickf span { display: block; font-size: 13px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folders .pin { flex: none; padding: 7px 10px; font-size: 13px; color: var(--soft); }
+.folders .pin:hover { color: var(--ink); text-decoration: underline; }
+.mrow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr); align-items: center; gap: 8px; padding: 3px 10px; }
+.mrow b { overflow-wrap: anywhere; }
+.folders .mrow .field { margin: 0; width: 100%; padding: 6px 8px; }
+#modelRows { max-height: 340px; overflow: auto; padding-bottom: 6px; }
+.folders .other { display: block; width: 100%; padding: 9px 10px; font-weight: 600; border-top: 1px solid var(--line); margin-top: 4px; }
+.slash { position: absolute; inset: auto 0 calc(100% + 6px); max-height: 264px; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 4px; box-shadow: 0 8px 24px #0002; z-index: 3; }
+.slash button { display: block; width: 100%; padding: 6px 10px; border-radius: 6px; }
+.slash button.on, .slash button:hover { background: var(--hover); }
+.slash span { display: block; font-size: 13px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--bg); color: var(--ink); padding: 22px; width: min(460px, calc(100vw - 32px)); }
+dialog::backdrop { background: #0007; }
+dialog h2 { font-size: 19px; }
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--bg); border-radius: 8px; padding: 10px 16px; display: flex; gap: 16px; max-width: min(560px, calc(100vw - 32px)); z-index: 9; overflow-wrap: anywhere; }
+.toast button { font-weight: 700; text-decoration: underline; flex: none; }
+.only-phone { display: none; }
+@media (max-width: 1100px) {
+  body.files, body.files.wide { grid-template-columns: 0 minmax(0, 1fr) minmax(0, 1fr); }
+  body.files.wide { grid-template-columns: 0 0 minmax(0, 1fr); }
+  body.files .side { visibility: hidden; }
+}
+@media (max-width: 760px) {
+  body.files .side { visibility: visible; }
+  body, body.files, body.files.wide { grid-template-columns: minmax(0, 1fr); }
+  .fpanel { position: fixed; inset: 0; z-index: 4; border: 0; }
+  #fWide, #bWide { display: none; }
+  .side { position: fixed; inset: 0 auto 0 0; width: min(320px, 88vw); z-index: 5; display: none; box-shadow: 0 0 40px #0004; }
+  body.menu .side { display: flex; }
+  .only-phone { display: block; }
+  .phonebar { padding: 8px 16px; border-bottom: 1px solid var(--line); }
+  .view { padding: 20px 14px; }
+  .view.split { grid-template-columns: minmax(0, 1fr); }
+  .view.split .panel { border: 0; padding: 16px 14px 24px; }
+  .view.split.picked .slist, .view.split:not(.picked) .panel { display: none; }
+  .panel .back { display: inline-block; }
+  .chathead { padding: 8px 14px; flex-wrap: wrap; }
+  .send { padding: 0 14px 14px; }
+  .send textarea, .field { font-size: 16px; }
+  .hand, .line { margin-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="offline" id="offline" role="alert" hidden></div>
+<nav class="side" aria-label="Chats">
+  <div class="head">
+    <button class="btn main" id="newChat">New chat</button>
+    <input class="field" id="filter" type="search" placeholder="Search chats" aria-label="Search chats" />
+  </div>
+  <div class="list"><div id="chatList"></div><details class="archived" id="archBox" hidden><summary id="archCount"></summary><div id="archList"></div></details></div>
+  <div class="foot">
+    <button class="item" data-do="files" id="filesItem">Files</button>
+    <button class="item" data-go="agents">Agents</button>
+    <button class="item" data-go="skills">Skills</button>
+    <button class="item" data-go="mcp">MCP servers</button>
+    <button class="item" data-go="memory">Team memory</button>
+    <button class="item" data-go="commands">Commands</button>
+  </div>
+</nav>
+<main>
+  <div class="phonebar only-phone"><button class="btn" id="menu">Chats</button></div>
+  <header class="chathead" id="head" hidden>
+    <div class="names"><h1 id="headTitle"></h1><p class="small soft" id="headMeta"></p></div>
+    <button class="btn" data-do="browser" id="browserBtn">Browser</button><button class="btn" data-do="files">Files</button><button class="btn" data-do="rename">Rename</button><button class="btn" data-do="archive" id="archBtn">Archive</button>
+  </header>
+  <div class="view" id="view" tabindex="-1"></div>
+  <button class="jump" id="jump" hidden>New message</button>
+  <form class="send" id="send"><div class="box">
+    <div class="slash" id="slash" hidden></div>
+    <div class="folders" id="folders" role="group" aria-label="Folders" hidden><input class="field" type="search" id="folderFilter" placeholder="Find a folder" aria-label="Find a folder" /><div id="folderRows"></div><button type="button" class="other" data-do="otherFolder">Other folder…</button></div>
+    <div class="folders" id="models" role="group" aria-label="Models for this chat" hidden><p class="small soft" style="padding:8px 10px 6px">For this chat only. An agent that changes app starts a new session and rereads this chat first. Set usual models on the Agents page.</p><div id="modelRows"></div></div>
+    <textarea id="msg" rows="1" aria-label="Message"></textarea>
+    <div class="under"><button class="where" type="button" id="where" aria-expanded="false" aria-controls="folders"><span id="whereName"></span></button><button class="where" type="button" id="which" aria-expanded="false" aria-controls="models" title="Change models for this chat" hidden><span id="whichName"></span></button><span class="hint" id="hint"></span><button class="btn bad" type="button" id="stop" hidden>Stop</button><button class="btn main" id="sendBtn">Send</button></div>
+  </div></form>
+</main>
+<aside class="fpanel" id="fpanel" aria-label="Files" hidden>
+  <div class="ftop"><button class="btn" data-do="fileBack" id="fBack" hidden>Back</button><div class="grow"><h2 id="fTitle"></h2><p class="small soft" id="fSub"></p></div>
+    <button class="btn" data-do="fileRaw" id="fRaw" hidden>Source</button><button class="btn" data-do="fileMention" id="fMention" hidden>Add to message</button><button class="btn" data-do="fileWide" id="fWide">Widen</button><button class="btn" data-do="files">Close</button></div>
+  <div class="ftree" id="ftree"><input class="field" type="search" id="fileFilter" placeholder="Find a file" aria-label="Find a file" /><div class="frows" id="frows"></div></div>
+  <div class="fview" id="fview" tabindex="-1" hidden></div>
+</aside>
+
+<aside class="fpanel" id="bpanel" aria-label="Browser" hidden>
+  <div class="ftop"><div class="grow"><h2 id="bTitle">Browser</h2></div>
+    <button class="btn" data-do="browserClose" id="bEnd" hidden>Close tab</button><button class="btn" data-do="browserWide" id="bWide">Widen</button><button class="btn" data-do="browser">Close</button></div>
+  <form class="bbar" id="bbar"><button class="btn" type="button" data-do="browserBack" id="bBack">Back</button><button class="btn" type="button" data-do="browserForward" id="bForward">Forward</button><button class="btn" type="button" data-do="browserReload" id="bReload">Reload</button>
+    <input class="field" id="bUrl" placeholder="Web address, such as localhost:3000" aria-label="Web address" autocomplete="off" spellcheck="false" /></form>
+  <div class="btabs" id="bTabs" role="group" aria-label="Browser tabs" hidden></div>
+  <form class="bask" id="bAsk" role="alert" hidden><p id="bAskText"></p><input class="field" id="bAskInput" aria-label="Answer" hidden /><div><button class="btn main">OK</button><button class="btn" type="button" data-do="browserDismiss">Cancel</button></div></form>
+  <div class="bstage" id="bStage"><p class="fnote" id="bEmpty"></p><canvas id="bView" width="1280" height="800" tabindex="0" aria-label="Live web page. Click it to use your mouse and keyboard there." hidden></canvas></div>
+  <p class="bnote small soft" id="bNote" role="status"></p>
+</aside>
+
+<dialog id="addDialog" aria-labelledby="addTitle"><form id="addForm" class="form" style="margin:0">
+  <h2 id="addTitle">Add agent</h2>
+  <div class="two"><label>Name<input class="field" name="name" id="addName" required maxlength="24" pattern="[A-Za-z][A-Za-z0-9_\-]*" placeholder="designer" /></label>
+  <label>Runs on<select class="field" name="runtime" id="addRuntime"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="cursor">Cursor</option></select></label></div>
+  <label id="addModelBox" hidden>Model<span id="addModel"></span></label>
+  <label>Role<input class="field" name="role" id="addRole" required maxlength="80" placeholder="UI designer" /></label>
+  <label class="check"><input type="checkbox" name="parallel" /><div>Can run in parallel <span>Lets the master run this agent at the same time as others, or several copies of it. Leave it off for agents that edit project files, because they share one folder.</span></div></label>
+  <label>Instructions<textarea class="field" name="instructions" id="addInstructions" rows="6" placeholder="What it should do, what it shouldn't, and what to report back."></textarea></label>
+  <div id="addError" role="alert" style="color:var(--bad)"></div>
+  <div class="row" style="justify-content:flex-end"><button class="btn" type="button" data-close>Cancel</button><button class="btn main">Add agent</button></div>
+</form></dialog>
+<dialog id="importDialog" aria-labelledby="importTitle"><form id="importForm" class="form" style="margin:0">
+  <h2 id="importTitle">Import Claude Code agents</h2>
+  <p class="small soft">Found in .claude/agents in your home folder and your chat folders. Each one is copied, so later edits to the file don't change it here. Tool limits become instructions, which the agent is told to follow but isn't forced to.</p>
+  <div id="importRows" style="max-height:45vh;overflow:auto"></div>
+  <div class="row" style="justify-content:flex-end"><button class="btn" type="button" data-close>Cancel</button><button class="btn main" id="importBtn">Import</button></div>
+</form></dialog>
+<dialog id="mcpDialog" aria-labelledby="mcpTitle"><form id="mcpForm" class="form" style="margin:0">
+  <h2 id="mcpTitle">Add MCP server</h2>
+  <div class="two"><label>Name<input class="field" name="name" required maxlength="50" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="sentry" /></label>
+  <label>Connects through<select class="field" name="kind" id="mcpKind"><option value="url">Web address</option><option value="command">Command on this computer</option></select></label></div>
+  <label id="mcpUrlBox">Web address<input class="field" name="url" maxlength="2000" placeholder="https://mcp.example.com/mcp" /></label>
+  <label id="mcpCommandBox" hidden>Command<input class="field" name="command" maxlength="4000" placeholder="npx -y @example/mcp-server" /></label>
+  <label><span id="mcpFieldsName"></span><textarea class="field" name="fields" rows="3" spellcheck="false" autocomplete="off"></textarea></label>
+  <fieldset style="border:0;padding:0;margin:0"><legend>Add to</legend><div class="row" style="gap:16px">
+    <label class="check"><input type="checkbox" name="runtimes" value="claude" checked /><div>Claude Code</div></label><label class="check"><input type="checkbox" name="runtimes" value="codex" /><div>Codex</div></label><label class="check"><input type="checkbox" name="runtimes" value="cursor" /><div>Cursor</div></label></div></fieldset>
+  <p class="small soft">It's saved in each app's own settings, keys included, so you can use it there too. Only add servers you trust.</p>
+  <div id="mcpError" role="alert" style="color:var(--bad)"></div>
+  <div class="row" style="justify-content:flex-end"><button class="btn" type="button" data-close>Cancel</button><button class="btn main" id="mcpAddBtn">Add server</button></div>
+</form></dialog>
+<dialog id="nameDialog" aria-labelledby="nameTitle"><form id="nameForm" class="form" style="margin:0">
+  <h2 id="nameTitle">Rename chat</h2><input class="field" id="nameInput" maxlength="120" required aria-label="Chat name" />
+  <div class="row" style="justify-content:flex-end"><button class="btn" type="button" data-close>Cancel</button><button class="btn main">Rename</button></div>
+</form></dialog>
+<dialog id="askDialog" aria-labelledby="askTitle"><h2 id="askTitle"></h2><p id="askText" style="margin:8px 0 18px"></p>
+  <div class="row" style="justify-content:flex-end"><button class="btn" data-close>Cancel</button><button class="btn main" id="askYes"></button></div></dialog>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script>
+{
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const RUNTIME = { claude: "Claude Code", codex: "Codex", cursor: "Cursor" };
+
+let list = [], project = null, presets = [], removed = [], loaded = false;
+let go = { kind: "new", id: "" };            // new | chat | agents | memory | commands
+let talk = null, newFrom = null;             // open chat, and the last message read before it was opened
+let cmds = [], actions = [], skills = [];
+let folders = [], nearby = [], newFolder = null, savedFolder = null, memFolder = "";   // newFolder: where the next new chat will work
+let dirty = false, stamp = "", slashAt = 0, slashOff = false, sending = false;
+const drafts = {}, full = new Set(), opened = new Set();
+
+async function api(path, body) {
+  const res = await fetch("/api/" + path, body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { const err = new Error(typeof data.detail === "string" ? data.detail : data.detail?.[0]?.msg || res.statusText); err.status = res.status; throw err; }
+  return data;
+}
+const dur = (s) => s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
+const since = (iso) => dur(Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000)));
+const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function when(iso) {
+  const d = new Date(iso), today = new Date().toDateString() === d.toDateString();
+  return today ? clock(iso) : d.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+const name = (who) => who === "master" ? "Master" : who;
+// Questions in imported history were settled long ago; only newer ones wait for an answer.
+const asking = (c) => c.last_kind === "ask" && !c.working && c.count > (c.imported_count || 0);
+const plain = (s) => s.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim();
+function put(id, html) { const el = $(id); if (el._h !== html) { el._h = html; el.innerHTML = html; } }
+
+/* ---------- small safe markdown: input is escaped before any tag is added ---------- */
+function md(src) {
+  const out = []; let list = null, para = [], code = null, rows = null;
+  const inline = (s) => s.split(/(`[^`]+`)/).map((p) => p.length > 2 && p[0] === "`" && p.endsWith("`")
+    ? `<code>${esc(p.slice(1, -1))}</code>`
+    : esc(p).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')).join("");
+  const flush = () => {
+    if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`);
+    if (list) out.push(`<${list.tag}${list.tag === "ol" ? ` start="${list.n}"` : ""}>${list.items.map((i) => `<li${i.deep ? ' class="deep"' : ""}>${inline(i.t)}</li>`).join("")}</${list.tag}>`);
+    if (rows) {
+      const body = rows.filter((r) => !r.every((c) => /^:?-+:?$/.test(c))), head = body.length < rows.length ? body.shift() : null;
+      const line = (r, tag) => `<tr>${r.map((c) => `<${tag}>${inline(c)}</${tag}>`).join("")}</tr>`;
+      out.push(`<div class="tbl"><table>${head ? line(head, "th") : ""}${body.map((r) => line(r, "td")).join("")}</table></div>`);
+    }
+    para = []; list = null; rows = null;
+  };
+  for (const line of String(src || "").split(/\r?\n/)) {
+    if (/^\s*```/.test(line)) {
+      if (code) { out.push(`<pre><code>${esc(code.join("\n"))}</code></pre>`); code = null; } else { flush(); code = []; }
+      continue;
+    }
+    if (code) { code.push(line); continue; }
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      if (!rows) { flush(); rows = []; }
+      rows.push(line.trim().slice(1, -1).split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|")));
+      continue;
+    }
+    if (rows) flush();
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { flush(); out.push("<hr>"); continue; }
+    const li = line.match(/^(\s*)(?:([-*•])|(\d+)[.)])\s+(.*)$/), h = line.match(/^#{1,6}\s+(.*)$/);
+    if (li) {
+      const deep = li[1].length > 1 && list, tag = deep ? list.tag : li[2] ? "ul" : "ol";
+      if (!list || list.tag !== tag) { flush(); list = { tag, n: Number(li[3] || 1), items: [] }; }
+      list.items.push({ t: li[4], deep });
+    } else if (h) { flush(); out.push(`<h4>${inline(h[1])}</h4>`); }
+    else if (!line.trim()) { if (para.length) flush(); }
+    else if (list && /^\s+/.test(line)) list.items.at(-1).t += " " + line.trim();
+    else { if (list) flush(); para.push(line); }
+  }
+  if (code) out.push(`<pre><code>${esc(code.join("\n"))}</code></pre>`);
+  flush();
+  return `<div class="md">${out.join("")}</div>`;
+}
+const busyText = (w) => {
+  const who = (w.all || [w]).map((a) => name(a.who));
+  return who.length === 1 ? `${who[0]} is working` : who.length === 2 ? `${who[0]} and ${who[1]} are working` : `${who.length} agents are working`;
+};
+/* ---------- chat list ---------- */
+function drawSide() {
+  const q = $("filter").value.trim().toLowerCase();
+  const row = (c) => {
+    const isNew = c.unread > 0, on = go.kind === "chat" && go.id === c.id;
+    const line = c.working ? `<span class="p run">${esc(busyText(c.working))}</span>`
+      : asking(c) ? `<span class="p ask">Needs your answer</span>`
+      : `<span class="p">${c.last_kind === "user" ? "You: " : c.last_who && c.last_kind !== "stopped" ? esc(name(c.last_who)) + ": " : ""}${esc(plain(c.last_text))}</span>`;
+    return `<button class="item chatrow ${on ? "on" : ""} ${isNew ? "new" : ""}" data-go="chat" data-id="${esc(c.id)}"><b>${esc(c.title)}</b><time class="num">${when(c.updated)}</time>${line}${isNew ? `<span class="count num" aria-label="${c.unread} new">${c.unread}</span>` : "<span></span>"}</button>`;
+  };
+  const hit = (c) => !q || (c.title + " " + c.last_text).toLowerCase().includes(q);
+  const live = list.filter((c) => !c.archived), old = list.filter((c) => c.archived);
+  put("chatList", live.filter(hit).map(row).join("") || `<p class="soft" style="padding:12px 10px">${q ? "No chats match." : loaded ? "No chats yet." : ""}</p>`);
+  $("archBox").hidden = !old.length; $("archCount").textContent = `Archived (${old.length})`;
+  put("archList", old.filter(hit).map(row).join(""));
+  for (const b of document.querySelectorAll(".foot .item")) b.classList.toggle("on", b.dataset.go === go.kind);
+  const n = live.reduce((sum, c) => sum + c.unread, 0);
+  document.title = n ? `(${n}) stationcrew` : "stationcrew";
+}
+
+/* ---------- conversation ---------- */
+const secs = (a, b) => Math.max(0, Math.round(((b ? new Date(b) : Date.now()) - new Date(a)) / 1000));
+// Splits the chat into turns: from your message to the reply, with a segment for each agent that worked.
+function turns(events, w) {
+  const out = new Map(); let segs = null, who = "", at = "", group = null;
+  const close = (end) => { if (!group && secs(at, end) > 0) segs.push({ who, a: at, b: end }); at = end; };
+  const endGroup = (end, lost) => { for (const l of group.lanes) if (!l.b) { l.b = end; l.lost = lost; } group.b = end; group = null; };
+  for (const e of events) {
+    if (e.kind === "user") { if (!segs) { segs = []; who = "master"; at = e.at; group = null; } }   // a message sent mid-turn doesn't restart it
+    else if (!segs || e.kind === "note") continue;
+    else if (e.kind === "handoff" && e.batch) {
+      if (!group) { close(e.at); group = { lanes: [], size: e.batch, a: e.at, b: null }; segs.push(group); }
+      group.lanes.push({ who: e.who, a: e.at, b: null });
+    }
+    else if (e.kind === "result" && group) {
+      const lane = group.lanes.find((l) => l.who === e.who && !l.b); if (lane) lane.b = e.at;
+      if (group.lanes.length === group.size && group.lanes.every((l) => l.b)) { endGroup(e.at); who = "master"; at = e.at; }
+    }
+    else if (e.kind === "handoff") { close(e.at); who = e.who; }
+    else if (e.kind === "result") { close(e.at); who = "master"; }
+    else {
+      // The real end is unknown if the controller was closed mid-turn.
+      const lost = e.kind === "stopped" && /controller restarted/i.test(e.text);
+      if (group) { const g = group; endGroup(e.at, lost); g.lost = lost; }
+      else { close(e.at); if (lost && segs.length) segs.at(-1).lost = true; }
+      out.set(e.n, segs); segs = null; group = null;
+    }
+  }
+  if (segs && w) out.set("live", group ? segs : [...segs, { who: w.who, a: w.since || at, b: null }]);
+  return out;
+}
+const grow = (s) => `${s.b ? "" : `data-grow="${esc(s.a)}"`} style="flex-grow:${s.lost ? 1 : Math.max(1, secs(s.a, s.b))}"`;
+const seg = (s) => `<div class="seg ${!s.b ? "now" : s.who === "master" ? "" : "w"}" ${grow(s)}><b>${esc(name(s.who))}</b>${s.lost ? "<span>cut off</span>" : s.b ? `<span class="num">${dur(secs(s.a, s.b))}</span>` : `<span class="num" data-since="${esc(s.a)}">${since(s.a)}</span>`}</div>`;
+// After a finished lane comes the time it waited for the others.
+const lane = (l, g) => `<div class="lane">${seg(l)}${l.b && !l.lost && (!g.b || secs(l.b, g.b) > 0) ? `<i ${g.b ? `style="flex-grow:${secs(l.b, g.b)}"` : `data-grow="${esc(l.b)}" style="flex-grow:${Math.max(1, secs(l.b))}"`}></i>` : ""}</div>`;
+function relay(segs) {
+  if (!segs || (segs.length < 2 && !segs[0]?.lanes)) return "";
+  return `<div class="relay" role="group" aria-label="How long each agent worked" tabindex="0">${segs.map((s) => s.lanes ? `<div class="lanes" ${grow(s)}>${s.lanes.map((l) => lane(l, s)).join("")}</div>` : seg(s)).join("")}</div>`;
+}
+function message(e, last, segs) {
+  if (e.kind === "user") return `<div class="you">${esc(e.text)}</div>`;
+  if (e.kind === "note") return `<div class="line">${esc(e.text)}</div>`;
+  if (e.kind === "stopped") return `<div class="line stop">${esc(e.text)}</div>`;
+  if (e.kind === "handoff") return `<details class="hand" data-open="${e.n}" ${opened.has(e.n) ? "open" : ""}><summary>Master asked <b>${esc(e.who)}</b>: ${esc(plain(e.text.split("\n")[0]))}</summary>${linkPaths(md(e.text))}</details>`;
+  const m = e.who === "master", ask = e.kind === "ask" && last, long = e.kind === "result" && e.text.length > 1100, cut = long && !full.has(e.n);
+  return `<article class="from ${ask ? "asked" : ""}"><div class="face ${m ? "m" : ""}" aria-hidden="true">${esc(name(e.who)[0].toUpperCase())}</div>
+    <div><p class="who"><b>${esc(name(e.who))}${ask ? " needs your answer" : ""}</b> <span class="num">${clock(e.at)}${segs?.length === 1 && !segs[0].lanes ? `, took ${dur(secs(segs[0].a, segs[0].b))}` : ""}</span></p><div class="${cut ? "cut" : ""}">${linkPaths(md(e.text))}</div>
+    ${long ? `<button class="more" data-more="${e.n}">${cut ? "Show all" : "Show less"}</button>` : ""}</div></article>`;
+}
+function chatHtml() {
+  const spoken = talk.events.filter((e) => e.kind !== "note" && e.kind !== "handoff").at(-1);
+  const worked = turns(talk.events, talk.chat.working);
+  let marked = false;
+  const rows = talk.events.map((e) => {
+    const mark = newFrom !== null && !marked && e.n > newFrom && !["user", "handoff", "note"].includes(e.kind);
+    if (mark) marked = true;
+    return (mark ? `<div class="new-line">New</div>` : "") + message(e, e === spoken && asking(talk.chat), worked.get(e.n)) + relay(worked.get(e.n));
+  }).join("");
+  const w = talk.chat.working, all = w ? w.all || [w] : [];
+  const live = all.map((a, i) => {
+    const note = plain(a.note || "");
+    return `<div class="from live"><div class="face" aria-hidden="true">${esc(name(a.who)[0].toUpperCase())}</div><div><p class="who" style="margin:0"><b>${esc(name(a.who))} is working</b> ${a.since ? `<span class="num" data-since="${esc(a.since)}">${since(a.since)}</span>` : ""}</p>${note ? `<p class="note">${esc(note)}</p>` : ""}${w.queued && i === all.length - 1 ? `<p class="note">Your message is next, when ${all.length > 1 ? "they all finish" : "this turn ends"}.</p>` : ""}</div></div>`;
+  }).join("");
+  return `<div class="col talk">${rows}${live}${relay(worked.get("live"))}</div>`;
+}
+function newHtml() {
+  const helpers = presets.filter((p) => !p.master), master = presets.some((p) => p.master);
+  return `<div class="col" style="padding-top:16vh"><h1 class="title">What do you need?</h1>
+    <p class="meta">${!loaded ? "" : master ? `The master answers itself or brings in ${helpers.length ? helpers.map((p) => `<b>${esc(p.name)}</b>`).join(", ") : "agents it creates"}. Their replies appear in the chat.` : "There is no master agent yet. Add one with the role “orchestrator” on the Agents page."}</p>
+    <p class="meta" style="margin-top:16px">${!loaded ? "" : newFolder ? `Works in <b>${esc(leaf(newFolder))}</b> <span class="small">${esc(newFolder)}</span>` : "No folder chosen, so agents use an empty workspace. Pick one in the message box."}</p></div>`;
+}
+
+/* ---------- folders ---------- */
+const leaf = (path) => (path || "").split(/[\\/]/).filter(Boolean).at(-1) || "No folder";
+async function loadFolders() {
+  const d = await api("folders").catch((err) => {
+    // A controller started before folders existed: chats still work, in the project's folder.
+    if (err.status === 404) return { folders: [], nearby: [], default: project, old: true };
+    throw err;
+  });
+  $("where").hidden = Boolean(d.old);
+  folders = d.folders; nearby = d.nearby;
+  if (newFolder === null) newFolder = d.default;
+}
+const folderNow = () => go.kind === "chat" ? talk?.chat.project : newFolder;
+function drawFolders() {
+  const now = folderNow(), q = $("folderFilter").value.trim().toLowerCase(), hit = (p) => !q || leaf(p).toLowerCase().includes(q);
+  const row = (f) => `<div><button type="button" class="pickf" data-folder="${esc(f.path)}" ${f.exists ? "" : "disabled"}><b>${esc(leaf(f.path))}</b>${f.path === now ? " (current)" : ""}<span>${f.exists ? "" : "Missing: "}${esc(f.path)}</span></button><button type="button" class="pin" data-pin="${esc(f.path)}" data-on="${f.pinned ? 1 : ""}" aria-label="${f.pinned ? "Unpin" : "Pin"} ${esc(leaf(f.path))}">${f.pinned ? "Unpin" : "Pin"}</button></div>`;
+  const group = (name, items) => items.length ? `<h2>${name}</h2>${items.map(row).join("")}` : "";
+  const known = folders.filter((f) => hit(f.path));
+  $("folderRows").innerHTML = group("Pinned", known.filter((f) => f.pinned)) + group("Recent", known.filter((f) => !f.pinned)) + group("Nearby projects", nearby.filter(hit).map((path) => ({ path, exists: true })))
+    || `<p class="soft" style="padding:8px 10px">No folder matches.</p>`;
+}
+function showFolders(open) {
+  $("folders").hidden = !open; $("where").setAttribute("aria-expanded", open);
+  if (open) { $("folderFilter").value = ""; drawFolders(); $("folderFilter").focus(); loadFolders().then(() => { if (!$("folders").hidden) drawFolders(); }).catch((e) => toast(e.message)); }
+}
+async function useFolder(path) {
+  showFolders(false);
+  if (go.kind === "chat") {
+    const id = go.id, old = talk.chat.project;
+    if (path === old) return;
+    await api(`chats/${id}/folder`, { path });
+    toast(`This chat now works in ${leaf(path)}.`, old ? "Undo" : "", () => run(() => api(`chats/${id}/folder`, { path: old })));
+  } else {
+    newFolder = path; stamp = ""; draw();
+    await api("folders/default", { path }).catch((err) => { if (err.status !== 404 && err.status !== 405) throw err; });
+  }
+  $("msg").focus();
+}
+
+/* ---------- files panel ---------- */
+let fileRoot = "", tree = new Map(), openDirs = new Set(), file = null, fileSource = false, fileLine = 0, fileHits = null, fileError = "", fileTimer;
+const filesOpen = () => !$("fpanel").hidden;
+const fileApi = (what, args) => api(`files${what}?${new URLSearchParams({ root: fileRoot, ...args })}`).catch((err) => { throw err.status === 404 ? new Error("Restart the controller to turn on Files: press Ctrl+C in its window, then start it again.") : err; });
+const size = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+async function showFiles(open) {
+  if (open) showBrowser(false);
+  $("fpanel").hidden = !open; document.body.classList.toggle("files", open); $("filesItem").classList.toggle("on", open);
+  document.body.classList.remove("menu");
+  if (open) await followFolder(true);
+}
+// The panel shows the open chat's folder, and moves when you switch chats.
+async function followFolder(force) {
+  const want = folderNow() || newFolder || "";
+  if (!filesOpen() || (!force && (want === fileRoot || !want))) return;
+  if (want !== fileRoot) { fileRoot = want; tree = new Map(); openDirs = new Set(); file = null; fileHits = null; $("fileFilter").value = ""; }
+  drawFiles();
+  if (!fileRoot) return;
+  await loadDirs();
+}
+async function loadDirs() {
+  const root = fileRoot, dirs = ["", ...openDirs];
+  let failed = "";
+  const got = await Promise.all(dirs.map((path) => fileApi("", { path }).then((d) => d.entries, (err) => { if (!path) failed = err.message; return null; })));
+  if (root !== fileRoot) return;
+  fileError = failed;
+  dirs.forEach((path, i) => { if (got[i]) tree.set(path, got[i]); else { tree.delete(path); openDirs.delete(path); } });
+  if (!file) drawRows();
+}
+function drawFiles() {
+  $("fBack").hidden = !file; $("ftree").hidden = Boolean(file); $("fview").hidden = !file;
+  $("fTitle").textContent = file ? file.name : "Files";
+  $("fSub").textContent = file ? `\u200e${file.path}` : fileRoot ? `\u200e${fileRoot}` : "";
+  $("fSub").title = file ? file.full : fileRoot;
+  const markdown = file?.kind === "text" && /\.(md|mdc|markdown)$/i.test(file.name);
+  $("fRaw").hidden = !markdown; $("fRaw").textContent = fileSource ? "Formatted" : "Source";
+  $("fMention").hidden = !file || !["chat", "new"].includes(go.kind);
+  $("fWide").textContent = document.body.classList.contains("wide") ? "Narrow" : "Widen";
+  if (!file) return drawRows();
+  const v = $("fview");
+  if (file.kind === "image") v.innerHTML = `<img alt="${esc(file.name)}" src="/api/files/image?${esc(new URLSearchParams({ root: file.root, path: file.path, v: file.modified }))}" /><p class="fnote" style="padding-top:0">${size(file.size)}</p>`;
+  else if (file.kind === "binary") v.innerHTML = `<p class="fnote">This isn't a text file or an image, so it can't be shown here (${size(file.size)}).<br>${esc(file.full)}</p>`;
+  else {
+    const cut = file.cut ? `<p class="fnote">Showing the first 1 MB of ${size(file.size)}.</p>` : "";
+    if (!file.text) v.innerHTML = `<p class="fnote">This file is empty.</p>`;
+    else if (markdown && !fileSource) v.innerHTML = `${cut}<div class="doc">${linkPaths(md(file.text.replace(/^---\n[\s\S]*?\n---\n/, "")))}</div>`;
+    else {
+      const count = file.text.replace(/\n$/, "").split("\n").length;
+      v.innerHTML = `${cut}<div class="code"><pre class="nums" aria-hidden="true">${Array.from({ length: count }, (_, i) => i + 1).join("\n")}</pre><div class="src">${fileLine && fileLine <= count ? `<div class="mark" style="top:${(fileLine - 1) * 20}px"></div>` : ""}<pre>${esc(file.text)}</pre></div></div>`;
+    }
+  }
+}
+function drawRows() {
+  const row = (path, label, dir, bytes, depth) => `<button class="frow ${dir ? "dir" : ""} ${openDirs.has(path) && dir ? "open" : ""}" ${dir ? `aria-expanded="${openDirs.has(path)}" data-dir` : "data-file"}="${esc(path)}" style="padding-left:${8 + depth * 16}px" title="${esc(path)}"><span class="n">${esc(label)}</span>${dir ? "" : `<span class="sz num">${bytes === null ? "" : size(bytes)}</span>`}</button>`;
+  const branch = (at, depth) => (tree.get(at) || []).map((e) => { const path = at ? `${at}/${e.name}` : e.name; return row(path, e.name, e.dir, e.size, depth) + (e.dir && openDirs.has(path) ? branch(path, depth + 1) : ""); }).join("");
+  put("frows", !fileRoot ? `<p class="fnote">Choose a folder in the message box first.</p>`
+    : fileHits ? fileHits.files.map((p) => row(p, p, false, null, 0)).join("") + (fileHits.more ? `<p class="fnote">There may be more. Type more of the name.</p>` : fileHits.files.length ? "" : `<p class="fnote">No files match.</p>`)
+    : fileError ? `<p class="fnote">${esc(fileError)}</p>` : !tree.has("") ? `<p class="fnote">Loading…</p>` : branch("", 0) || `<p class="fnote">This folder is empty.</p>`);
+}
+async function openFile(path, line = 0) {
+  if (!filesOpen()) await showFiles(true);
+  const got = await fileApi("/open", { path });
+  const folder = fileRoot;
+  if (got.kind === "dir") {
+    if (got.root !== folder) return toast("That folder is outside this chat's folder. Switch folders to browse it.");
+    const parts = got.path.split("/").filter(Boolean); parts.forEach((_, i) => openDirs.add(parts.slice(0, i + 1).join("/")));
+    file = null; fileHits = null; $("fileFilter").value = ""; drawFiles(); await loadDirs();
+    return $("frows").querySelector(`[data-dir="${CSS.escape(got.path)}"]`)?.scrollIntoView({ block: "center" });
+  }
+  file = got; fileLine = line; fileSource = line > 0; drawFiles();
+  $("fview").scrollTop = line ? Math.max(0, (line - 5) * 20) : 0; $("fview").focus({ preventScroll: true });
+}
+// After agents work, show new files and the open file's latest text without losing your place.
+async function refreshFiles() {
+  if (!filesOpen() || !fileRoot) return;
+  await loadDirs();
+  if (!file) return;
+  const old = file, now = await fileApi("/open", { path: old.full }).catch(() => null);
+  if (now && file === old && now.modified !== old.modified) { const top = $("fview").scrollTop; file = now; drawFiles(); $("fview").scrollTop = top; }
+}
+const FILE_TYPES = "md|mdc|txt|py|js|mjs|cjs|jsx|ts|tsx|json|jsonl|html|css|scss|toml|yaml|yml|ini|cfg|conf|log|sql|sh|ps1|cmd|bat|csv|tsv|xml|rst|go|rs|java|cs|cpp|c|h|php|rb|vue|svelte|lock|env|png|jpe?g|gif|webp|avif|svg|ico|pdf";
+const PATH = new RegExp(`^(?:(?:[A-Za-z]:[\\\\/])?[\\w.@()\\[\\] \\\\/+-]*[\\w\\])]\\.(?:${FILE_TYPES})(?::\\d+(?:-\\d+)?)?|[A-Za-z]:[\\\\/][\\w.@ \\\\/+-]+|[\\w.@-]+(?:[\\\\/][\\w.@-]+)*[\\\\/])$`, "i");
+// Paths in agents' messages open in the files panel. Commands such as "python manage.py" stay plain.
+const linkPaths = (html) => html.replace(/(<pre>)?<code>([^<&]+)<\/code>/g, (all, pre, text) => {
+  if (pre || !PATH.test(text) || (/\s/.test(text) && !/^[A-Za-z]:/.test(text))) return all;
+  return `<a class="filelink" href="#" role="button" data-path="${text}" title="Open in Files"><code>${text}</code></a>`;
+});
+
+/* ---------- models ---------- */
+const cliModels = {};   // runtime -> { models: [{ id, label }], default }; empty when the controller is older
+let newModels = {};
+try { newModels = JSON.parse(localStorage.getItem("newModels")) || {}; } catch {}
+const keepNewModels = () => { try { localStorage.setItem("newModels", JSON.stringify(newModels)); } catch {} };
+const modelLabel = (runtime, id) => cliModels[runtime]?.models.find((m) => m.id === id)?.label || id;
+const usual = (runtime) => { const d = cliModels[runtime]?.default; return d && d !== "default" ? modelLabel(runtime, d) : ""; };
+function loadModels() {
+  for (const runtime of Object.keys(RUNTIME)) api(`models/${runtime}`).then((d) => {
+    cliModels[runtime] = d; $("addModelBox").hidden = false; draw();
+    if (!$("models").hidden) drawModels();
+    if (go.kind === "agents" && !dirty) redrawAgents();
+    if ($("addRuntime").value === runtime && !$("addDialog").open) drawAddModel();
+  }).catch(() => {});
+}
+// Short lists get a menu. Cursor's has hundreds, so that one filters as you type.
+function modelField(runtime, value, none, attrs) {
+  const known = cliModels[runtime]?.models || [];
+  if (known.length > 40) {
+    const id = `list-${runtime}`;
+    if (!$(id)) { const list = document.createElement("datalist"); list.id = id; list.innerHTML = known.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join(""); document.body.append(list); }
+    return `<input class="field" ${attrs} list="${id}" value="${esc(value)}" placeholder="${esc(none)}" maxlength="100" autocomplete="off" />`;
+  }
+  const all = value && !known.some((m) => m.id === value) ? [...known, { id: value, label: value }] : known;
+  return `<select class="field" ${attrs} data-models><option value="">${esc(none)}</option>${all.map((m) => `<option value="${esc(m.id)}" ${m.id === value ? "selected" : ""}>${esc(m.label)}</option>`).join("")}<option value="+">Other model…</option></select>`;
+}
+const defaultText = (runtime) => `Default${usual(runtime) ? ` (${usual(runtime)})` : ""}`;
+const drawAddModel = () => { const rt = $("addRuntime").value; $("addModel").innerHTML = modelField(rt, "", defaultText(rt), 'name="model"'); };
+// Everyone this chat can use, with the model each one will run on next.
+function chatAgents() {
+  const members = go.kind === "chat" ? talk?.members || [] : [], own = go.kind === "chat" ? talk?.chat.models || {} : {};
+  const rows = new Map(presets.map((p) => [p.master ? "master" : p.name, p]));
+  for (const m of members) if (!m.copy_of) rows.set(m.alias, { ...rows.get(m.alias), ...m });
+  return [...rows].sort((a, b) => (b[0] === "master") - (a[0] === "master")).map(([alias, a]) => {
+    const saved = (go.kind === "chat" ? own : newModels)[alias], choice = typeof saved === "string" ? { model: saved } : saved || {};   // older pages saved only a name
+    const runtime = choice.runtime || a.runtime, pick = choice.model || "";
+    const base = runtime === a.runtime && a.model ? modelLabel(runtime, a.model) : usual(runtime);
+    return { alias, runtime, own: a.runtime, pick, base, now: pick ? modelLabel(runtime, pick) : base || (runtime === a.runtime ? "" : RUNTIME[runtime]) };
+  });
+}
+function drawModels() {
+  $("modelRows").innerHTML = chatAgents().map((a) => {
+    const who = esc(name(a.alias)), first = a.runtime === a.own ? "Usual" : "Default";
+    // A controller that hasn't been restarted doesn't say which apps work, and can't switch them.
+    const apps = Object.keys(RUNTIME).filter((r) => r === a.runtime || r === a.own || cliModels[r]?.available);
+    return `<div class="mrow"><b>${who}</b><select class="field" data-app="${esc(a.alias)}" aria-label="App for ${who}" ${cliModels[a.own]?.available === undefined ? "disabled" : ""}>${apps.map((r) => `<option value="${r}" ${r === a.runtime ? "selected" : ""}>${RUNTIME[r]}</option>`).join("")}</select>${modelField(a.runtime, a.pick, `${first}${a.base ? ` (${a.base})` : ""}`, `data-for="${esc(a.alias)}" aria-label="Model for ${who}"`)}</div>`;
+  }).join("");
+}
+function showModels(open) {
+  $("models").hidden = !open; $("which").setAttribute("aria-expanded", open);
+  if (open) { showFolders(false); drawModels(); $("modelRows").querySelector(".field")?.focus(); }
+}
+async function pickModel(alias, model, runtime) {
+  if (go.kind === "chat") {
+    const id = go.id, d = await api(`chats/${id}/model`, { agent: alias, model, runtime });
+    if (talk?.chat.id === id) talk.chat.models = d.models;
+  } else {
+    if (model || runtime !== chatAgents().find((x) => x.alias === alias)?.own) newModels[alias] = { runtime, model }; else delete newModels[alias];
+    keepNewModels();
+  }
+  draw(); if (alias === "master") loadSkills();
+  const a = chatAgents().find((x) => x.alias === alias), busy = go.kind === "chat" && (talk?.chat.working?.all || [talk?.chat.working]).some((x) => x?.who === alias);
+  toast(`${name(alias)} uses ${a?.now || "its default model"} ${busy ? "after its current turn" : go.kind === "chat" ? "from its next turn" : "in this new chat"}.`);
+}
+
+/* ---------- agents page ---------- */
+let agentsDrawn = "";   // what the page shows now, to redraw it only when something changed
+const agentsKey = () => JSON.stringify([presets, removed]);
+function redrawAgents() {
+  const open = [...$("view").querySelectorAll("details[open]")].map((el) => el.dataset.name), top = $("view").scrollTop;
+  drawAgents(); for (const el of $("view").querySelectorAll("details")) el.open = open.includes(el.dataset.name); $("view").scrollTop = top;
+}
+function drawAgents() {
+  agentsDrawn = agentsKey();
+  const form = (p, i) => `<details class="agent" data-name="${esc(p.name)}"><summary><b>${esc(p.name)}</b> <span class="soft">${p.master ? "master of every chat" : esc(p.role)}, ${RUNTIME[p.runtime]}${p.model ? `, ${esc(modelLabel(p.runtime, p.model))}` : usual(p.runtime) ? `, ${esc(usual(p.runtime))}` : ""}${p.parallel ? ", can run in parallel" : ""}</span><p>${esc(p.instructions) || "No instructions"}</p></summary>
+    <form class="form" data-preset="${esc(p.name)}"><div class="two"><label>Role<input class="field" id="pr${i}" name="role" maxlength="80" required value="${esc(p.role)}" ${p.master ? "readonly" : ""} /></label>
+    <label>Runs on<select class="field" id="pt${i}" name="runtime">${Object.entries(RUNTIME).map(([k, v]) => `<option value="${k}" ${k === p.runtime ? "selected" : ""}>${v}</option>`).join("")}</select></label></div>
+    ${p.model === undefined ? "" : `<label>Model<span data-modelbox>${modelField(p.runtime, p.model, defaultText(p.runtime), 'name="model"')}</span></label>`}
+    ${p.master || p.parallel === undefined ? "" : `<label class="check"><input type="checkbox" name="parallel" ${p.parallel ? "checked" : ""} /><div>Can run in parallel <span>Lets the master run this agent at the same time as others, or several copies of it. Leave it off for agents that edit project files, because they share one folder.</span></div></label>`}
+    <label>Instructions<textarea class="field" id="pi${i}" name="instructions" rows="9">${esc(p.instructions)}</textarea></label>
+    <div class="row"><button class="btn main">Save</button>${p.master ? "" : `<button class="btn bad" type="button" data-do="remove" data-id="${esc(p.name)}">Remove</button>`}</div></form></details>`;
+  $("view").innerHTML = `<div class="col"><div class="bar"><div class="grow"><h1 class="title">Agents</h1><p class="meta">Presets the master can bring into a chat. Each chat gets its own copy with its own memory of the conversation. Edits also apply to existing chats from their next turn, except “Runs on”, which applies when an agent joins a chat.</p></div><button class="btn" data-do="refresh">Refresh</button><button class="btn" data-do="importAgents">Import</button><button class="btn main" data-do="add">Add agent</button></div>
+    <div style="margin-top:12px">${presets.toSorted((a, b) => b.master - a.master).map(form).join("")}</div>
+    ${removed.length ? `<h2 style="font-size:15px;margin:28px 0 8px">Removed</h2>${removed.map((p) => `<div class="row" style="justify-content:space-between;padding:6px 0"><span><b>${esc(p.name)}</b> <span class="soft">${esc(p.role)}, ${RUNTIME[p.runtime]}</span></span><button class="btn" data-do="restore" data-id="${esc(p.name)}">Restore</button></div>`).join("")}` : ""}</div>`;
+}
+async function loadPresets() { const d = await api("presets"); presets = d.presets; removed = d.removed; }
+
+const cmdRow = (c, i) => `<div class="cmd ${c.enabled ? "" : "off"}" data-row="${i}"><input type="checkbox" id="on${i}" data-f="enabled" ${c.enabled ? "checked" : ""} aria-label="Enable ${esc(c.name)}" />
+  <details ${c._new ? "open" : ""}><summary><code>${esc(c.usage || c.name)}</code><div class="soft">${esc(c.help) || "No description"}</div></summary><div class="form">
+    <div class="two"><label>Name<input class="field" id="cn${i}" data-f="name" value="${esc(c.name)}" /></label><label>What it does<select class="field" id="ca${i}" data-f="action">${actions.map((a) => `<option ${a === c.action ? "selected" : ""}>${esc(a)}</option>`).join("")}</select></label></div>
+    <label>Usage<input class="field" id="cu${i}" data-f="usage" value="${esc(c.usage)}" /></label>
+    <label>Description, which the orchestrator also reads<textarea class="field" id="ch${i}" data-f="help" rows="2">${esc(c.help)}</textarea></label>
+    <div><button class="btn bad" type="button" data-do="cmdRemove" data-id="${i}">Remove</button></div></div></details></div>`;
+function drawCommands() {
+  $("view").innerHTML = `<div class="col"><div class="bar"><div class="grow"><h1 class="goal-title">Commands</h1><p class="meta">What you and the orchestrator can type to control the team. Select one to edit it.</p></div>
+    <button class="btn" data-do="cmdReset">Reset to defaults</button><button class="btn" data-do="cmdAdd">Add command</button><button class="btn main" data-do="cmdSave" id="saveCmds">Save changes</button></div>
+    <div style="margin-top:16px">${cmds.map(cmdRow).join("")}</div></div>`;
+  $("saveCmds").disabled = !dirty;
+}
+async function openMemory() {
+  if (!folders.length) await loadFolders();
+  if (!folders.some((f) => f.exists && f.path === memFolder)) memFolder = newFolder || "";
+  const data = await api("memory" + (memFolder ? `?project=${encodeURIComponent(memFolder)}` : ""));
+  if (go.kind !== "memory") return;
+  $("view").innerHTML = `<div class="col"><div class="bar"><div class="grow"><h1 class="goal-title">Team memory</h1><p class="meta">Agents working in this folder read this at the start of every turn. Only the first 4,000 characters are used.</p></div><button class="btn main" data-do="memSave" id="saveMem" disabled>Save changes</button></div>
+    ${folders.some((f) => f.exists) ? `<select class="field" id="memFolder" aria-label="Folder" style="margin-top:16px">${folders.filter((f) => f.exists).map((f) => `<option value="${esc(f.path)}" ${f.path === memFolder ? "selected" : ""}>${esc(leaf(f.path))}: ${esc(f.path)}</option>`).join("")}</select>` : ""}
+    <textarea class="field" id="mem" aria-label="Team memory" style="margin-top:16px;min-height:46vh;font-size:15px;line-height:1.6;padding:14px"></textarea>
+    <p class="row small soft" style="justify-content:space-between;margin-top:6px"><span style="overflow-wrap:anywhere">${esc(data.path)}</span><span id="memCount" class="num"></span></p></div>`;
+  $("mem").value = data.text || ""; countMem();
+}
+const countMem = () => { const n = $("mem").value.length; $("memCount").textContent = `${n.toLocaleString()} of 4,000`; $("memCount").style.color = n > 4000 ? "var(--bad)" : ""; };
+async function openCommands() {
+  const data = await api("commands");
+  setCmds(data);
+  if (go.kind === "commands") drawCommands();
+}
+function setCmds(d) { cmds = d.commands || []; actions = d.actions || actions; }
+/* ---------- skills page ---------- */
+let catalog = [], skill = null, editing = false, skillFile = null, skillQuery = "", skillKind = "all", skillsDrawn = "";
+async function openSkills() {
+  skillsDrawn = "";
+  $("view").innerHTML = `<div class="slist"><div class="tools"><div class="row" style="justify-content:space-between"><h1 class="title">Skills</h1><button class="btn" data-do="refresh">Refresh</button></div><input class="field" type="search" id="skillFilter" placeholder="Search names and descriptions" aria-label="Search skills" value="${esc(skillQuery)}" />
+    <select class="field" id="skillKind" aria-label="Which skills to show"><option value="all">All skills</option><option value="mine">Ones I can edit</option>${Object.entries(RUNTIME).map(([k, v]) => `<option value="${k}">Used by ${v}</option>`).join("")}</select></div>
+    <div class="rows" id="skillRows"><p class="soft" style="padding:10px">Loading skills…</p></div></div><section class="panel" id="panel" aria-label="Skill definition"></section>`;
+  $("skillKind").value = skillKind;
+  try { catalog = (await api("catalog")).skills; }
+  catch (err) { if (go.kind === "skills") $("skillRows").innerHTML = `<p class="soft" style="padding:10px">${err.status === 404 ? "Restart the controller to turn on this page: press Ctrl+C in its window, then start it again." : esc(err.message)}</p>`; return; }
+  if (go.kind !== "skills") return;
+  drawSkills(); await pickSkill(go.id);
+}
+function drawSkills() {
+  skillsDrawn = JSON.stringify(catalog);
+  const q = skillQuery.trim().toLowerCase(), groups = new Map();
+  const names = new Map(); for (const s of catalog) names.set(s.name, (names.get(s.name) || 0) + 1);
+  for (const s of catalog) {
+    if (q && !(s.name + " " + s.description).toLowerCase().includes(q)) continue;
+    if (skillKind === "mine" ? s.locked : skillKind !== "all" && !s.runtimes.includes(skillKind)) continue;
+    groups.set(s.group, [...(groups.get(s.group) || []), s]);
+  }
+  const rank = (g) => g === "Yours" ? 0 : /^(Project|Controller|Shared)/.test(g) ? 1 : g.startsWith("Synced") ? 2 : g.startsWith("Plugin") ? 3 : 4;
+  $("skillRows").innerHTML = [...groups].sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0])).map(([g, items]) => `<h2>${esc(g)} (${items.length})</h2>${items.map((s) =>
+    `<button class="item ${s.id === go.id ? "on" : ""}" data-skillid="${s.id}"><b>${esc(s.name)}</b>${names.get(s.name) > 1 ? ` <span class="small soft">(${names.get(s.name)} copies)</span>` : ""}<span class="d">${esc(s.description)}</span></button>`).join("")}`).join("")
+    || `<p class="soft" style="padding:10px">No skills match.</p>`;
+}
+async function pickSkill(id) {
+  dirty = false; editing = false; skillFile = null; skill = null; go.id = id;
+  history.replaceState(null, "", "#skills" + (id ? "/" + id : ""));
+  $("view").classList.toggle("picked", Boolean(id));
+  for (const b of document.querySelectorAll("[data-skillid]")) b.classList.toggle("on", b.dataset.skillid === id);
+  drawPanel();
+  if (!id) return;
+  try { const d = await api(`catalog/${encodeURIComponent(id)}`); if (go.kind === "skills" && go.id === id) { skill = d; drawPanel(); } }
+  catch (err) { toast(err.message); }
+}
+function drawPanel() {
+  const p = $("panel"), back = `<button class="btn back" data-do="skillBack">All skills</button>`;
+  if (!skill) { p.innerHTML = go.id ? back : `<p class="soft">${catalog.length} skills installed. Select one to read its definition.</p>`; return; }
+  const s = skill, body = s.text.replace(/^---\n[\s\S]*?\n---[^\n]*\n?/, ""), tools = s.runtimes.map((r) => RUNTIME[r]).join(", ");
+  const head = `${back}<div class="bar"><div class="grow"><h1>${esc(s.name)}</h1><p class="small soft">${esc(s.group)}. Used by ${esc(tools)}.</p></div>
+    ${skillFile ? `<button class="btn" data-do="skillDef">Back to definition</button>` : editing ? `<button class="btn" data-do="skillCancel">Cancel</button><button class="btn main" data-do="skillSave" id="saveSkill" disabled>Save</button>` : s.locked ? "" : `<button class="btn main" data-do="skillEdit">Edit</button>`}</div>`;
+  if (editing) {
+    p.innerHTML = `${head}<textarea class="field" id="skillText" spellcheck="false" aria-label="SKILL.md"></textarea><p class="small soft" style="margin-top:8px;overflow-wrap:anywhere">${esc(s.path)}\\SKILL.md</p>`;
+    $("skillText").value = s.text; $("skillText").focus({ preventScroll: true }); $("skillText").setSelectionRange(0, 0);
+  } else if (skillFile) {
+    p.innerHTML = `${head}<p style="margin-top:14px"><b>${esc(skillFile.name)}</b></p>${/\.md$/i.test(skillFile.name) ? `<div class="def">${md(skillFile.text)}</div>` : `<pre class="raw">${esc(skillFile.text)}</pre>`}`;
+  } else {
+    p.innerHTML = `${head}<p style="margin-top:12px;overflow-wrap:anywhere">${esc(s.description)}</p>
+      <p class="small soft" style="margin-top:8px;overflow-wrap:anywhere">${esc(s.path)}${s.locked ? `<br>Read-only. ${esc(s.locked)}` : ""}</p>
+      <div class="def">${fileLinks(md(body))}</div>${s.files.length ? `<details class="files"><summary>Other files (${s.files.length})</summary>${s.files.map((f) => `<button data-skillfile="${esc(f)}">${esc(f)}</button>`).join("")}</details>` : ""}`;
+  }
+  p.scrollTop = 0;
+}
+// Links between a skill's own files open in this panel.
+const fileLinks = (html) => html.replace(/\[([^\]\n<]+)\]\((?:\.\/)?([\w./-]+)\)/g, (all, label, file) => skill.files.includes(file) ? `<button data-skillfile="${file}">${label}</button>` : all);
+const leaveEdit = (fn) => dirty ? confirmThen("Discard unsaved changes?", "Your edits haven't been saved.", "Discard", async () => { dirty = false; fn(); }) : fn();
+async function saveSkill(text, note) {
+  const old = skill.text, id = skill.id;
+  skill = await api(`catalog/${id}`, { text, version: skill.version });
+  dirty = false; editing = false; catalog = (await api("catalog")).skills; loadSkills(); drawSkills(); drawPanel();
+  toast(note, note === "Skill saved." ? "Undo" : "", () => { if (skill?.id === id) run(() => saveSkill(old, "Change undone.")); });
+}
+
+/* ---------- MCP servers page ---------- */
+let mcp = [], mcpDrawn = "", mcpStatus = {}, mcpChecking = false;
+const mcpKey = () => JSON.stringify([mcp, mcpStatus, mcpChecking]);
+async function loadMcp() {
+  const found = (await api("mcp")).servers;
+  mcp = found;
+  if (go.kind === "mcp" && mcpDrawn !== mcpKey()) drawMcp();
+}
+function drawMcp() {
+  mcpDrawn = mcpKey();
+  const at = document.activeElement?.closest("#view") ? document.activeElement.id : "", top = $("view").scrollTop;
+  const row = (s, i) => {
+    const status = s.off_in_cli ? "Off in Codex's own settings" : mcpStatus[s.id] || "", login = /auth|login|sign/i.test(status);
+    return `<div class="row" style="padding:10px 0;border-bottom:1px solid var(--line);flex-wrap:nowrap"><input type="checkbox" id="mcp-${esc(s.id)}" data-mcp="${esc(s.id)}" ${s.on ? "checked" : ""} ${s.switchable ? "" : `disabled title="This name can't be switched here"`} aria-label="Use ${esc(s.name)} in ${RUNTIME[s.runtime]}" />
+      <label for="mcp-${esc(s.id)}" style="flex:1;min-width:0;overflow-wrap:anywhere;${s.on ? "" : "opacity:.55"}"><b>${esc(s.name)}</b> <span class="soft">${esc(s.source)}</span><div class="small soft">${esc(s.about)}${status ? ` · ${esc(status)}` : ""}</div></label>
+      ${login ? `<button class="btn" data-do="mcpSignIn" data-id="${esc(s.id)}">Sign in</button>` : ""}${s.removable ? `<button class="btn bad" data-do="mcpRemove" data-id="${esc(s.id)}" aria-label="Remove ${esc(s.name)} from ${RUNTIME[s.runtime]}">Remove</button>` : ""}</div>`;
+  };
+  $("view").innerHTML = `<div class="col"><div class="bar"><div class="grow"><h1 class="title">MCP servers</h1><p class="meta">Tools your agents can connect to. Switching one off applies to every agent here from its next turn. For Claude Code and Codex, your own sessions aren't affected. Cursor shares the switch with its command line in the same folder.</p></div>
+    <button class="btn" data-do="refresh">Refresh</button><button class="btn" data-do="mcpCheck" ${mcpChecking ? "disabled" : ""}>${mcpChecking ? "Checking…" : "Check connections"}</button><button class="btn main" data-do="mcpAdd">Add server</button></div>
+    ${Object.entries(RUNTIME).map(([k, v]) => { const rows = mcp.filter((s) => s.runtime === k); return `<h2 style="font-size:15px;margin:24px 0 4px">${v}</h2>${rows.map(row).join("") || `<p class="soft">No servers.</p>`}`; }).join("")}</div>`;
+  $("view").scrollTop = top; if (at) $(at)?.focus({ preventScroll: true });
+}
+function drawMcpForm() {
+  const web = $("mcpKind").value === "url", f = $("mcpForm");
+  $("mcpUrlBox").hidden = !web; $("mcpCommandBox").hidden = web; f.url.required = web; f.command.required = !web;
+  $("mcpFieldsName").textContent = web ? "Headers, one per line (optional)" : "Environment variables, one per line (optional)";
+  f.fields.placeholder = web ? "Authorization: Bearer your-key" : "API_KEY=your-key";
+}
+/* ---------- importing agent files ---------- */
+async function openImport() {
+  const found = (await api("agent-files")).files;
+  $("importRows").innerHTML = found.map((a) => `<label class="check" style="padding:8px 0"><input type="checkbox" name="ids" value="${esc(a.id)}" ${a.exists ? "disabled" : "checked"} /><div>${esc(a.name)} <span>${a.exists ? "An agent with this name already exists. " : ""}${esc(a.role)}<br>${esc(a.group)}${a.model ? `, ${esc(a.model)}` : ""}${a.limited ? ", has tool limits" : ""}</span></div></label>`).join("")
+    || `<p>No agent files found. Claude Code keeps them in .claude/agents, in your home folder or a project.</p>`;
+  $("importBtn").disabled = !found.some((a) => !a.exists); $("importDialog").showModal();
+}
+
+/* ---------- picking up skills and agents added outside this page ---------- */
+let refreshedAt = 0;
+async function refreshLists() {
+  refreshedAt = Date.now();
+  await loadPresets();
+  // Unsaved edits and a field in use are left alone; the page catches up on a later refresh.
+  if (go.kind === "agents" && !dirty && agentsDrawn !== agentsKey() && !document.activeElement?.closest("[data-preset]")) redrawAgents();
+  await loadSkills();
+  if (go.kind === "skills") await refreshCatalog();
+  if (go.kind === "mcp") await loadMcp();
+}
+async function refreshCatalog() {
+  const found = (await api("catalog")).skills;
+  if (go.kind !== "skills") return;
+  catalog = found;
+  if (JSON.stringify(catalog) !== skillsDrawn) {
+    const at = document.activeElement?.dataset.skillid;
+    drawSkills();
+    if (at) document.querySelector(`[data-skillid="${at}"]`)?.focus({ preventScroll: true });
+    if (!go.id) drawPanel();
+  }
+  if (!skill || editing || skillFile) return;
+  const old = skill;
+  if (!catalog.some((s) => s.id === old.id)) return pickSkill("");
+  const now = await api(`catalog/${old.id}`);
+  if (go.kind !== "skills" || skill !== old || editing || skillFile) return;
+  if (JSON.stringify(now) !== JSON.stringify(old)) { const top = $("panel").scrollTop; skill = now; drawPanel(); $("panel").scrollTop = top; }
+}
+
+/* ---------- drawing ---------- */
+function draw() {
+  drawSide();
+  const chatOpen = go.kind === "chat" && talk?.chat.id === go.id, c = chatOpen ? talk.chat : null;
+  $("head").hidden = !c; $("send").hidden = !(chatOpen || go.kind === "new");
+  if (c) {
+    $("headTitle").textContent = c.title; $("archBtn").textContent = c.archived ? "Unarchive" : "Archive";
+    $("headMeta").textContent = [c.project || "Empty workspace", talk.members.filter((m) => m.alias !== "master").map((m) => m.alias).join(", ")].filter(Boolean).join("  ·  ");
+  }
+  $("msg").placeholder = !c ? "Ask a question or describe a task" : asking(c) ? "Answer the master" : "Message the master";
+  $("hint").textContent = c?.working ? (c.working.all?.length > 1 ? "The master reads this when all agents finish." : "The master reads this when the current turn ends.") : "Type / for skills";
+  $("whereName").textContent = leaf(folderNow()); $("where").disabled = Boolean(c?.working);
+  $("where").title = c?.working ? "Stop the chat or wait to change its folder" : folderNow() || "Choose a folder";
+  const master = chatAgents()[0];
+  $("which").hidden = !master || !cliModels[master.runtime]; $("whichName").textContent = master?.now || "Default model";
+  $("stop").hidden = !c?.working; $("sendBtn").disabled = sending;
+  if (!["chat", "new"].includes(go.kind)) { $("jump").hidden = true; return; }
+  const html = go.kind === "new" ? newHtml() : chatOpen ? chatHtml() : "";
+  const key = html.replace(/(data-since="[^"]*">)[^<]*/g, "$1").replace(/(data-open="\d+") open/g, "$1 ").replace(/flex-grow:\d+/g, "");
+  if (key === stamp) return;
+  const v = $("view"), first = !stamp, low = v.scrollHeight - v.scrollTop - v.clientHeight < 90, top = v.scrollTop, before = v._count || 0;
+  stamp = key; v.innerHTML = html; v._count = chatOpen ? talk.events.length : 0;
+  if (!chatOpen) { v.scrollTop = 0; return; }
+  const mark = first && v.querySelector(".new-line");
+  if (mark) v.scrollTop = Math.max(0, mark.offsetTop - v.offsetTop - 24);
+  else if (first || low) v.scrollTop = v.scrollHeight;
+  else { v.scrollTop = top; if (v._count > before) $("jump").hidden = false; }
+}
+const looking = () => !document.hidden && document.hasFocus();
+
+async function loadTalk() {
+  const id = go.id, data = await api(`chats/${encodeURIComponent(id)}`);
+  if (go.kind !== "chat" || go.id !== id) return;
+  const opening = talk?.chat.id !== id;
+  talk = data;
+  if (data.chat.unread) {
+    if ((opening || !looking()) && newFrom === null) newFrom = data.chat.read;
+    if (looking()) {
+      await api(`chats/${id}/read`, { upto: data.chat.count });
+      const c = list.find((x) => x.id === id); if (c) c.unread = 0;
+      talk.chat.unread = 0;
+    }
+  }
+}
+
+/* ---------- browser panel ---------- */
+let bSocket = null, bChat = "", bState = null, bRetry, bMoved = 0;
+const browserOpen = () => !$("bpanel").hidden;
+const tell = (data) => { if (bSocket?.readyState === 1) bSocket.send(JSON.stringify(data)); };
+function showBrowser(open) {
+  if (open === browserOpen()) return;
+  if (open && filesOpen()) showFiles(false);
+  $("bpanel").hidden = !open; document.body.classList.toggle("files", open || filesOpen());
+  if (!open) document.body.classList.remove("wide");
+  $("bWide").textContent = document.body.classList.contains("wide") ? "Narrow" : "Widen";
+  syncBrowser();
+}
+// The panel follows the open chat.
+function syncBrowser() {
+  const want = browserOpen() && go.kind === "chat" ? go.id : "";
+  if (want === bChat) return;
+  clearTimeout(bRetry); bChat = want; bState = null;
+  if (bSocket) { bSocket.onclose = null; bSocket.onmessage = null; bSocket.close(); bSocket = null; }
+  $("bUrl").value = ""; drawBrowser();
+  if (want) connectBrowser();
+}
+function connectBrowser() {
+  const ws = bSocket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/chats/${encodeURIComponent(bChat)}/browser`);
+  ws.binaryType = "blob";
+  ws.onmessage = async (e) => {
+    if (typeof e.data === "string") {
+      const data = JSON.parse(e.data);
+      if (data.error) return toast(data.error);
+      bState = data; return drawBrowser();
+    }
+    const picture = await createImageBitmap(e.data);
+    if (ws === bSocket) {
+      const view = $("bView");
+      if (view.width !== picture.width || view.height !== picture.height) { view.width = picture.width; view.height = picture.height; }
+      view.getContext("2d").drawImage(picture, 0, 0);
+    }
+    picture.close();
+  };
+  ws.onclose = () => { if (ws !== bSocket) return; bState = null; drawBrowser(); bRetry = setTimeout(() => { if (bChat) connectBrowser(); }, 2000); };
+}
+function drawBrowser() {
+  const s = bState, page = !!s?.url, tab = s?.tabs.find((t) => t.who === s.who);
+  $("bTitle").textContent = (page && s.title) || "Browser";
+  if (document.activeElement !== $("bUrl")) $("bUrl").value = s?.url || "";
+  $("bView").hidden = !page; $("bEmpty").hidden = page; $("bEnd").hidden = !page;
+  $("bEmpty").textContent = !s ? "Connecting to the browser…" : "Enter a web address, or ask an agent to open a page. You can click and type in the page too, for example to sign in. Sign-ins are kept, and agents in every chat can use them.";
+  for (const id of ["bBack", "bForward", "bReload"]) $(id).disabled = !page;
+  $("bTabs").hidden = !(s?.tabs.length > 1);
+  put("bTabs", (s?.tabs || []).map((t) => `<button type="button" data-btab="${esc(t.who)}" aria-pressed="${t.who === s.who}">${esc(name(t.who))}</button>`).join(""));
+  $("bNote").textContent = !page ? "" : s.loading ? "Loading…" : tab?.doing ? `${name(tab.who)}: ${tab.doing}` : "";
+  const ask = s?.dialog;
+  if ($("bAsk").hidden && ask) { $("bAskInput").value = ask.default; $("bAskInput").hidden = ask.kind !== "prompt"; }
+  $("bAsk").hidden = !ask; $("bAskText").textContent = ask ? `The page asks: ${ask.text}` : "";
+}
+const bKeys = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+function bPoint(e) {
+  const view = $("bView"), box = view.getBoundingClientRect();
+  return { x: (e.clientX - box.left - view.clientLeft) / view.clientWidth * view.width, y: (e.clientY - box.top - view.clientTop) / view.clientHeight * view.height, modifiers: bKeys(e) };
+}
+{
+  const view = $("bView"), button = (e) => ["left", "middle", "right"][e.button] || "none";
+  const mouse = (type, e, more) => tell({ do: "mouse", type, ...bPoint(e), ...more });
+  view.onpointerdown = (e) => { e.preventDefault(); view.focus(); view.setPointerCapture(e.pointerId); mouse("mousePressed", e, { button: button(e), buttons: e.buttons, clickCount: bCount(e) }); };
+  view.onpointerup = (e) => mouse("mouseReleased", e, { button: button(e), buttons: e.buttons, clickCount: bClicks });
+  view.onpointermove = (e) => { if (Date.now() - bMoved < 40) return; bMoved = Date.now(); mouse("mouseMoved", e, { buttons: e.buttons, button: e.buttons & 1 ? "left" : "none" }); };
+  view.oncontextmenu = (e) => e.preventDefault();
+  view.addEventListener("wheel", (e) => { e.preventDefault(); const step = e.deltaMode ? 40 : 1; mouse("mouseWheel", e, { deltaX: e.deltaX * step, deltaY: e.deltaY * step }); }, { passive: false });
+  let bClicks = 1, last = { t: 0, x: 0, y: 0 };
+  const bCount = (e) => { const near = e.timeStamp - last.t < 450 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 5; bClicks = near ? bClicks % 3 + 1 : 1; last = { t: e.timeStamp, x: e.clientX, y: e.clientY }; return bClicks; };
+  view.onkeydown = (e) => {
+    // Pasting goes through the paste event. Shift+Escape gives the keyboard back to this page.
+    if (e.isComposing || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v")) return;
+    e.preventDefault(); e.stopPropagation();
+    if (e.key === "Escape" && e.shiftKey) return $("bUrl").focus();
+    const typed = e.getModifierState("AltGraph");
+    if (typed && e.key.length === 1) return tell({ do: "text", text: e.key });
+    tell({ do: "key", key: e.key, code: e.code, number: e.keyCode, modifiers: bKeys(e) });
+  };
+  document.addEventListener("paste", (e) => { if (document.activeElement === view) { e.preventDefault(); tell({ do: "text", text: e.clipboardData.getData("text") }); } });
+  $("bbar").onsubmit = (e) => { e.preventDefault(); const url = $("bUrl").value.trim(); if (url) { $("bUrl").blur(); $("bNote").textContent = "Opening…"; tell({ do: "open", url }); } };
+  $("bAsk").onsubmit = (e) => { e.preventDefault(); tell({ do: "dialog", accept: true, text: $("bAskInput").value }); };
+  $("bTabs").onclick = (e) => { const b = e.target.closest("[data-btab]"); if (b) tell({ do: "pick", who: b.dataset.btab }); };
+}
+
+let ticking = false, again = false, lastSeen = "";
+async function tick() {
+  if (ticking) { again = true; return; }
+  ticking = true;
+  try {
+    const data = await api("chats");
+    list = data.chats; project = data.project;
+    // The folder was chosen somewhere else: in a chat, another tab or the classic page.
+    if (data.folder && data.folder !== savedFolder) { savedFolder = data.folder; if (newFolder !== data.folder) { newFolder = data.folder; if (go.kind === "new") stamp = ""; } }
+    if (!loaded) { await Promise.all([loadPresets(), loadFolders()]); loaded = true; refreshedAt = Date.now(); if (go.kind === "agents") drawAgents(); loadSkills(); loadModels(); }
+    else if (!document.hidden && Date.now() - refreshedAt > 5000) refreshLists().catch(() => {});
+    const c = go.kind === "chat" && list.find((x) => x.id === go.id);
+    if (go.kind === "chat" && !c) nav("new");
+    else if (c && (talk?.chat.id !== c.id || c.working || talk.chat.working || c.unread || c.count !== talk.chat.count || c.title !== talk.chat.title || c.project !== talk.chat.project || c.archived !== talk.chat.archived)) await loadTalk();
+    $("offline").hidden = true; draw();
+    const browsing = go.kind === "chat" && !!data.browsing?.includes(go.id);
+    $("browserBtn").classList.toggle("live", browsing); $("browserBtn").title = browsing ? "A page is open in this chat" : "";
+    if (browserOpen() && go.kind !== "chat") showBrowser(false); else syncBrowser();
+    followFolder(false).catch((err) => toast(err.message));
+    const seen = go.kind === "chat" && talk ? `${talk.chat.id}/${talk.chat.count}` : ""; if (seen !== lastSeen) { lastSeen = seen; refreshFiles().catch(() => {}); loadPresets().catch(() => {}); }
+  } catch (err) {
+    console.error(err);
+    const old = err.status === 404 && !loaded;
+    if (old || err.status === 401 || err instanceof TypeError) {
+      $("offline").textContent = err.status === 401 ? "You're signed out, so this page has stopped updating. Open the access link from the controller window in this browser; this page reconnects by itself." : old ? "The controller is still running the old version. Close its window and start stationcrew again to turn on chats." : "Can't reach the controller. Start stationcrew; this page reconnects by itself.";
+      $("offline").hidden = false;
+    }
+  }
+  ticking = false;
+  if (again) { again = false; tick(); }
+}
+async function loadSkills() {
+  const runtime = chatAgents()[0]?.runtime || "claude";
+  skills = (await api(`skills?runtime=${runtime}`).catch(() => null))?.skills || skills;
+}
+
+/* ---------- composer ---------- */
+const draftKey = () => go.kind === "chat" ? go.id : "new";
+async function submit() {
+  const text = $("msg").value.trim(), key = draftKey(), isNew = go.kind === "new";
+  if (!text || sending || !["chat", "new"].includes(go.kind)) return;
+  sending = true; $("sendBtn").disabled = true;
+  try {
+    const d = await api(isNew ? "chats" : `chats/${go.id}/send`, isNew ? { message: text, project: newFolder, models: newModels } : { message: text });
+    drafts[key] = "";
+    if (draftKey() === key) { $("msg").value = ""; if (isNew) { newModels = {}; keepNewModels(); list.unshift(d.chat); nav("chat", d.chat.id); } newFrom = null; $("view").scrollTop = 1e9; }
+  } catch (err) { toast(err.message); }
+  sending = false; $("sendBtn").disabled = false;
+  await tick();
+}
+const matches = () => {
+  const box = $("msg"), m = box.value.slice(0, box.selectionStart).match(/(^|\s)\/([^\s/]*)$/);
+  return m && !slashOff ? skills.filter((s) => s.name.toLowerCase().includes(m[2].toLowerCase())) : [];
+};
+function drawSlash() {
+  const list = matches(); slashAt = list.length ? (slashAt + list.length) % list.length : 0;
+  $("slash").hidden = !list.length;
+  $("slash").innerHTML = list.map((s, i) => `<button type="button" tabindex="-1" class="${i === slashAt ? "on" : ""}" data-skill="${esc(s.name)}">/${esc(s.name)}<span>${esc((s.description || "").slice(0, 160))}</span></button>`).join("");
+  $("slash").querySelector(".on")?.scrollIntoView({ block: "nearest" });
+}
+function useSkill(name) {
+  const box = $("msg"), head = box.value.slice(0, box.selectionStart).replace(/(^|\s)\/[^\s/]*$/, (_, s) => `${s}/${name} `);
+  box.value = head + box.value.slice(box.selectionEnd); box.setSelectionRange(head.length, head.length); box.focus(); drawSlash();
+}
+/* ---------- actions ---------- */
+let toastTimer;
+function toast(text, label, fn) {
+  clearTimeout(toastTimer);
+  const el = $("toast"); el.textContent = ""; const s = document.createElement("span"); s.textContent = text; el.append(s);
+  if (label) { const b = document.createElement("button"); b.textContent = label; b.onclick = () => { el.hidden = true; fn(); }; el.append(b); }
+  el.hidden = false; toastTimer = setTimeout(() => { el.hidden = true; }, 7000);
+}
+function confirmThen(title, text, yes, fn) {
+  $("askTitle").textContent = title; $("askText").textContent = text; $("askYes").textContent = yes;
+  $("askYes").onclick = () => { $("askDialog").close(); run(fn); };
+  $("askDialog").showModal();
+}
+async function run(fn) { try { await fn(); } catch (err) { toast(err.message); } await tick(); }
+const savePresets = async (text) => { await loadPresets(); if (go.kind === "agents") drawAgents(); toast(text); };
+const DO = {
+  browser: () => showBrowser(!browserOpen()),
+  browserWide: () => { document.body.classList.toggle("wide"); $("bWide").textContent = document.body.classList.contains("wide") ? "Narrow" : "Widen"; },
+  browserBack: () => tell({ do: "back" }),
+  browserForward: () => tell({ do: "forward" }),
+  browserReload: () => tell({ do: "reload" }),
+  browserClose: () => tell({ do: "close" }),
+  browserDismiss: () => tell({ do: "dialog", accept: false }),
+  files: () => run(() => showFiles(!filesOpen())),
+  fileBack: () => { file = null; drawFiles(); run(loadDirs); },
+  fileRaw: () => { fileSource = !fileSource; fileLine = 0; drawFiles(); $("fview").scrollTop = 0; },
+  fileWide: () => { document.body.classList.toggle("wide"); drawFiles(); },
+  fileMention: () => {
+    const box = $("msg"), text = `\`${file.root === fileRoot ? file.path : file.full}\` `;
+    box.value += (box.value && !/\s$/.test(box.value) ? " " : "") + text; document.body.classList.remove("wide");
+    if (matchMedia("(max-width: 760px)").matches) showFiles(false); else drawFiles();
+    box.focus(); box.setSelectionRange(box.value.length, box.value.length);
+  },
+  refresh: () => run(async () => {
+    await refreshLists();
+    toast(go.kind === "mcp" ? `List refreshed. ${mcp.length} servers found.` : go.kind === "skills" ? `List refreshed. ${catalog.length} skills installed.` : dirty ? "Save your changes first. The list updates after that." : `List refreshed. ${presets.length} agents available.`);
+  }),
+  importAgents: () => run(openImport),
+  mcpAdd: () => { $("mcpError").textContent = ""; drawMcpForm(); $("mcpDialog").showModal(); },
+  mcpCheck: () => run(async () => {
+    mcpChecking = true; drawMcp();
+    try { const d = await api("mcp/check", {}); mcpStatus = d.status; toast(d.errors.join(" ") || "Connections checked."); }
+    finally { mcpChecking = false; if (go.kind === "mcp") drawMcp(); }
+  }),
+  mcpSignIn: (id) => run(async () => { await api("mcp/sign-in", { id }); toast("Finish signing in in the window that opened, then check connections again."); }),
+  mcpRemove: (id) => { const s = mcp.find((x) => x.id === id); confirmThen(`Remove ${s.name} from ${RUNTIME[s.runtime]}?`, `It's removed from ${RUNTIME[s.runtime]} itself, so your own sessions lose it too. To stop only the agents here, switch it off instead.`, "Remove", async () => { await api("mcp/remove", { id }); await loadMcp(); toast(`Removed ${s.name}.`); }); },
+  skillBack: () => leaveEdit(() => pickSkill("")),
+  skillDef: () => { skillFile = null; drawPanel(); },
+  skillEdit: () => { editing = true; drawPanel(); },
+  skillCancel: () => leaveEdit(() => { editing = false; drawPanel(); }),
+  skillSave: () => run(() => saveSkill($("skillText").value, "Skill saved.")),
+  add: () => { drawAddModel(); $("addError").textContent = ""; $("addDialog").showModal(); },
+  remove: (n) => run(async () => { await api(`presets/${n}/remove`, { value: true }); dirty = false; await loadPresets(); drawAgents(); toast(`Removed ${n}.`, "Undo", () => DO.restore(n)); }),
+  restore: (n) => run(async () => { await api(`presets/${n}/remove`, { value: false }); await savePresets(`${n} is available again.`); }),
+  rename: () => { $("nameInput").value = talk.chat.title; $("nameDialog").showModal(); $("nameInput").select(); },
+  archive: () => {
+    const { id, archived, working } = talk.chat;
+    const go2 = async () => { await api(`chats/${id}/archive`, { value: !archived }); if (!archived) { nav("new"); toast("Chat archived.", "Undo", () => run(() => api(`chats/${id}/archive`, { value: false }))); } };
+    if (working) confirmThen("Archive a chat that's still working?", "The current turn will be stopped.", "Archive", go2); else run(go2);
+  },
+  otherFolder: () => { showFolders(false); toast("Choose a folder in the Windows dialog. It may open behind this window."); const id = go.id, kind = go.kind; run(async () => { const d = await api("folders/pick", {}); if (!d.path) return toast("Folder unchanged."); $("toast").hidden = true; if (go.kind === kind && go.id === id) await useFolder(d.path); await loadFolders(); }); },
+  memSave: () => run(async () => { await api("memory", { text: $("mem").value, project: memFolder || null }); dirty = false; $("saveMem").disabled = true; toast("Memory saved."); }),
+  cmdAdd: () => { cmds.push({ name: "NEWCMD", action: "ask", usage: "NEWCMD: <text>", help: "", enabled: true, _new: true }); dirty = true; drawCommands(); $("view").scrollTop = 1e6; $(`cn${cmds.length - 1}`).select(); },
+  cmdRemove: (i) => { cmds.splice(Number(i), 1); dirty = true; drawCommands(); },
+  cmdSave: () => run(async () => { setCmds(await api("commands", { commands: cmds.map(({ _new, ...c }) => c) })); dirty = false; drawCommands(); toast("Commands saved."); }),
+  cmdReset: () => confirmThen("Reset all commands?", "Your added and edited commands are replaced by the defaults.", "Reset commands", async () => { setCmds(await api("commands/reset", {})); dirty = false; drawCommands(); }),
+};
+
+function nav(kind, id = "", force = false) {
+  if (dirty && !force) return confirmThen("Discard unsaved changes?", "Your edits on this page haven't been saved.", "Discard", async () => nav(kind, id, true));
+  if (["chat", "new"].includes(go.kind)) drafts[draftKey()] = $("msg").value;
+  dirty = false; go = { kind, id }; stamp = ""; newFrom = null; slashAt = 0; full.clear(); opened.clear();
+  if (talk?.chat.id !== id) talk = null;
+  $("msg").value = drafts[draftKey()] || ""; $("view").innerHTML = ""; $("jump").hidden = true;
+  $("view").classList.toggle("split", kind === "skills"); $("view").classList.remove("picked");
+  document.body.classList.remove("menu");
+  history.replaceState(null, "", "#" + kind + (id ? "/" + encodeURIComponent(id) : ""));
+  draw(); drawSlash();
+  if (kind === "agents" && loaded) { drawAgents(); loadPresets().then(() => { if (go.kind === "agents" && !dirty && !$("view").querySelector("details[open]")) drawAgents(); }); }
+  if (kind === "memory") openMemory().catch((e) => toast(e.message));
+  if (kind === "skills") openSkills();
+  if (kind === "mcp") { drawMcp(); loadMcp().catch((e) => toast(e.status === 404 ? "Restart the controller to turn on this page: press Ctrl+C in its window, then start it again." : e.message)); }
+  if (kind === "commands") openCommands().catch((e) => toast(e.message));
+  showFolders(false); showModels(false);
+  if (kind === "chat") tick();
+  if (kind === "new" || kind === "chat") $("msg").focus({ preventScroll: true });
+}
+
+/* ---------- events ---------- */
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-go],[data-do],[data-skill],[data-close],[data-more],[data-skillid],[data-skillfile],[data-folder],[data-pin],[data-dir],[data-file],[data-path],summary");
+  if (!$("folders").hidden && e.target.isConnected && !e.target.closest("#folders,#where")) showFolders(false);
+  if (!$("models").hidden && e.target.isConnected && !e.target.closest("#models,#which")) showModels(false);
+  if (!el) { if (e.target.closest(".view")) document.body.classList.remove("menu"); return; }
+  if (el.dataset.go) nav(el.dataset.go, el.dataset.id);
+  else if (el.dataset.do) DO[el.dataset.do](el.dataset.id);
+  else if (el.dataset.skill) useSkill(el.dataset.skill);
+  else if (el.dataset.path) { e.preventDefault(); const m = el.dataset.path.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/); run(() => openFile(m[1], Number(m[2] || 0))); }
+  else if (el.dataset.file) run(() => openFile(el.dataset.file));
+  else if (el.dataset.dir) { const d = el.dataset.dir; openDirs.has(d) ? openDirs.delete(d) : openDirs.add(d); drawRows(); if (openDirs.has(d)) run(loadDirs); }
+  else if (el.dataset.folder) run(() => useFolder(el.dataset.folder));
+  else if (el.dataset.pin) run(async () => { const d = await api("folders/pin", { path: el.dataset.pin, pinned: !el.dataset.on }); folders = d.folders; nearby = d.nearby; drawFolders(); });
+  else if (el.dataset.skillid) leaveEdit(() => pickSkill(el.dataset.skillid));
+  else if (el.dataset.skillfile) run(async () => { skillFile = await api(`catalog/${skill.id}/file?name=${encodeURIComponent(el.dataset.skillfile)}`); drawPanel(); });
+  else if (el.dataset.more) { const n = Number(el.dataset.more); full.has(n) ? full.delete(n) : full.add(n); draw(); }
+  else if (el.dataset.close !== undefined) el.closest("dialog").close();
+  else if (el.parentElement.dataset.open) { const n = Number(el.parentElement.dataset.open); el.parentElement.open ? opened.delete(n) : opened.add(n); }
+});
+$("view").addEventListener("input", (e) => {
+  if (e.target.id === "memFolder") {
+    const to = e.target.value; e.target.value = memFolder;
+    leaveEdit(() => { memFolder = to; openMemory().catch((err) => toast(err.message)); });
+  }
+  if (e.target.id === "mem") { dirty = true; $("saveMem").disabled = false; countMem(); }
+  if (e.target.closest("[data-preset]")) dirty = true;
+  if (e.target.id === "skillText") { dirty = e.target.value !== skill.text; $("saveSkill").disabled = !dirty; }
+  if (e.target.id === "skillFilter") { skillQuery = e.target.value; drawSkills(); }
+  if (e.target.id === "skillKind") { skillKind = e.target.value; drawSkills(); }
+  const row = e.target.closest("[data-row]"), f = e.target.dataset.f;
+  if (row && f) { cmds[row.dataset.row][f] = f === "enabled" ? e.target.checked : e.target.value; row.classList.toggle("off", !cmds[row.dataset.row].enabled); dirty = true; $("saveCmds").disabled = false; }
+});
+$("view").addEventListener("submit", (e) => {
+  const n = e.target.dataset.preset;
+  if (!n) return;
+  e.preventDefault();
+  // Read the fields now: saving one agent redraws the page.
+  const body = Object.fromEntries(new FormData(e.target)); if (e.target.parallel) body.parallel = e.target.parallel.checked;
+  run(async () => { await api(`presets/${n}`, body); dirty = false; await savePresets(`Saved ${n}.`); });
+});
+$("view").addEventListener("scroll", () => { const v = $("view"); if (v.scrollHeight - v.scrollTop - v.clientHeight < 90) $("jump").hidden = true; });
+$("jump").onclick = () => { $("view").scrollTop = $("view").scrollHeight; };
+$("filter").oninput = drawSide;
+$("newChat").onclick = () => nav("new");
+$("fileFilter").oninput = () => {
+  clearTimeout(fileTimer); const q = $("fileFilter").value.trim(), root = fileRoot;
+  if (!q) { fileHits = null; return drawRows(); }
+  fileTimer = setTimeout(() => fileApi("/search", { q }).then((d) => { if (root === fileRoot && $("fileFilter").value.trim() === q) { fileHits = d; drawRows(); } }).catch((e) => toast(e.message)), 180);
+};
+$("folderFilter").oninput = drawFolders;
+$("folderFilter").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("folderRows").querySelector(".pickf:not(:disabled)")?.click(); } };
+$("where").onclick = () => showFolders($("folders").hidden);
+$("which").onclick = () => showModels($("models").hidden);
+$("addRuntime").onchange = drawAddModel;
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("models").hidden) { showModels(false); $("which").focus(); } });
+document.addEventListener("change", (e) => {
+  const el = e.target, form = el.closest("[data-preset]");
+  // "Other model…" turns the menu into a text field, for exact versions.
+  if (el.matches("[data-models]") && el.value === "+") {
+    const box = document.createElement("input"); box.className = "field"; box.maxLength = 100; box.placeholder = "Full model name";
+    if (el.name) box.name = el.name; if (el.dataset.for) box.dataset.for = el.dataset.for;
+    el.replaceWith(box); return box.focus();
+  }
+  if (el.dataset.mcp) run(async () => {
+    const id = el.dataset.mcp, on = el.checked;
+    try { await api("mcp/switch", { id, on }); toast(`${mcp.find((s) => s.id === id).name} is ${on ? "on" : "off"} from each agent's next turn.`); }
+    finally { mcpDrawn = ""; await loadMcp(); }
+  });
+  else if (el.dataset.app) run(async () => {
+    try { await pickModel(el.dataset.app, "", el.value); }
+    finally { drawModels(); $("modelRows").querySelector(`[data-app="${CSS.escape(el.dataset.app)}"]`)?.focus(); }
+  });
+  else if (el.dataset.for) run(() => pickModel(el.dataset.for, el.value.trim(), el.closest(".mrow").querySelector("[data-app]").value));
+  else if (form && el.name === "runtime" && form.querySelector("[data-modelbox]")) form.querySelector("[data-modelbox]").innerHTML = modelField(el.value, "", defaultText(el.value), 'name="model"');
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("folders").hidden) { showFolders(false); $("where").focus(); } });
+$("menu").onclick = () => document.body.classList.toggle("menu");
+$("stop").onclick = () => run(() => api(`chats/${go.id}/stop`, {}));
+$("addForm").onsubmit = async (e) => {
+  e.preventDefault(); const f = e.target;
+  try { const d = await api("agents", { ...Object.fromEntries(new FormData(f)), parallel: f.parallel.checked }); f.reset(); $("addDialog").close(); await savePresets(`Added ${d.agent.name}.`); }
+  catch (err) { $("addError").textContent = err.message; }
+};
+$("importForm").onsubmit = (e) => {
+  e.preventDefault(); const ids = new FormData(e.target).getAll("ids");
+  if (!ids.length) return;
+  $("importDialog").close();
+  run(async () => { const d = await api("agent-files/import", { ids }); await savePresets([d.added.length ? `Imported ${d.added.join(", ")}.` : "", ...d.failed].filter(Boolean).join(" ")); });
+};
+$("mcpKind").onchange = drawMcpForm;
+$("mcpForm").onsubmit = async (e) => {
+  e.preventDefault(); const f = e.target, web = f.kind.value === "url", fields = {}; $("mcpError").textContent = "";
+  for (const line of f.fields.value.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const cut = line.indexOf(web ? ":" : "=");
+    if (cut < 1) { $("mcpError").textContent = web ? "Write each header as Name: value." : "Write each variable as NAME=value."; return; }
+    fields[line.slice(0, cut).trim()] = line.slice(cut + 1).trim();
+  }
+  $("mcpAddBtn").disabled = true;
+  try {
+    const d = await api("mcp", { name: f.name.value.trim(), runtimes: new FormData(f).getAll("runtimes"), url: web ? f.url.value : "", command: web ? "" : f.command.value, fields });
+    f.reset(); $("mcpDialog").close(); await loadMcp();
+    const bad = Object.entries(d.failed).map(([k, v]) => `${RUNTIME[k]}: ${v}`).join(" ");
+    toast(bad ? `Added to ${d.added.map((k) => RUNTIME[k]).join(", ")}. ${bad}` : "Server added. Check connections to see if it needs you to sign in.");
+  } catch (err) { $("mcpError").textContent = err.message; }
+  $("mcpAddBtn").disabled = false;
+};
+$("nameForm").onsubmit = (e) => { e.preventDefault(); $("nameDialog").close(); run(() => api(`chats/${go.id}/title`, { title: $("nameInput").value })); };
+$("send").onsubmit = (e) => { e.preventDefault(); submit(); };
+$("msg").oninput = () => { slashAt = 0; slashOff = false; drawSlash(); };
+$("msg").onkeydown = (e) => {
+  if (e.isComposing) return;
+  const list = matches();
+  if (list.length && ["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) {
+    e.preventDefault();
+    if (e.key === "Escape") slashOff = true;
+    else if (e.key === "Enter" || e.key === "Tab") return useSkill(list[slashAt].name);
+    else slashAt += e.key === "ArrowDown" ? 1 : -1;
+    drawSlash();
+  } else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+};
+window.addEventListener("beforeunload", (e) => { if (dirty) e.preventDefault(); });
+window.addEventListener("focus", tick);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
+
+const [kind, id] = location.hash.slice(1).split("/");
+nav(["chat", "agents", "skills", "mcp", "memory", "commands"].includes(kind) ? kind : "new", id ? decodeURIComponent(id) : "");
+tick();
+// Keep polling in the background, so the tab title shows new messages.
+setInterval(tick, 1500);
+setInterval(() => { for (const el of document.querySelectorAll("[data-grow]")) el.style.flexGrow = Math.max(1, secs(el.dataset.grow)); for (const el of document.querySelectorAll("[data-since]")) el.textContent = since(el.dataset.since); }, 1000);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,102 @@
+# stationcrew
+
+Run a team of coding agents (Claude Code, Codex, Cursor) on your own computer, from the browser.
+
+## Start
+
+In your project's folder, run one of these, then open the link it prints:
+
+```
+uvx stationcrew
+npx stationcrew
+```
+
+Both need [uv](https://docs.astral.sh/uv/getting-started/installation/), and at least one of the agent apps under [Requirements](#requirements).
+
+## How it works
+
+Each agent has a name, runtime, and role. Use the browser UI to create agents, chat with them, and kill or respawn a stuck agent. Kill hides the agent and keeps its chat and session. Use **Past agents** to list killed agents and restore them. Type `/` in the chat box to see available skills and insert one into the message. Use **Choose folder** to open a folder dialog and set the project folder the agents work in. **Master chat** is the control thread: ask a question or give the team a goal there, and the message goes to the orchestrator. Type a controller command such as `KILL tester` in Master chat to run it directly. Create a new agent from Master chat with `CREATE`, for example `CREATE imagegen` plus `RUNTIME:`, `ROLE:`, and `INSTRUCTIONS:` on the next lines. The orchestrator can use the same `CREATE` command when a needed role is missing. Master chat can also edit its own capabilities with `COMMANDS`, `SETCOMMAND`, `UPDATE`, and `MEMORY`. If a task needs an API key that is not set, Master chat asks you to set it up. The key stays in your environment and is not sent to the agents. **Commands** edits the default protocol and lets you add more commands. **Team thread** shows every agent message in one feed. Each agent still has its own chat. The controller then runs the handoff loop: orchestrator assigns one child, the child result returns to the orchestrator, and this repeats until the orchestrator replies `DONE:` or `ASK:`. **Team memory** edits `MEMORY.md` in the project `.stationcrew` folder; that memory is injected into every turn. Agents save task files under `.stationcrew/artifacts/<agent>/`. Tester `STATUS: fix_requested` goes to the implementer, and implementer `STATUS: fix_done` goes back to the tester. Kill or respawn writes a `HANDOVER.md` the next session can read. While a loop is running, Pause holds the next handoff. A later Master chat message starts another loop instead of interrupting the current one. If the orchestrator or a needed agent is busy, the controller spawns another agent with that role.
+
+## Browser UI
+
+You only need to open the access link once in each browser; after that, [http://127.0.0.1:8765](http://127.0.0.1:8765) works on its own. Use `--port` for another port.
+
+## Security and privacy
+
+- **Access:** the server only answers on this computer, blocks requests from other websites, and requires the access link. To reset the link, delete `~/.stationcrew/state/token` and restart.
+- **Agent permissions:** by default each CLI reviews risky actions itself (`auto` for Claude, `--auto-review` for Cursor, `--approve-for-me` for Codex). An action it doesn't approve is refused, because nobody is there to answer a prompt. To let Claude and Cursor agents skip all checks, set `"permissions": "full"` in `~/.stationcrew/agents.json`. Only do that in folders you can afford to lose.
+- **Private files:** your agents and folders (`agents.json`), chats, sessions and access token (`state/`) are in `.stationcrew` in your home folder. Set `STATIONCREW_HOME` to use another folder.
+- **Browser:** it is a separate, hidden Chrome or Edge, so agents can't see your own browser's tabs or sign-ins. If you sign in to a site in the Browser panel, agents in every chat can use that account. Sign-ins stay in `~/.stationcrew/state/browser-profile/`; to clear them, stop the controller and delete that folder.
+- **Project files:** `.stationcrew/` ignores itself in git. Delete `.stationcrew/.gitignore` to share team memory and task files. An older `.local-agents` folder is renamed automatically.
+
+### Chats
+
+Chats are the main page. The original UI is at [http://127.0.0.1:8765/classic](http://127.0.0.1:8765/classic).
+
+- Each chat has its own master session. The master answers itself or hands off to presets, and every agent's result is posted in that chat.
+- **Agents** holds the presets. A chat gets its own copy of a preset the first time the master uses it. Preset edits apply to existing chats from their next turn.
+- An agent the master creates is added to **Agents**, so every chat can use it. When the master changes an agent, that applies to its own chat only.
+- Each chat has its own folder. Choose it in the message box, for a new chat or an existing one, and pin the folders you use most (saved as `folders` in `~/.stationcrew/agents.json`). New chats start in the folder you chose last. After a switch, the master rereads the chat's history, because CLI sessions belong to one folder. Team memory is per folder.
+- Each agent has a usual model, set on **Agents**. The model button in the message box changes the master or any other agent for that chat only, from its next turn. It can also move that agent to another installed app (Claude Code, Codex or Cursor) to use its models; the agent then starts a new session there and reads the chat's history first. "Default" is whatever the CLI itself is set to.
+- Under each reply, a strip shows which agents worked and for how long.
+- The master can run up to 4 agents of a chat at the same time, including copies of one agent (`researcher-2`). It continues when all of them are done. Only agents with **Can run in parallel** switched on under **Agents** take part. It starts on for research, planning and review roles, and off for others, because agents in a chat share one folder.
+- Up to 4 chats can work at once, and chats in the same folder edit the same files.
+- A message sent while an agent is working is read when that turn ends. **Stop** ends the turn immediately.
+- `python -m stationcrew.import_goals` imports finished goals from the original UI as chats. It skips goals it already imported, and `--dry-run` previews.
+- **Browser** opens a live web page beside the chat. Agents can open pages, click, type, take screenshots and read the console, on websites and on your local dev servers. The panel opens only when you click **Browser**; a blue dot on the button means a page is open in this chat. You can click and type in the page too, for example to sign in. Each agent has its own tab, and the first one continues in the page you opened. File downloads and uploads don't work, and only web addresses open, not local files. A tab closes after 30 minutes without use.
+- **Files** opens a read-only explorer beside the chat, in that chat's folder. File paths in agents' messages open there too.
+- **Skills** lists every installed skill, including plugins, and opens its definition in a side panel. Your own skills can be edited there; synced, built-in and plugin skills are read-only. Each save keeps the previous version in `~/.stationcrew/state/skill-backups/`.
+- **Agents > Import** copies Claude Code agent files from `.claude/agents` in your home folder and your chat folders. Later edits to a file don't change the copy. Tool limits in a file become instructions, not enforced limits.
+- **MCP servers** lists the servers configured in Claude Code, Codex and Cursor. Switching one off applies to agents here from their next turn. Your own Claude Code and Codex sessions keep it; Cursor shares the switch with its command line in that folder. **Add server** and **Remove** change the app's own settings. Copies of the Cursor and Codex settings files, which can contain keys, are kept in `~/.stationcrew/state/mcp-backups/`.
+- **Skills**, **Agents** and the `/` menu pick up additions and changes made elsewhere within a few seconds while the page is visible. **Refresh** checks right away.
+- Chats are stored in `~/.stationcrew/state/chats.json` and `~/.stationcrew/state/chats/`.
+
+## CLI
+
+```
+stationcrew start
+stationcrew send claude "Reply with pong only."
+stationcrew status
+stationcrew kill claude
+stationcrew restore claude
+stationcrew respawn claude
+stationcrew folder
+stationcrew loop
+stationcrew stoploop
+stationcrew pause
+stationcrew resume
+stationcrew interrupt "change the current goal"
+stationcrew memory
+stationcrew timeline
+```
+
+Kill stops the agent, hides it from the active list, and keeps its chat and session. Restore brings a killed agent back with that context. Respawn keeps the agent, clears its session, and starts it again.
+
+## Roster
+
+`~/.stationcrew/agents.json` stores `name`, `runtime` (`claude`, `codex`, or `cursor`), `role`, optional `instructions`, and the selected `project` folder. The UI can add more agents. Until a project folder is chosen, each agent uses `workspace/<name>`.
+
+## Requirements
+
+- Claude Code: `claude`
+- Codex: `codex`
+- Cursor CLI: `%LOCALAPPDATA%\cursor-agent\agent.cmd`
+- Cursor login once: `agent login`
+- For the browser: Google Chrome or Microsoft Edge
+- Python 3.11 or newer (uv downloads it if needed)
+
+## Development
+
+```
+uv run stationcrew
+uv run python -m unittest discover -s tests
+uv build
+```
+
+On Windows, `serve.cmd` and `agents.cmd` run this folder's code without installing it, with the `python` on your PATH. To use another Python, create `local.cmd` next to them with `set "STATIONCREW_PYTHON=C:\path\to\python.exe"`.
+
+The npm package in `npm/` only starts the Python package of the same version, so change the version in `stationcrew/__init__.py` and `npm/package.json` together, and publish to PyPI first.
+
+## License
+
+[Apache-2.0](LICENSE)

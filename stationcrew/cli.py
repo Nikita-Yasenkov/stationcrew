@@ -1,0 +1,80 @@
+"""The stationcrew command: starts the browser UI, or controls agents from the terminal."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from . import __version__, paths, upgrade
+
+USAGE = """stationcrew: run a team of coding agents on your own computer.
+
+  stationcrew [--port 8765]    start the browser UI
+  stationcrew shell            type commands one after another
+  stationcrew <command>        run one command, for example: stationcrew status
+  stationcrew --version        show the version
+
+Your settings and chats are in {root}. Set STATIONCREW_HOME to use another folder.
+"""
+
+
+def first_project() -> None:
+    """On the very first run, agents work in the folder the user started stationcrew from."""
+    from . import agents
+
+    if paths.CONFIG_PATH.exists():
+        return
+    agents.load_config()
+    here = Path.cwd().resolve()
+    # A whole drive, or a home folder and what is above it, is not a project.
+    if here not in {Path.home().resolve(), *Path.home().resolve().parents, Path(here.anchor), paths.ROOT}:
+        agents.set_project(here)
+        print(f"Agents will work in {here}. You can choose another folder in the browser.")
+
+
+def serve(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="stationcrew serve")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("STATIONCREW_PORT") or upgrade.DEFAULT_PORT))
+    port = parser.parse_args(argv).port
+    # Checked first: starting up resumes unfinished work, which must not happen twice.
+    if upgrade.port_in_use(port):
+        raise SystemExit(f"Port {port} is in use. If stationcrew is already running, open http://127.0.0.1:{port}")
+    # Agents reach the server's own tools through this port.
+    os.environ["STATIONCREW_PORT"] = str(port)
+    first_project()
+
+    import uvicorn
+
+    from . import agents, security, server
+
+    agents.start_all()
+    print(f"\nOpen stationcrew: http://127.0.0.1:{port}/?token={security.token()}\nPress Ctrl+C to stop.\n", flush=True)
+    # The access log would repeat the token and a line for every page refresh.
+    uvicorn.run(server.app, host="127.0.0.1", port=port, access_log=False, log_level="warning")
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    for stream in (sys.stdout, sys.stderr):
+        # Agents' replies can hold characters that an older Windows terminal can't show.
+        stream.reconfigure(errors="replace")
+    if argv[:1] in (["-V"], ["--version"]):
+        print(__version__)
+        return
+    if argv[:1] in (["-h"], ["--help"], ["help"]):
+        from . import agents
+
+        print(USAGE.format(root=paths.ROOT))
+        agents.print_help()
+        return
+    upgrade.copy_old_data()
+    if not argv or argv[0].startswith("-"):
+        serve(argv)
+    elif argv[0] == "serve":
+        serve(argv[1:])
+    else:
+        from . import agents
+
+        agents.main([] if argv == ["shell"] else argv)

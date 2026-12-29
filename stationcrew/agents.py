@@ -1,0 +1,2871 @@
+"""Local multi-agent controller for Claude Code, Codex, and Cursor CLIs."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from . import chats
+from . import commands
+from . import team
+from .paths import CONFIG_PATH, ROOT, STATE_DIR
+
+LOOP_PATH = STATE_DIR / "loop.json"
+LOCKS: dict[str, threading.Lock] = {}
+WORKERS: dict[str, threading.Thread] = {}
+PROCS: dict[str, subprocess.Popen[str]] = {}
+CONFIG_LOCK = threading.Lock()
+PICK_LOCK = threading.Lock()
+# Re-entrant: dispatch_loop_message stops the loop while it already holds this lock.
+LOOP_LOCK = threading.RLock()
+CHAT_LOCK = threading.Lock()
+NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$")
+CURSOR_MODELS: dict[str, Any] = {}
+RUNTIMES = {"claude", "codex", "cursor"}
+MAX_LOOP_HOPS = 24
+MAX_LOOPS = 4
+# Agents one chat can run at the same time.
+MAX_PARALLEL = 4
+PROMPT_LIMIT = 6000
+ORCHESTRATOR_PROTOCOL = (
+    "Handoff protocol: reply with exactly one of these forms. "
+    "To assign work, write HANDOFF <agent-name> on its own line, then TASK: and the task. "
+    "When the user goal is finished, write DONE: and a short summary. "
+    "When you need the user, write ASK: and the question. "
+    "Hand off only to live agent names. If the needed role is missing, CREATE that agent first. After a child RESULT arrives, choose the next handoff. "
+    "If tester reports STATUS: fix_requested, hand off implementer. "
+    "If implementer reports STATUS: fix_done, hand off tester to retest. "
+    "The controller may also route that bug cycle automatically."
+)
+PICK_SCRIPT = """
+import sys
+from tkinter import Tk, filedialog
+initial = sys.argv[1] if len(sys.argv) > 1 else ""
+root = Tk()
+root.withdraw()
+root.lift()
+root.attributes("-topmost", True)
+root.update()
+path = filedialog.askdirectory(
+    title="Select project folder",
+    initialdir=initial or None,
+    mustexist=True,
+)
+print(path or "", end="")
+root.destroy()
+"""
+
+
+class AgentError(Exception):
+    """Raised for user-facing controller errors."""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
+
+
+def load_config() -> dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path(__file__).with_name("agents.example.json"), CONFIG_PATH)
+    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    payload = json.dumps(cfg, indent=2) + "\n"
+    last_error: Exception | None = None
+    for _ in range(8):
+        fd, tmp_name = tempfile.mkstemp(prefix="agents.", suffix=".tmp", dir=CONFIG_PATH.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, CONFIG_PATH)
+            return
+        except OSError as exc:
+            last_error = exc
+            try:
+                os.remove(tmp_name)
+            except OSError:
+                pass
+            time.sleep(0.05)
+    raise AgentError(f"could not write agents.json: {last_error}")
+
+
+def set_killed(name: str, killed: bool) -> None:
+    with CONFIG_LOCK:
+        cfg = load_config()
+        found = False
+        for item in cfg.get("agents", []):
+            if item.get("name") == name:
+                item["killed"] = killed
+                found = True
+                break
+        if not found:
+            raise AgentError(f"unknown agent: {name}")
+        save_config(cfg)
+
+
+def current_project() -> Path | None:
+    raw = load_config().get("project")
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = ROOT / path
+    return path.resolve()
+
+
+def require_project() -> Path | None:
+    path = current_project()
+    if path is None:
+        return None
+    if not path.is_dir():
+        raise AgentError(f"project folder is missing: {path}")
+    return path
+
+
+def agent_cwd(item: dict[str, Any], project: Path | None) -> Path:
+    if item.get("chat"):
+        project = Path(item["project"]) if item.get("project") else None
+    if project is not None:
+        return project
+    cwd = Path(item.get("cwd") or f"workspace/{item['name']}")
+    if not cwd.is_absolute():
+        cwd = (ROOT / cwd).resolve()
+    cwd.mkdir(parents=True, exist_ok=True)
+    return cwd
+
+
+def runs_in_parallel(role: str) -> bool:
+    """The default for agents whose switch was never set: roles that read rather than edit."""
+    role = role.lower()
+    return any(word in role for word in ("research", "plan", "review")) and "orchestrator" not in role
+
+
+def agent_configs() -> dict[str, dict[str, Any]]:
+    cfg = load_config()
+    project = require_project()
+    out: dict[str, dict[str, Any]] = {}
+    by_name = {item["name"]: item for item in cfg.get("agents", [])}
+    for item in cfg.get("agents", []):
+        name = item["name"]
+        # An agent inside a chat follows its preset unless the chat changed it.
+        # A second copy in a chat follows the first one, which follows the preset.
+        chain, source = [item], by_name.get(item.get("preset") or "")
+        while source and source not in chain:
+            chain.append(source)
+            source = by_name.get(source.get("preset") or "")
+        role = next((entry["role"] for entry in chain if entry.get("role")), "assistant")
+        parallel = next((entry["parallel"] for entry in chain if entry.get("parallel") is not None), None)
+        out[name] = {
+            "name": name,
+            "runtime": item["runtime"],
+            "role": role,
+            "instructions": next((entry["instructions"] for entry in chain if entry.get("instructions")), ""),
+            # A model name only means something to the CLI it belongs to.
+            "model": next((e["model"] for e in chain if e.get("model") and e["runtime"] == item["runtime"]), ""),
+            "parallel": runs_in_parallel(role) if parallel is None else bool(parallel),
+            "cwd": agent_cwd(item, project),
+            "killed": bool(item.get("killed")),
+            "chat": item.get("chat"),
+            "alias": item.get("alias") or name,
+            "copy_of": item.get("copy_of"),
+            "project": item.get("project"),
+        }
+    return out
+
+
+def team_agents() -> dict[str, dict[str, Any]]:
+    """Presets only: every agent that does not belong to a chat."""
+    return {name: agent for name, agent in agent_configs().items() if not agent.get("chat")}
+
+
+def any_agent_busy() -> str | None:
+    for name, agent in team_agents().items():
+        if agent.get("killed"):
+            continue
+        state = refresh_liveness(name, read_state(name))
+        if state.get("status") == "busy":
+            return name
+    return None
+
+
+def set_project(path: str | Path) -> Path:
+    folder = Path(path).expanduser().resolve()
+    if not folder.is_dir():
+        raise AgentError(f"folder does not exist: {folder}")
+    busy = any_agent_busy()
+    if busy:
+        raise AgentError(f"{busy} is busy; wait before changing the folder")
+    with CONFIG_LOCK:
+        cfg = load_config()
+        cfg["project"] = str(folder)
+        cfg["new_chat_folder"] = str(folder)
+        save_config(cfg)
+    return folder
+
+
+def choose_folder(initial: Path) -> str:
+    """Show the Windows folder dialog. Returns an empty string if the user cancels."""
+    if not PICK_LOCK.acquire(blocking=False):
+        raise AgentError("folder dialog is already open")
+    try:
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        result = subprocess.run(
+            [sys.executable, "-c", PICK_SCRIPT, str(initial)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creationflags,
+        )
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "folder dialog failed").strip()
+            raise AgentError(err)
+        return (result.stdout or "").strip()
+    finally:
+        PICK_LOCK.release()
+
+
+def pick_project_folder() -> dict[str, Any]:
+    project = current_project()
+    chosen = choose_folder(project or Path.home())
+    if not chosen:
+        return {"project": str(project) if project else None, "cancelled": True}
+    return {"project": str(set_project(chosen)), "cancelled": False}
+
+
+def require_agent(name: str) -> dict[str, Any]:
+    agents = agent_configs()
+    if name not in agents:
+        raise AgentError(f"unknown agent: {name}")
+    return agents[name]
+
+
+def lock_for(name: str) -> threading.Lock:
+    if name not in LOCKS:
+        LOCKS[name] = threading.Lock()
+    return LOCKS[name]
+
+
+def state_path(name: str) -> Path:
+    return STATE_DIR / f"{name}.json"
+
+
+def log_path(name: str) -> Path:
+    return STATE_DIR / f"{name}.log"
+
+
+def raw_path(name: str) -> Path:
+    return STATE_DIR / f"{name}.jsonl"
+
+
+def default_state(agent: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": agent["name"],
+        "runtime": agent["runtime"],
+        "role": agent.get("role") or "assistant",
+        "instructions": agent.get("instructions") or "",
+        "cwd": str(agent["cwd"]),
+        "status": "stopped",
+        "pid": None,
+        "session_id": None,
+        "last_message": None,
+        "last_reply": None,
+        "last_error": None,
+        "started_at": None,
+        "busy_since": None,
+        "updated_at": None,
+        "terminal_opened": False,
+    }
+
+
+def read_state(name: str) -> dict[str, Any]:
+    path = state_path(name)
+    agent = require_agent(name)
+    if not path.exists():
+        return default_state(agent)
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["role"] = agent["role"]
+    state["instructions"] = agent["instructions"]
+    state["runtime"] = agent["runtime"]
+    return state
+
+
+def write_state(name: str, state: dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    state["updated_at"] = datetime.now(timezone.utc).isoformat()
+    payload = json.dumps(state, indent=2)
+    last_error: Exception | None = None
+    for _ in range(8):
+        fd, tmp_name = tempfile.mkstemp(prefix=f"{name}.", suffix=".tmp", dir=STATE_DIR)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, state_path(name))
+            return
+        except OSError as exc:
+            last_error = exc
+            try:
+                os.remove(tmp_name)
+            except OSError:
+                pass
+            time.sleep(0.05)
+    raise last_error or OSError(f"could not write state for {name}")
+
+
+def append_log(name: str, line: str) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with log_path(name).open("a", encoding="utf-8") as fh:
+        fh.write(line.rstrip() + "\n")
+    team.record_log_line(name, line)
+
+
+def _runtime_works(path: str) -> bool:
+    try:
+        result = subprocess.run(
+            [path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def which_runtime(runtime: str) -> str:
+    extra: list[str] = []
+    local_app = os.environ.get("LOCALAPPDATA")
+    if runtime == "cursor" and local_app:
+        extra.append(str(Path(local_app) / "cursor-agent"))
+    if runtime == "claude" and local_app:
+        extra.extend(str(path) for path in Path(local_app).glob("fnm_multishells/*"))
+    search_path = os.pathsep.join(extra + [os.environ.get("PATH", "")])
+    names = {
+        "claude": ["claude.cmd", "claude.exe", "claude"],
+        "codex": ["codex.cmd", "codex.exe", "codex"],
+        "cursor": ["agent.cmd", "agent.exe", "cursor-agent.cmd", "cursor-agent"],
+    }[runtime]
+    seen: set[str] = set()
+    for name in names:
+        found = shutil.which(name, path=search_path)
+        if not found or found in seen:
+            continue
+        seen.add(found)
+        if _runtime_works(found):
+            return found
+    raise AgentError(f"{runtime} CLI not found or not runnable")
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    if os.name == "nt":
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return str(pid) in result.stdout
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def refresh_liveness(name: str, state: dict[str, Any]) -> dict[str, Any]:
+    proc = PROCS.get(name)
+    if proc is not None and proc.poll() is None:
+        state["status"] = "busy"
+        state["pid"] = proc.pid
+        return state
+    if state.get("status") == "busy" and not pid_alive(state.get("pid")):
+        latest = read_state(name)
+        if latest.get("status") != "busy" or latest.get("pid") != state.get("pid"):
+            return latest
+        if pid_alive(latest.get("pid")):
+            return latest
+        latest["status"] = "dead"
+        latest["pid"] = None
+        latest["busy_since"] = None
+        latest["last_error"] = latest.get("last_error") or "process exited unexpectedly"
+        write_state(name, latest)
+        append_log(name, f"[{now_iso()}] DEAD: process is gone")
+        return latest
+    return state
+
+
+def open_terminal(name: str) -> None:
+    cfg = load_config()
+    if os.name != "nt" or not cfg.get("open_terminals", True):
+        return
+    log = log_path(name)
+    log.touch(exist_ok=True)
+    title = f"agent:{name}"
+    wt = shutil.which("wt")
+    command = (
+        f"$Host.UI.RawUI.WindowTitle = '{title}'; "
+        f"Write-Host 'Watching {name}. Close this window freely; the agent keeps running.'; "
+        f"Get-Content -LiteralPath '{log}' -Wait -Tail 80"
+    )
+    if wt:
+        subprocess.Popen(
+            [wt, "-w", "0", "new-tab", "--title", title, "powershell", "-NoExit", "-Command", command],
+            cwd=str(ROOT),
+        )
+        return
+    subprocess.Popen(
+        ["powershell", "-NoExit", "-Command", command],
+        cwd=str(ROOT),
+        creationflags=subprocess.CREATE_NEW_CONSOLE,
+    )
+
+
+def start_agent(name: str, *, reopen_terminal: bool = True) -> None:
+    agents = agent_configs()
+    if name not in agents:
+        raise AgentError(f"unknown agent: {name}")
+    if agents[name].get("killed"):
+        set_killed(name, False)
+        agents = agent_configs()
+    with lock_for(name):
+        state = refresh_liveness(name, read_state(name))
+        if state["status"] == "busy":
+            print(f"{name} is already busy")
+            return
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        log_path(name).touch(exist_ok=True)
+        if state["status"] in {"stopped", "dead"} or not state.get("started_at"):
+            state["started_at"] = datetime.now(timezone.utc).isoformat()
+        new_cwd = str(agents[name]["cwd"])
+        old_cwd = state.get("cwd")
+        if old_cwd and Path(old_cwd).resolve() != Path(new_cwd).resolve():
+            state["session_id"] = None
+        state["cwd"] = new_cwd
+        state["role"] = agents[name]["role"]
+        state["instructions"] = agents[name]["instructions"]
+        state["status"] = "idle"
+        state["pid"] = None
+        state["busy_since"] = None
+        state["last_error"] = None
+        write_state(name, state)
+        sync_skills(agents[name])
+        append_log(name, f"[{now_iso()}] START {name} ({agents[name]['runtime']}) cwd={agents[name]['cwd']}")
+        if reopen_terminal and not state.get("terminal_opened"):
+            open_terminal(name)
+            state["terminal_opened"] = True
+            write_state(name, state)
+        print(f"started {name} [{agents[name]['runtime']}]")
+
+
+def start_all() -> None:
+    for name, agent in team_agents().items():
+        if not agent.get("killed"):
+            start_agent(name)
+
+
+def check_model(model: str | None) -> str:
+    """Model names reach claude.cmd through cmd.exe, so only plain characters are allowed."""
+    model = (model or "").strip()
+    if model and not MODEL_RE.match(model):
+        raise AgentError(f"not a valid model name: {model}")
+    return model
+
+
+def default_model(runtime: str) -> str:
+    """What the CLI uses when no model is given, as far as its settings say."""
+    if runtime == "claude":
+        try:
+            settings = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            return check_model(settings.get("model")) or "default"
+        except (OSError, ValueError, AttributeError, AgentError):
+            return "default"
+    return "auto" if runtime == "cursor" else ""
+
+
+def list_models(runtime: str) -> dict[str, Any]:
+    """Models to offer for a runtime. Codex and Cursor report their own."""
+    models: list[dict[str, str]] = []
+    if runtime == "claude":
+        # Aliases: each one follows the newest version.
+        models = [{"id": name, "label": name.capitalize()} for name in ("opus", "sonnet", "haiku", "fable")]
+    elif runtime == "codex":
+        try:
+            cache = json.loads((Path.home() / ".codex" / "models_cache.json").read_text(encoding="utf-8"))
+            models = [
+                {"id": item["slug"], "label": item.get("display_name") or item["slug"]}
+                for item in cache["models"]
+                if item.get("visibility") == "list"
+            ]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    elif runtime == "cursor":
+        saved = CURSOR_MODELS.get("models")
+        if not saved or time.monotonic() - CURSOR_MODELS["at"] > 3600:
+            try:
+                out = subprocess.run(
+                    [which_runtime("cursor"), "models"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                ).stdout
+                found = re.findall(r"^(\S+) - (.+)$", out, re.MULTILINE)
+                saved = [
+                    {"id": name, "label": re.sub(r"\s*\((?:current|default|, )+\)|\u200b", "", label).strip()}
+                    for name, label in found
+                    if MODEL_RE.match(name)
+                ]
+            except (OSError, subprocess.SubprocessError, AgentError):
+                saved = saved or []
+            if saved:
+                CURSOR_MODELS.update(models=saved, at=time.monotonic())
+        models = saved
+    else:
+        raise AgentError("runtime must be claude, codex, or cursor")
+    try:
+        which_runtime(runtime)
+        available = True
+    except AgentError:
+        available = False
+    return {"models": models, "default": default_model(runtime), "available": available}
+
+
+def with_model(agent: dict[str, Any]) -> dict[str, Any]:
+    """The agent as its next turn runs: a chat's own app and model win over the agent's usual ones."""
+    if agent.get("chat"):
+        choice = (chats.get_chat(agent["chat"]).get("models") or {}).get(agent["copy_of"] or agent["alias"])
+        if choice:
+            return {**agent, "runtime": choice["runtime"], "model": choice["model"]}
+    return {**agent, "model": agent.get("model") or ""}
+
+
+def model_for(agent: dict[str, Any]) -> str:
+    return with_model(agent)["model"]
+
+
+def session_for(agent: dict[str, Any], state: dict[str, Any], runtime: str) -> tuple[str | None, bool]:
+    """The session to resume, and whether the agent has to catch up because it moved to another app."""
+    session_id = state.get("session_id")
+    if not session_id:
+        return None, bool(state.get("switched"))
+    # Sessions saved before chats could choose an app belong to the agent's own one.
+    if (state.get("session_runtime") or agent["runtime"]) != runtime:
+        return None, True
+    return session_id, False
+
+
+def full_access() -> bool:
+    """Agents skip every permission check only if the user set "permissions": "full" in agents.json."""
+    return load_config().get("permissions") == "full"
+
+
+def build_command(agent: dict[str, Any], prompt: str, session_id: str | None) -> list[str]:
+    from . import browser  # these import this module
+    from . import mcps
+
+    runtime = agent["runtime"]
+    binary = which_runtime(runtime)
+    cwd = str(agent["cwd"])
+    model = agent.get("model")
+    mcp_args = [*mcps.launch_args(runtime), *browser.launch_args(agent)]
+    if runtime == "claude":
+        cmd = [
+            binary,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            "bypassPermissions" if full_access() else "auto",
+            *mcp_args,
+        ]
+        if model:
+            cmd.extend(["--model", model])
+        if session_id:
+            cmd.extend(["--resume", session_id])
+        cmd.append("-p")
+        if prompt:
+            cmd.append(prompt)
+        return cmd
+    if runtime == "codex":
+        cmd = [
+            binary,
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--approve-for-me",
+            "-C",
+            cwd,
+            *mcp_args,
+        ]
+        if model:
+            cmd.extend(["--model", model])
+        if session_id:
+            cmd.extend(["resume", session_id, prompt])
+        else:
+            cmd.append(prompt)
+        return cmd
+    if runtime == "cursor":
+        cmd = [
+            binary,
+            "-p",
+            "--force" if full_access() else "--auto-review",
+            "--trust",
+            "--output-format",
+            "stream-json",
+            "--workspace",
+            cwd,
+            *mcp_args,
+        ]
+        if model:
+            cmd.extend(["--model", model])
+        if session_id:
+            cmd.extend(["--resume", session_id])
+        cmd.append(prompt)
+        return cmd
+    raise AgentError(f"unsupported runtime: {runtime}")
+
+
+def extract_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = [extract_text(item) for item in value]
+        return "".join(part for part in parts if part)
+    if isinstance(value, dict):
+        for key in ("text", "result", "message", "content"):
+            if key in value:
+                text = extract_text(value[key])
+                if text:
+                    return text
+    return ""
+
+
+def handle_event(name: str, runtime: str, event: dict[str, Any], state: dict[str, Any]) -> None:
+    session_id = (
+        event.get("session_id")
+        or event.get("thread_id")
+        or event.get("conversation_id")
+        or (event.get("session") or {}).get("id")
+    )
+    if session_id:
+        state["session_id"] = session_id
+
+    etype = event.get("type")
+    if runtime == "codex":
+        if etype == "thread.started" and event.get("thread_id"):
+            state["session_id"] = event["thread_id"]
+            append_log(name, f"[{now_iso()}] session {event['thread_id']}")
+        elif etype == "item.completed":
+            item = event.get("item") or {}
+            item_type = item.get("type") or item.get("item_type")
+            if item_type in {"agent_message", "assistant_message"}:
+                text = item.get("text") or extract_text(item)
+                if text:
+                    state["last_reply"] = text
+                    append_log(name, f"[{now_iso()}] {name}: {text}")
+            elif item_type == "command_execution":
+                append_log(name, f"[{now_iso()}] tool: {item.get('command')}")
+            elif item_type == "file_change":
+                append_log(name, f"[{now_iso()}] file change")
+        elif etype in {"turn.failed", "error"}:
+            err = extract_text(event.get("error") or event) or json.dumps(event)
+            state["last_error"] = err
+            append_log(name, f"[{now_iso()}] ERROR: {err}")
+        return
+
+    if etype == "system" and event.get("subtype") == "init":
+        append_log(name, f"[{now_iso()}] session {state.get('session_id') or '?'}")
+        return
+    if etype == "assistant":
+        text = extract_text(event.get("message") or event)
+        if text:
+            state["last_reply"] = text
+            append_log(name, f"[{now_iso()}] {name}: {text}")
+        return
+    if etype == "tool_call":
+        tool = event.get("tool_call") or event.get("tool_name") or event.get("name") or "tool"
+        append_log(name, f"[{now_iso()}] tool: {tool if isinstance(tool, str) else json.dumps(tool)[:200]}")
+        return
+    if etype == "result":
+        text = event.get("result") or extract_text(event)
+        if text:
+            state["last_reply"] = text if isinstance(text, str) else extract_text(text)
+        if event.get("is_error"):
+            state["last_error"] = state.get("last_reply") or "run failed"
+            append_log(name, f"[{now_iso()}] ERROR: {state['last_error']}")
+        return
+    if etype == "error":
+        err = extract_text(event) or json.dumps(event)
+        state["last_error"] = err
+        append_log(name, f"[{now_iso()}] ERROR: {err}")
+
+
+def run_turn(name: str, prompt: str) -> None:
+    from . import browser  # these import this module
+    from . import mcps
+
+    agents = agent_configs()
+    agent = agents[name]
+    state = read_state(name)
+    chosen = with_model(agent)
+    session_id, switched = session_for(agent, state, chosen["runtime"])
+    if state.get("cwd") and Path(state["cwd"]).resolve() != agent["cwd"]:
+        session_id = None
+    if chosen["runtime"] != agent["runtime"]:
+        sync_skills(chosen)
+    agent, model = {**chosen, "switched": switched}, chosen["model"]
+    if not model and session_id and state.get("model"):
+        # A resumed session keeps its last model, so going back to the default must be said.
+        model = default_model(agent["runtime"])
+    agent = {**agent, "model": model}
+    wrapped = role_prompt(agent, prompt)
+    # claude.cmd goes through cmd.exe, which cuts off at 8191 characters, so Claude reads stdin.
+    piped = wrapped if agent["runtime"] == "claude" else None
+    if not piped and len(wrapped) > PROMPT_LIMIT:
+        task_file = team.artifact_dir(name, "current", agent.get("project")) / "TASK.md"
+        task_file.write_text(prompt, encoding="utf-8")
+        wrapped = role_prompt(agent, f"Your full message is in the file {task_file}. Read all of it first, then do what it says.")
+    mcps.prepare(agent["runtime"], agent["cwd"])
+    cmd = build_command(agent, "" if piped else wrapped, session_id)
+    append_log(name, f"[{now_iso()}] YOU: {prompt}")
+    raw_path(name).parent.mkdir(parents=True, exist_ok=True)
+
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(agent["cwd"]),
+        stdin=subprocess.PIPE if piped else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creationflags,
+        env=browser.environment(agent),
+        start_new_session=os.name != "nt",  # so that stopping it also stops what it started
+    )
+    PROCS[name] = proc
+    with lock_for(name):
+        state = read_state(name)
+        state["status"] = "busy"
+        state["pid"] = proc.pid
+        state["busy_since"] = datetime.now(timezone.utc).isoformat()
+        state["cwd"] = str(agent["cwd"])
+        state["session_id"] = session_id
+        state["session_runtime"] = agent["runtime"]
+        state["switched"] = switched
+        state["model"] = model or None
+        state["last_message"] = prompt
+        state["last_error"] = None
+        # Otherwise a failed turn would be read as a repeat of the previous reply.
+        state["last_reply"] = None
+        write_state(name, state)
+
+    if agent.get("chat") and not loop_waiting_on(name):
+        stop_agent(name)  # The user pressed Stop while this process was starting.
+
+    if piped and proc.stdin is not None:
+        try:
+            proc.stdin.write(piped)
+            proc.stdin.close()
+        except OSError:
+            pass  # The process already exited; its exit code is handled below.
+    assert proc.stdout is not None
+    with raw_path(name).open("a", encoding="utf-8") as raw:
+        for line in proc.stdout:
+            raw.write(line)
+            raw.flush()
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                event = json.loads(stripped)
+            except json.JSONDecodeError:
+                append_log(name, f"[{now_iso()}] {stripped}")
+                continue
+            with lock_for(name):
+                state = read_state(name)
+                handle_event(name, agent["runtime"], event, state)
+                write_state(name, state)
+
+    code = proc.wait()
+    with lock_for(name):
+        state = read_state(name)
+        PROCS.pop(name, None)
+        state["pid"] = None
+        state["busy_since"] = None
+        if state.get("status") == "stopped":
+            write_state(name, state)
+            stop_loop_if_waiting(name, f"{name} was stopped")
+            return
+        if code == 0:
+            state["status"] = "idle"
+            state["last_error"] = None
+            append_log(name, f"[{now_iso()}] DONE")
+        else:
+            state["status"] = "dead"
+            state["last_error"] = state.get("last_error") or f"exit code {code}"
+            append_log(name, f"[{now_iso()}] EXIT {code}")
+        write_state(name, state)
+    continue_loop(name)
+
+
+def flatten_prompt(text: str) -> str:
+    return " ".join(text.split())
+
+
+def skill_roots() -> list[tuple[Path, set[str]]]:
+    home = Path.home()
+    roots: list[tuple[Path, set[str]]] = [
+        (ROOT / "skills", {"claude", "codex", "cursor"}),
+        (ROOT / ".claude" / "skills", {"claude"}),
+        (ROOT / ".agents" / "skills", {"codex", "claude"}),
+        (ROOT / ".cursor" / "skills", {"cursor"}),
+        (home / ".claude" / "skills", {"claude"}),
+        (home / ".agents" / "skills", {"codex", "claude", "cursor"}),
+        (home / ".cursor" / "skills", {"cursor"}),
+        (home / ".cursor" / "skills-cursor", {"cursor"}),
+    ]
+    for item in load_config().get("skill_dirs", []):
+        roots.append((Path(item), {"claude", "codex", "cursor"}))
+    project = current_project()
+    if project is not None:
+        roots.extend(
+            [
+                (project / ".claude" / "skills", {"claude"}),
+                (project / ".agents" / "skills", {"codex", "claude"}),
+                (project / ".cursor" / "skills", {"cursor"}),
+            ]
+        )
+    return roots
+
+
+def parse_skill(skill_md: Path) -> dict[str, str]:
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    name = skill_md.parent.name
+    description = ""
+    body = text
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            front = text[3:end]
+            body = text[end + 4 :]
+            lines = front.splitlines()
+            index = 0
+            while index < len(lines):
+                line = lines[index]
+                if line.startswith("name:"):
+                    name = line.split(":", 1)[1].strip().strip("\"'") or name
+                elif line.startswith("description:"):
+                    description = line.split(":", 1)[1].strip().strip("\"'")
+                    if description in {">", "|", ">-", "|-"}:
+                        chunks: list[str] = []
+                        index += 1
+                        while index < len(lines) and (lines[index].startswith(" ") or lines[index].startswith("\t") or not lines[index].strip()):
+                            if lines[index].strip():
+                                chunks.append(lines[index].strip())
+                            index += 1
+                        description = " ".join(chunks)
+                        continue
+                index += 1
+    if not description:
+        for line in body.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                description = stripped
+                break
+    return {
+        "name": name,
+        "description": description,
+        "path": str(skill_md.parent),
+    }
+
+
+def list_skills(runtime: str | None = None) -> list[dict[str, str]]:
+    found: dict[str, dict[str, str]] = {}
+    for root, runtimes in skill_roots():
+        if runtime and runtime not in runtimes:
+            continue
+        if not root.exists():
+            continue
+        for skill_md in root.rglob("SKILL.md"):
+            if ".trash" in skill_md.parts:
+                continue
+            skill = parse_skill(skill_md)
+            skill["source"] = str(root)
+            skill["runtimes"] = ",".join(sorted(runtimes))
+            found.setdefault(skill["name"], skill)
+    return [found[name] for name in sorted(found)]
+
+
+def is_managed_workspace(path: Path) -> bool:
+    try:
+        path.resolve().relative_to((ROOT / "workspace").resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def sync_skills(agent: dict[str, Any]) -> None:
+    if not is_managed_workspace(agent["cwd"]):
+        return
+    runtime = agent["runtime"]
+    dest_root = {
+        "claude": agent["cwd"] / ".claude" / "skills",
+        "codex": agent["cwd"] / ".agents" / "skills",
+        "cursor": agent["cwd"] / ".cursor" / "skills",
+    }[runtime]
+    dest_root.mkdir(parents=True, exist_ok=True)
+    for skill in list_skills(runtime):
+        src = Path(skill["path"])
+        dest = dest_root / skill["name"]
+        if dest.exists() or not src.exists():
+            continue
+        try:
+            os.symlink(src, dest, target_is_directory=True)
+        except OSError:
+            shutil.copytree(src, dest)
+
+
+def is_orchestrator(agent: dict[str, Any]) -> bool:
+    return agent["name"] == "orchestrator" or agent.get("role", "").strip().lower() == "orchestrator"
+
+
+def find_orchestrator() -> str | None:
+    for name, agent in team_agents().items():
+        if not agent.get("killed") and is_orchestrator(agent):
+            return name
+    return None
+
+
+def agent_is_busy(name: str) -> bool:
+    state = refresh_liveness(name, read_state(name))
+    return state.get("status") == "busy"
+
+
+def agent_in_active_loop(name: str) -> bool:
+    for loop in read_loops():
+        if loop.get("active") and name in {loop.get("orchestrator"), *waiting_names(loop)}:
+            return True
+    return False
+
+
+def agent_is_free(name: str) -> bool:
+    agent = agent_configs().get(name)
+    if not agent or agent.get("killed"):
+        return False
+    return not agent_is_busy(name) and not agent_in_active_loop(name)
+
+
+def spawn_clone(source_name: str) -> str:
+    source = require_agent(source_name)
+    role = str(source.get("role") or "").strip().lower()
+    for name, agent in team_agents().items():
+        if name == source_name or agent.get("killed"):
+            continue
+        if str(agent.get("role") or "").strip().lower() == role and agent_is_free(name):
+            return name
+    base = re.sub(r"\d+$", "", source_name) or source_name
+    for index in range(2, 21):
+        candidate = f"{base}{index}"
+        existing = agent_configs().get(candidate)
+        if existing and not existing.get("killed"):
+            continue
+        create_agent(
+            candidate,
+            source["runtime"],
+            source.get("role") or "assistant",
+            source.get("instructions") or "",
+            model=source.get("model") or "",
+        )
+        log_loop(source_name, f"SPAWN {candidate} from {source_name}")
+        return candidate
+    raise AgentError(f"could not spawn another {source_name}")
+
+
+def acquire_orchestrator() -> str:
+    live = [
+        name
+        for name, agent in team_agents().items()
+        if not agent.get("killed") and is_orchestrator(agent)
+    ]
+    if not live:
+        raise AgentError("no live orchestrator; create one or message an agent directly")
+    for name in live:
+        if agent_is_free(name):
+            return name
+    return spawn_clone(live[0])
+
+
+def resolve_handoff_target(name: str, orchestrator: str) -> str:
+    if name not in team_agents():
+        for candidate, agent in team_agents().items():
+            role = str(agent.get("role") or "").strip().lower()
+            if agent.get("killed"):
+                continue
+            if candidate == name or name in role or role == name:
+                name = candidate
+                break
+        else:
+            raise AgentError(f"unknown handoff target: {name}")
+    agent = require_agent(name)
+    if agent.get("killed"):
+        raise AgentError(f"handoff target is killed: {name}")
+    if name == orchestrator:
+        raise AgentError("orchestrator cannot hand off to itself")
+    if agent_is_free(name):
+        return name
+    return spawn_clone(name)
+
+
+def send_master(prompt: str) -> None:
+    prompt = prompt.strip()
+    if not prompt:
+        raise AgentError("message is empty")
+    parsed = commands.parse_user_command(prompt)
+    if parsed:
+        team.append_timeline("user", "you", prompt)
+        result = execute_command(parsed, source="user")
+        team.append_timeline("command", parsed.get("agent") or "team", result)
+        return
+    orchestrator = acquire_orchestrator()
+    if goal_needs_openai_key(prompt) and not secret_is_set("OPENAI_API_KEY"):
+        append_log(orchestrator, f"[{now_iso()}] YOU: {prompt}")
+        loop_id = start_loop(orchestrator, prompt)
+        finish_loop_ask(loop_id, orchestrator, setup_key_ask())
+        return
+    send_message(orchestrator, prompt, source="master")
+
+
+def execute_command(parsed: dict[str, str], *, source: str = "loop") -> str:
+    kind = parsed.get("kind") or ""
+    agent = (parsed.get("agent") or "").strip()
+    text = (parsed.get("text") or parsed.get("task") or "").strip()
+    command = parsed.get("command") or kind.upper()
+    if kind == "kill":
+        if not agent:
+            raise AgentError(f"{command} needs an agent name")
+        kill_agent(agent)
+        return f"{command} {agent}: archived"
+    if kind == "restore":
+        if not agent:
+            raise AgentError(f"{command} needs an agent name")
+        restore_agent(agent)
+        return f"{command} {agent}: restored"
+    if kind == "respawn":
+        if not agent:
+            raise AgentError(f"{command} needs an agent name")
+        respawn_agent(agent)
+        return f"{command} {agent}: respawned"
+    if kind == "create":
+        if not agent:
+            raise AgentError(f"{command} needs an agent name")
+        runtime = (parsed.get("runtime") or "claude").strip().lower() or "claude"
+        role = (parsed.get("role") or agent).strip() or agent
+        instructions = (parsed.get("instructions") or text).strip()
+        try:
+            create_agent(agent, runtime, role, instructions)
+            result = f"{command} {agent}: created ({runtime}, {role})"
+        except AgentError as exc:
+            if "already exists" not in str(exc):
+                raise
+            result = f"{command} {agent}: already exists"
+        return result
+    if kind == "update":
+        if not agent:
+            raise AgentError(f"{command} needs an agent name")
+        update_agent(agent, role=parsed.get("role") or "", instructions=parsed.get("instructions") or text)
+        return f"{command} {agent}: updated"
+    if kind == "commands":
+        return commands.commands_text()
+    if kind == "setcommand":
+        target = (parsed.get("target") or "").strip().upper()
+        if not target:
+            raise AgentError(f"{command} needs a command name")
+        existing = next((item for item in commands.load_commands() if item["name"] == target), None)
+        action = (parsed.get("action") or (existing or {}).get("action") or "").strip().lower()
+        if not action:
+            raise AgentError(f"{command} needs ACTION")
+        enabled_raw = parsed.get("enabled")
+        item = {
+            "name": target,
+            "action": action,
+            "usage": parsed.get("usage") or (existing or {}).get("usage") or target,
+            "help": parsed.get("help") or (existing or {}).get("help") or "",
+            "enabled": True if enabled_raw in (None, "") else enabled_raw == "true",
+        }
+        if existing and enabled_raw in (None, ""):
+            item["enabled"] = existing.get("enabled", True)
+        try:
+            commands.upsert_command(item)
+        except commands.CommandError as exc:
+            raise AgentError(str(exc)) from exc
+        return f"{command} {target}: saved"
+    if kind == "memory":
+        if text:
+            team.write_memory(text)
+            return f"{command}: saved"
+        current = team.read_memory()
+        return current or f"{command}: empty"
+    if kind == "pause":
+        pause_loop()
+        return f"{command}: pause requested"
+    if kind == "resume":
+        unpause_loop()
+        return f"{command}: resumed"
+    if kind == "stop":
+        stop_loop(f"stopped by {command}")
+        return f"{command}: stopped"
+    if source == "user" and kind in {"handoff", "done", "ask"}:
+        orchestrator = find_orchestrator()
+        if not orchestrator:
+            raise AgentError("no live orchestrator; create one or message an agent directly")
+        send_message(orchestrator, f"{command} {agent} {text}".strip())
+        return f"{command}: sent to {orchestrator}"
+    raise AgentError(f"cannot execute command: {command}")
+
+
+def read_windows_env(name: str) -> str:
+    if os.name != "nt":
+        return ""
+    import winreg  # only exists on Windows
+
+    locations = (
+        (winreg.HKEY_CURRENT_USER, r"Environment"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+    )
+    for root, path in locations:
+        try:
+            with winreg.OpenKey(root, path) as key:
+                value, _kind = winreg.QueryValueEx(key, name)
+        except OSError:
+            continue
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def secret_is_set(name: str) -> bool:
+    if (os.environ.get(name) or "").strip():
+        return True
+    return bool(read_windows_env(name))
+
+
+def required_keys_for_agent(agent: dict[str, Any]) -> list[str]:
+    role = str(agent.get("role") or "").lower()
+    if "image" in role and "generat" in role:
+        return ["OPENAI_API_KEY"]
+    return []
+
+
+def missing_keys_for_agent(name: str) -> list[str]:
+    return [key for key in required_keys_for_agent(require_agent(name)) if not secret_is_set(key)]
+
+
+def goal_needs_openai_key(text: str) -> bool:
+    lowered = text.lower()
+    return any(token in lowered for token in ("chatgpt", "openai", "dall-e", "dalle", "gpt-image", "gpt image"))
+
+
+def setup_key_ask() -> str:
+    return (
+        "ChatGPT image generation needs an API key. "
+        "Set OPENAI_API_KEY in your environment, then reply here when it is ready."
+    )
+
+
+def finish_loop_ask(loop_id: str, orchestrator: str, text: str) -> None:
+    finish_loop(loop_id, orchestrator, "ask", text)
+
+
+def finish_loop(loop_id: str, orchestrator: str, status: str, text: str) -> None:
+    log_loop(orchestrator, f"LOOP {status}: {text}")
+    with LOOP_LOCK:
+        current = next((item for item in read_loops() if str(item.get("id")) == loop_id), None)
+        if not current:
+            return
+        current.update(
+            {
+                "active": False,
+                "waiting_on": None,
+                "awaiting_reply": False,
+                "status": status,
+                "last_error": None,
+                "paused": False,
+                "pending_user": None,
+                "paused_continue": None,
+                "batch": None,
+            }
+        )
+        save_loop(current)
+    if current.get("chat"):
+        chats.append_event(current["chat"], "reply" if status == "done" else "ask", "master", text)
+
+
+def roster_text(chat_id: str | None = None) -> str:
+    names = [
+        f"{agent['alias']} ({agent['role']})"
+        for agent in (chat_roster(chat_id) if chat_id else team_agents()).values()
+        if not agent.get("killed")
+    ]
+    return ", ".join(names) if names else "none"
+
+
+def role_prompt(agent: dict[str, Any], prompt: str) -> str:
+    instructions = flatten_prompt(agent.get("instructions") or "")
+    extra = f" Role instructions: {instructions}" if instructions else ""
+    skills = list_skills(agent["runtime"])
+    skill_text = ""
+    if skills:
+        names = ", ".join(skill["name"] for skill in skills)
+        skill_text = f" Available skills: {names}. Use a skill when the task matches it."
+    protocol = ""
+    if is_orchestrator(agent):
+        protocol = (
+            f" Live agents: {roster_text(agent.get('chat'))}. {commands.protocol_text()} "
+            "If a needed role is missing, CREATE that agent first. "
+            "If a needed agent is busy, still hand off to that role; the controller will spawn another agent."
+        )
+        if agent.get("chat"):
+            protocol += (
+                " You are the master agent in a chat with the user. The user reads your DONE: and ASK: text as chat messages, "
+                "so write the full answer there in Markdown. If you can answer well by yourself, reply DONE: with the answer. "
+                "Otherwise hand off. Agents start fresh for this chat and remember only this chat, so put all needed context in TASK:. "
+                "The user also sees each agent's result, so do not repeat it at length. "
+                "An agent you CREATE appears on the user's Agents page and works in every chat, so keep its instructions general "
+                "and put project details in TASK:. UPDATE changes an agent for this chat only; the user edits it for all chats on the Agents page."
+            )
+            able = [item["alias"] for item in chat_roster(agent["chat"]).values() if item["parallel"] and not item["copy_of"]]
+            if able:
+                protocol += (
+                    " One exception to replying with exactly one command: agents can work at the same time if you write several "
+                    f"HANDOFF blocks in one reply, each with its own TASK:. Up to {MAX_PARALLEL}, and only these: {', '.join(able)}. "
+                    "Name the same agent twice to give two copies different questions. Do this only when no task needs another's result. "
+                    "You get all their results together."
+                )
+            chat = chats.get_chat(agent["chat"])
+            if (chat.get("imported") or chat.get("moved")) and not agent.get("switched"):
+                protocol += (
+                    f" This chat began before your session. If you have not read its history yet, read {chats._events_path(agent['chat'])} first."
+                )
+    elif loop := next((item for item in active_loops() if agent["name"] in waiting_names(item)), None):
+        protocol = " Your reply goes back to the orchestrator. End with a short result the orchestrator can use."
+        if loop.get("batch") is not None:
+            protocol += (
+                " Other agents are working in this folder at the same time. "
+                "Change only the files your task requires, and keep notes in your own task folder."
+            )
+    if agent.get("chat") and agent.get("switched"):
+        protocol += (
+            " You were moved to another app during this chat, so you do not remember it. "
+            f"Read its history first: {chats._events_path(agent['chat'])}."
+        )
+    if agent.get("chat"):
+        protocol += (
+            " You have a web browser that the user watches live: the browser_ tools of the stationcrew-browser MCP server. "
+            "Use it, and not another browser, to open pages and to check web apps you work on. "
+            "If a page needs the user, such as to sign in, say so; they can do it in the Browser panel."
+        )
+    role = str(agent.get("role") or "").lower()
+    status_text = ""
+    if agent["alias"] == "tester" or "tester" in role:
+        status_text = " End with STATUS: passed, STATUS: fix_requested, or STATUS: blocked."
+    elif agent["alias"] == "implementer" or "implementer" in role:
+        status_text = " If you were fixing a tester bug, end with STATUS: fix_done or STATUS: blocked."
+    memory = flatten_prompt(team.read_memory(agent.get("project")))
+    memory_text = f" Team memory: {memory}" if memory else ""
+    artifacts = team.artifact_dir(agent["name"], "current", agent.get("project"))
+    artifact_text = f" Save task files under: {artifacts}."
+    if team.was_moved(agent.get("project")):
+        artifact_text += (
+            f" The {team.OLD_TEAM_FOLDER} folder is now called {team.TEAM_FOLDER}; "
+            "older messages may use the old name."
+        )
+    handover_text = ""
+    if not agent.get("chat") and team.read_handover(agent["name"]):
+        handover_text = (
+            f" Previous session handover is at {team.handover_path(agent['name'])}. "
+            "Read it before continuing."
+        )
+    keep_lines = agent["runtime"] == "claude"
+    message = prompt.strip() if keep_lines else flatten_prompt(prompt)
+    return (
+        f"You are agent '{agent['alias']}' with role '{agent['role']}'. "
+        f"Work in folder: {agent['cwd']}. "
+        f"Stay in this role.{extra}{skill_text}{protocol}{status_text}"
+        f"{memory_text}{artifact_text}{handover_text} User message: {message}"
+    )
+
+
+def default_loop() -> dict[str, Any]:
+    return {
+        "id": None,
+        "active": False,
+        "orchestrator": None,
+        "waiting_on": None,
+        "awaiting_reply": False,
+        "hops": 0,
+        "goal": None,
+        "parse_retries": 0,
+        "last_error": None,
+        "status": "idle",
+        "paused": False,
+        "pending_user": None,
+        "paused_continue": None,
+        "chat": None,
+        "batch": None,
+    }
+
+
+def _normalize_loop(data: dict[str, Any], fallback_id: str) -> dict[str, Any]:
+    loop = default_loop()
+    loop.update(data)
+    if not loop.get("id"):
+        loop["id"] = fallback_id
+    return loop
+
+
+def read_loops() -> list[dict[str, Any]]:
+    if not LOOP_PATH.exists():
+        return []
+    try:
+        data = json.loads(LOOP_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if isinstance(data, dict) and isinstance(data.get("loops"), list):
+        return [
+            _normalize_loop(item, str(index + 1))
+            for index, item in enumerate(data["loops"])
+            if isinstance(item, dict)
+        ]
+    if isinstance(data, dict) and (
+        data.get("active") or data.get("goal") or data.get("status") not in {None, "idle"}
+    ):
+        return [_normalize_loop(data, "1")]
+    return []
+
+
+def write_loops(loops: list[dict[str, Any]]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"loops": loops}, indent=2)
+    last_error: Exception | None = None
+    for _ in range(8):
+        fd, tmp_name = tempfile.mkstemp(prefix="loop.", suffix=".tmp", dir=STATE_DIR)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, LOOP_PATH)
+            return
+        except OSError as exc:
+            last_error = exc
+            try:
+                os.remove(tmp_name)
+            except OSError:
+                pass
+            time.sleep(0.05)
+    raise AgentError(f"could not write loop state: {last_error}")
+
+
+def save_loop(loop: dict[str, Any]) -> None:
+    loops = read_loops()
+    loop_id = str(loop.get("id") or "")
+    for index, item in enumerate(loops):
+        if str(item.get("id") or "") == loop_id:
+            loops[index] = loop
+            write_loops(loops)
+            return
+    loops.append(loop)
+    write_loops(loops)
+
+
+def read_loop() -> dict[str, Any]:
+    loops = read_loops()
+    active = [item for item in loops if item.get("active")]
+    if active:
+        return dict(active[-1])
+    if loops:
+        return dict(loops[-1])
+    return default_loop()
+
+
+def write_loop(loop: dict[str, Any]) -> None:
+    if not loop.get("id"):
+        current = read_loop()
+        loop = {**loop, "id": current.get("id") or "1"}
+    save_loop(loop)
+
+
+def active_loops() -> list[dict[str, Any]]:
+    return [item for item in read_loops() if item.get("active")]
+
+
+def waiting_names(loop: dict[str, Any]) -> list[str]:
+    """Agents whose turn is running: one, or the unfinished part of a batch (agent -> result, None until done)."""
+    if loop.get("batch") is not None:
+        return [name for name, result in loop["batch"].items() if result is None]
+    return [loop["waiting_on"]] if loop.get("waiting_on") else []
+
+
+def loop_waiting_on(name: str) -> dict[str, Any] | None:
+    for loop in active_loops():
+        if name in waiting_names(loop) or loop.get("paused_continue") == name:
+            return loop
+    return None
+
+
+def next_loop_id() -> str:
+    ids = [int(item["id"]) for item in read_loops() if str(item.get("id") or "").isdigit()]
+    return str((max(ids) if ids else 0) + 1)
+
+
+def loop_snapshot() -> dict[str, Any]:
+    loops = read_loops()
+    active = [item for item in loops if item.get("active")]
+    if active:
+        snap = dict(active[-1])
+        snap["active"] = True
+        snap["loops"] = loops
+        snap["waiting_on"] = ", ".join(", ".join(waiting_names(item)) or "?" for item in active)
+        if any(item.get("paused") or item.get("status") == "paused" for item in active):
+            snap["paused"] = True
+            snap["status"] = "paused" if all(item.get("paused") or item.get("status") == "paused" for item in active) else "running"
+        else:
+            snap["status"] = "running"
+        return snap
+    if loops:
+        snap = dict(loops[-1])
+        snap["loops"] = loops
+        return snap
+    snap = default_loop()
+    snap["loops"] = []
+    return snap
+
+
+def log_loop(name: str | None, text: str) -> None:
+    if name:
+        append_log(name, f"[{now_iso()}] {text}")
+
+
+def _stopped_loop(loop: dict[str, Any], reason: str) -> dict[str, Any]:
+    updated = dict(loop)
+    updated.update(
+        {
+            "active": False,
+            "waiting_on": None,
+            "awaiting_reply": False,
+            "status": "stopped",
+            "last_error": reason,
+            "paused": False,
+            "pending_user": None,
+            "paused_continue": None,
+            "batch": None,
+        }
+    )
+    return updated
+
+
+def stop_loop(reason: str, loop_id: str | None = None) -> None:
+    with LOOP_LOCK:
+        loops = read_loops()
+        changed = False
+        stopped: list[str] = []
+        stopped_chats: list[str] = []
+        for index, loop in enumerate(loops):
+            if loop_id and str(loop.get("id")) != str(loop_id):
+                continue
+            if not loop.get("active") and loop.get("status") == "idle":
+                continue
+            if not loop.get("active") and loop_id is None:
+                continue
+            loops[index] = _stopped_loop(loop, reason)
+            stopped.append(str(loop.get("orchestrator") or ""))
+            if loop.get("chat") and loop.get("active"):
+                stopped_chats.append(str(loop["chat"]))
+            changed = True
+        if changed:
+            write_loops(loops)
+    for orchestrator in stopped:
+        log_loop(orchestrator or None, f"LOOP stopped: {reason}")
+    for chat_id in stopped_chats:
+        chats.append_event(chat_id, "stopped", "controller", reason)
+
+
+def stop_loop_if_waiting(name: str, reason: str) -> None:
+    for loop in active_loops():
+        if loop.get("batch") is not None and name in waiting_names(loop):
+            finish_batch_turn(str(loop["id"]), name, reason)
+        elif name in {loop.get("waiting_on"), loop.get("orchestrator")}:
+            stop_loop(reason, str(loop.get("id")))
+
+
+def parse_orchestrator_reply(text: str) -> dict[str, str] | None:
+    return commands.parse_reply(text)
+
+
+def start_loop(orchestrator: str, goal: str) -> str:
+    with LOOP_LOCK:
+        if len(active_loops()) >= MAX_LOOPS:
+            raise AgentError(f"already running {MAX_LOOPS} loops")
+        loop_id = next_loop_id()
+        save_loop(
+            {
+                "id": loop_id,
+                "active": True,
+                "orchestrator": orchestrator,
+                "waiting_on": orchestrator,
+                "awaiting_reply": True,
+                "hops": 0,
+                "goal": goal,
+                "parse_retries": 0,
+                "last_error": None,
+                "status": "running",
+                "paused": False,
+                "pending_user": None,
+                "paused_continue": None,
+                "chat": require_agent(orchestrator).get("chat"),
+            }
+        )
+    log_loop(orchestrator, f"LOOP started: {goal}")
+    return loop_id
+
+
+def dispatch_loop_message(name: str, prompt: str, loop_id: str | None = None) -> None:
+    with LOOP_LOCK:
+        loop = None
+        if loop_id:
+            loop = next((item for item in read_loops() if str(item.get("id")) == str(loop_id)), None)
+        if loop is None:
+            loop = loop_waiting_on(name) or (active_loops()[-1] if active_loops() else None)
+        if not loop or not loop.get("active"):
+            raise AgentError("handoff loop is not running")
+        hops = int(loop.get("hops") or 0) + 1
+        if hops > MAX_LOOP_HOPS:
+            save_loop({**loop, "hops": hops})
+            stop_loop(f"stopped after {MAX_LOOP_HOPS} handoffs", str(loop.get("id")))
+            return
+        loop["hops"] = hops
+        loop["waiting_on"] = name
+        loop["batch"] = None
+        loop["awaiting_reply"] = True
+        loop["status"] = "running"
+        save_loop(loop)
+        current_id = str(loop.get("id"))
+    send_message(name, prompt, source="loop")
+    return current_id
+
+
+def apply_pending_interrupt(loop_id: str | None = None) -> None:
+    with LOOP_LOCK:
+        loop = None
+        if loop_id:
+            loop = next((item for item in read_loops() if str(item.get("id")) == str(loop_id)), None)
+        if loop is None:
+            loop = next((item for item in active_loops() if item.get("pending_user")), None)
+        if not loop:
+            return
+        message = str(loop.get("pending_user") or "").strip()
+        orchestrator = loop.get("orchestrator")
+        if not loop.get("active") or not message or not orchestrator:
+            return
+        if loop.get("batch"):
+            message = f"{message}\n\n{batch_results(loop['batch'])}"
+        loop["batch"] = None
+        loop["pending_user"] = None
+        loop["paused"] = False
+        loop["paused_continue"] = None
+        loop["status"] = "running"
+        save_loop(loop)
+        current_id = str(loop.get("id"))
+    log_loop(orchestrator, f"INTERRUPT from user: {message}")
+    try:
+        dispatch_loop_message(
+            orchestrator,
+            f"USER INTERRUPT: {message}\n\nAdjust the plan. Reply with one controller command: {commands.command_names()}.",
+            current_id,
+        )
+    except AgentError as exc:
+        stop_loop(str(exc), current_id)
+
+
+def interrupt_loop(message: str, loop_id: str | None = None) -> None:
+    message = message.strip()
+    if not message:
+        raise AgentError("message is empty")
+    loop = next((item for item in active_loops() if loop_id is None or str(item.get("id")) == loop_id), None)
+    if not loop:
+        raise AgentError("handoff loop is not running")
+    with LOOP_LOCK:
+        current = next((item for item in read_loops() if str(item.get("id")) == str(loop.get("id"))), None)
+        if not current or not current.get("active"):
+            raise AgentError("handoff loop is not running")
+        queued = str(current.get("pending_user") or "").strip()
+        current["pending_user"] = f"{queued}\n\n{message}" if queued else message
+        save_loop(current)
+        awaiting = bool(current.get("awaiting_reply"))
+        current_id = str(current.get("id"))
+    log_loop(loop.get("orchestrator"), f"INTERRUPT queued: {message}")
+    if not awaiting:
+        apply_pending_interrupt(current_id)
+
+
+def pause_loop() -> None:
+    loops = active_loops()
+    if not loops:
+        raise AgentError("handoff loop is not running")
+    with LOOP_LOCK:
+        for loop in active_loops():
+            loop["paused"] = True
+            if not loop.get("awaiting_reply"):
+                loop["status"] = "paused"
+            save_loop(loop)
+            log_loop(loop.get("orchestrator"), "LOOP pause requested")
+
+
+def unpause_loop() -> None:
+    loops = active_loops()
+    if not loops:
+        raise AgentError("handoff loop is not running")
+    resume: list[str] = []
+    with LOOP_LOCK:
+        for loop in active_loops():
+            loop["paused"] = False
+            loop["status"] = "running"
+            continue_name = loop.get("paused_continue")
+            loop["paused_continue"] = None
+            save_loop(loop)
+            log_loop(loop.get("orchestrator"), "LOOP resumed")
+            if continue_name:
+                resume.append(str(continue_name))
+    for name in resume:
+        continue_loop(name, force=True)
+
+
+def continue_loop(name: str, *, force: bool = False) -> None:
+    loop = loop_waiting_on(name)
+    if not loop or not loop.get("active"):
+        return
+    loop_id = str(loop.get("id"))
+    if loop.get("batch") is not None:
+        pass  # finish_batch_turn checks this under the lock
+    elif force:
+        if loop.get("waiting_on") != name and loop.get("paused_continue") != name:
+            return
+    elif loop.get("waiting_on") != name or not loop.get("awaiting_reply"):
+        return
+    orchestrator = loop.get("orchestrator")
+    if not orchestrator:
+        stop_loop("loop has no orchestrator", loop_id)
+        return
+    if loop.get("batch") is not None:
+        finish_batch_turn(loop_id, name, force=force)
+        return
+    state = read_state(name)
+    reply = (state.get("last_reply") or "").strip()
+    error = (state.get("last_error") or "").strip()
+    chat_id = loop.get("chat")
+    label = require_agent(name)["alias"]
+    if state.get("status") == "dead":
+        reply = f"{label} failed: {error or 'unknown error'}\n\n{reply}".strip()
+    if not force:
+        with LOOP_LOCK:
+            loop = next((item for item in read_loops() if str(item.get("id")) == loop_id), None)
+            if not loop or not loop.get("active") or loop.get("waiting_on") != name:
+                return
+            loop["awaiting_reply"] = False
+            save_loop(loop)
+
+    loop = next((item for item in read_loops() if str(item.get("id")) == loop_id), None) or loop
+    if loop.get("pending_user"):
+        if chat_id:
+            keep_reply_before_interrupt(loop_id, name, label, reply)
+        apply_pending_interrupt(loop_id)
+        return
+    if loop.get("paused") and not force:
+        with LOOP_LOCK:
+            current = next((item for item in read_loops() if str(item.get("id")) == loop_id), None)
+            if not current:
+                return
+            current["paused_continue"] = name
+            current["status"] = "paused"
+            save_loop(current)
+        log_loop(orchestrator, "LOOP paused")
+        return
+
+    if name != orchestrator:
+        result = reply or error or f"{name} finished with no reply"
+        status = team.parse_child_status(result)
+        if status:
+            team.append_timeline("status", name, f"STATUS: {status}")
+        if chat_id:
+            chats.append_event(chat_id, "result", label, result)
+        cycle_target = team.next_cycle_target(label, status, chat_roster(chat_id) if chat_id else team_agents())
+        if cycle_target:
+            try:
+                cycle_target = (
+                    resolve_chat_target(chat_id, cycle_target)
+                    if chat_id
+                    else resolve_handoff_target(cycle_target, orchestrator)
+                )
+            except AgentError as exc:
+                stop_loop(str(exc), loop_id)
+                return
+            log_loop(name, f"CYCLE {status} -> {cycle_target}")
+            log_loop(cycle_target, f"CYCLE from {name}: {result}")
+            follow = (
+                "Fix the reported bugs, then reply with STATUS: fix_done or STATUS: blocked."
+                if "implementer" in str(require_agent(cycle_target).get("role") or "").lower()
+                or cycle_target == "implementer"
+                else "Retest the user story, then reply with STATUS: passed, STATUS: fix_requested, or STATUS: blocked."
+            )
+            if chat_id:
+                chats.append_event(chat_id, "handoff", require_agent(cycle_target)["alias"], follow)
+            try:
+                dispatch_loop_message(cycle_target, f"CYCLE from {label} ({status}):\n{result}\n\n{follow}", loop_id)
+            except AgentError as exc:
+                stop_loop(str(exc), loop_id)
+            return
+        log_loop(orchestrator, f"RESULT from {name}: {result}")
+        log_loop(name, f"RESULT sent to {orchestrator}")
+        try:
+            dispatch_loop_message(
+                orchestrator,
+                f"RESULT from {label}:\n{result}\n\nChoose the next command: {commands.command_names()}.",
+                loop_id,
+            )
+        except AgentError as exc:
+            stop_loop(str(exc), loop_id)
+        return
+
+    if state.get("status") == "dead" or (chat_id and not reply):
+        stop_loop(reply or "The master finished without a reply.", loop_id)
+        return
+    parsed = commands.parse_chat_reply(reply) if chat_id else parse_orchestrator_reply(reply)
+    if parsed is None and chat_id:
+        # A plain answer is a fine chat message; it does not need the DONE: marker.
+        finish_loop(loop_id, orchestrator, "done", reply)
+        return
+    if parsed is None:
+        retries = int(loop.get("parse_retries") or 0)
+        if retries < 1:
+            with LOOP_LOCK:
+                current = next((item for item in read_loops() if str(item.get("id")) == loop_id), None)
+                if not current:
+                    return
+                current["parse_retries"] = retries + 1
+                save_loop(current)
+            log_loop(orchestrator, f"LOOP parse failed; asking orchestrator to use {commands.command_names()}")
+            try:
+                dispatch_loop_message(
+                    orchestrator,
+                    "Your last reply had no controller command. "
+                    f"Reply again using one of: {commands.command_names()}.",
+                    loop_id,
+                )
+            except AgentError as exc:
+                stop_loop(str(exc), loop_id)
+            return
+        stop_loop("orchestrator did not use the handoff protocol", loop_id)
+        return
+
+    if parsed["kind"] == "done":
+        finish_loop(loop_id, orchestrator, "done", parsed["text"])
+        return
+
+    if parsed["kind"] == "ask":
+        finish_loop_ask(loop_id, orchestrator, parsed["text"])
+        return
+
+    if parsed["kind"] != "handoff":
+        try:
+            result = run_chat_command(chat_id, parsed) if chat_id else execute_command(parsed, source="loop")
+        except AgentError as exc:
+            stop_loop(str(exc), loop_id)
+            return
+        log_loop(orchestrator, result)
+        if parsed["kind"] in {"stop", "pause"} and not chat_id:
+            return
+        try:
+            dispatch_loop_message(
+                orchestrator,
+                f"RESULT from controller:\n{result}\n\nChoose the next command: {commands.command_names()}.",
+                loop_id,
+            )
+        except AgentError as exc:
+            stop_loop(str(exc), loop_id)
+        return
+
+    if chat_id and parsed.get("more"):
+        start_batch(loop_id, chat_id, orchestrator, [parsed, *parsed["more"]])
+        return
+
+    try:
+        target = (
+            resolve_chat_target(chat_id, parsed["agent"])
+            if chat_id
+            else resolve_handoff_target(parsed["agent"], orchestrator)
+        )
+    except AgentError as exc:
+        if chat_id:
+            try:
+                dispatch_loop_message(orchestrator, f"RESULT from controller:\n{exc}", loop_id)
+            except AgentError as failed:
+                stop_loop(str(failed), loop_id)
+            return
+        stop_loop(str(exc), loop_id)
+        return
+    if missing_keys_for_agent(target):
+        finish_loop_ask(loop_id, orchestrator, setup_key_ask())
+        return
+    log_loop(orchestrator, f"HANDOFF {target}: {parsed['task']}")
+    log_loop(target, f"HANDOFF from {orchestrator}: {parsed['task']}")
+    if chat_id:
+        chats.append_event(chat_id, "handoff", require_agent(target)["alias"], parsed["task"])
+    try:
+        dispatch_loop_message(target, parsed["task"], loop_id)
+    except AgentError as exc:
+        stop_loop(str(exc), loop_id)
+
+
+def start_batch(loop_id: str, chat_id: str, orchestrator: str, handoffs: list[dict[str, str]]) -> None:
+    """Start several agents at once. If any of them can't run this way, start none and tell the master why."""
+    try:
+        roster = chat_roster(chat_id)
+        aliases = [find_chat_alias(chat_id, item["agent"]) for item in handoffs]
+        alone = sorted({alias for alias in aliases if not roster[alias]["parallel"]})
+        if alone:
+            raise AgentError(f"{', '.join(alone)} can't work at the same time as others. Hand off to one agent at a time there.")
+        if len(handoffs) > MAX_PARALLEL:
+            raise AgentError(f"At most {MAX_PARALLEL} agents can work at the same time.")
+        if not all(item["task"] for item in handoffs):
+            raise AgentError("Every HANDOFF needs its own TASK:.")
+        names: list[str] = []
+        for alias in aliases:
+            names.append(chat_copy(chat_id, alias, names))
+    except AgentError as exc:
+        try:
+            dispatch_loop_message(orchestrator, f"RESULT from controller:\nNo agent was started. {exc}", loop_id)
+        except AgentError as failed:
+            stop_loop(str(failed), loop_id)
+        return
+    if any(missing_keys_for_agent(name) for name in names):
+        finish_loop_ask(loop_id, orchestrator, setup_key_ask())
+        return
+    with LOOP_LOCK:
+        loop = next((item for item in read_loops() if str(item.get("id")) == loop_id), None)
+        if not loop or not loop.get("active"):
+            return
+        hops = int(loop.get("hops") or 0) + len(names)
+        if hops > MAX_LOOP_HOPS:
+            stop_loop(f"stopped after {MAX_LOOP_HOPS} handoffs", loop_id)
+            return
+        # Record everyone first: a quick agent may finish before the last one has started.
+        loop.update(hops=hops, waiting_on=None, batch=dict.fromkeys(names), awaiting_reply=True, status="running")
+        save_loop(loop)
+        for name, item in zip(names, handoffs):
+            chats.append_event(chat_id, "handoff", require_agent(name)["alias"], item["task"], batch=len(names))
+    for name, item in zip(names, handoffs):
+        log_loop(orchestrator, f"HANDOFF {name}: {item['task']}")
+        if not chat_loop(chat_id):
+            return  # stopped by the user meanwhile
+        try:
+            send_message(name, item["task"], source="loop")
+        except AgentError as exc:
+            finish_batch_turn(loop_id, name, f"could not start: {exc}")
+
+
+def batch_results(batch: dict[str, str]) -> str:
+    return "\n\n".join(f"RESULT from {require_agent(name)['alias']}:\n{result}" for name, result in batch.items())
+
+
+def finish_batch_turn(loop_id: str, name: str, problem: str | None = None, *, force: bool = False) -> None:
+    """Post one agent's result. When it was the last one, give all results to the master."""
+    label = require_agent(name)["alias"]
+    if problem:
+        result = f"{label} failed: {problem}"
+    else:
+        state = read_state(name)
+        reply, error = (state.get("last_reply") or "").strip(), (state.get("last_error") or "").strip()
+        result = reply or error or f"{label} finished with no reply"
+        if state.get("status") == "dead":
+            result = f"{label} failed: {error or 'unknown error'}\n\n{reply}".strip()
+    with LOOP_LOCK:
+        loop = next((item for item in read_loops() if str(item.get("id")) == loop_id), None)
+        if not loop or not loop.get("active") or loop.get("batch") is None:
+            return
+        batch = loop["batch"]
+        if name in waiting_names(loop):
+            batch[name] = result
+            save_loop(loop)
+            chats.append_event(loop["chat"], "result", label, result)
+        elif not force:
+            return
+        if waiting_names(loop):
+            return
+        loop["awaiting_reply"] = False
+        interrupted = bool(loop.get("pending_user"))
+        if not interrupted and loop.get("paused") and not force:
+            loop.update(paused_continue=name, status="paused")
+            save_loop(loop)
+            return
+        save_loop(loop)
+    if interrupted:
+        apply_pending_interrupt(loop_id)
+        return
+    try:
+        dispatch_loop_message(
+            loop["orchestrator"],
+            f"{batch_results(batch)}\n\nAll {len(batch)} agents are done. Choose the next command: {commands.command_names()}.",
+            loop_id,
+        )
+    except AgentError as exc:
+        stop_loop(str(exc), loop_id)
+
+
+def resume_loop() -> None:
+    for loop in active_loops():
+        waiting = loop.get("waiting_on")
+        loop_id = str(loop.get("id"))
+        if loop.get("chat"):
+            # The turn's output went to the previous controller process and cannot be picked up again.
+            for member in chat_members(loop["chat"]).values():
+                state = read_state(member["name"])
+                state.update(status="stopped", pid=None, busy_since=None)
+                write_state(member["name"], state)
+            stop_loop("The controller restarted during this turn. Send a message to carry on.", loop_id)
+            continue
+        if not waiting:
+            stop_loop("loop had no waiting agent", loop_id)
+            continue
+        try:
+            state = refresh_liveness(waiting, read_state(waiting))
+        except AgentError as exc:
+            stop_loop(str(exc), loop_id)
+            continue
+        if state.get("status") == "busy":
+            continue
+        if loop.get("paused"):
+            continue
+        if loop.get("pending_user") and not loop.get("awaiting_reply"):
+            apply_pending_interrupt(loop_id)
+            continue
+        if loop.get("awaiting_reply"):
+            continue_loop(waiting)
+        elif loop.get("paused_continue"):
+            continue_loop(str(loop["paused_continue"]), force=True)
+
+
+def send_message(name: str, prompt: str, *, source: str = "user") -> None:
+    agent = require_agent(name)
+    if not prompt.strip():
+        raise AgentError("message is empty")
+    prompt = prompt.strip()
+    started_loop_id = None
+    if source == "user" and active_loops():
+        interrupt_loop(prompt)
+        print("queued loop interrupt")
+        return
+    with lock_for(name):
+        state = refresh_liveness(name, read_state(name))
+        # A crashed chat agent picks its session up again; there is no respawn button in a chat.
+        stopped = state["status"] == "stopped" or (state["status"] == "dead" and agent.get("chat"))
+    if stopped:
+        start_agent(name, reopen_terminal=not agent.get("chat"))
+    with lock_for(name):
+        state = refresh_liveness(name, read_state(name))
+        if state["status"] == "busy":
+            raise AgentError(f"{name} is busy; wait, or kill and respawn it")
+        if state["status"] == "dead":
+            raise AgentError(f"{name} is dead; respawn it first")
+    if source in {"user", "master"} and is_orchestrator(agent):
+        started_loop_id = start_loop(name, prompt)
+    try:
+        worker = threading.Thread(target=guarded_turn, args=(name, prompt), daemon=True)
+        WORKERS[name] = worker
+        worker.start()
+    except Exception:
+        if started_loop_id:
+            stop_loop("could not start orchestrator turn", started_loop_id)
+        raise
+    print(f"sent to {name}")
+
+
+def guarded_turn(name: str, prompt: str) -> None:
+    """Run a turn; in a chat, show a crash of the turn itself instead of waiting forever."""
+    try:
+        run_turn(name, prompt)
+    except Exception as exc:
+        agent = agent_configs().get(name) or {}
+        if not agent.get("chat"):
+            raise
+        append_log(name, f"[{now_iso()}] ERROR: {exc}")
+        with lock_for(name):
+            PROCS.pop(name, None)
+            state = read_state(name)
+            state.update(status="dead", pid=None, busy_since=None, last_error=str(exc))
+            write_state(name, state)
+        loop = chat_loop(agent["chat"])
+        if loop and loop.get("batch") is not None:
+            finish_batch_turn(str(loop["id"]), name)
+        elif loop:
+            stop_loop(f"{agent['alias']} could not run: {exc}", str(loop["id"]))
+
+
+# --- chats -------------------------------------------------------------------
+# A chat owns one master and its own copies of the presets, so each chat has separate sessions.
+
+
+def presets() -> list[dict[str, Any]]:
+    """Agents a chat can use, without the numbered copies the controller spawned by itself."""
+    live = {name: agent for name, agent in team_agents().items() if not agent["killed"]}
+    out = []
+    for name, agent in live.items():
+        original = live.get(re.sub(r"\d+$", "", name))
+        if original and original["name"] != name and all(
+            original[key] == agent[key] for key in ("role", "instructions", "runtime")
+        ):
+            continue
+        out.append(agent)
+    return out
+
+
+def chat_members(chat_id: str) -> dict[str, dict[str, Any]]:
+    return {agent["alias"]: agent for agent in agent_configs().values() if agent.get("chat") == str(chat_id)}
+
+
+def chat_roster(chat_id: str) -> dict[str, dict[str, Any]]:
+    roster = {agent["name"]: agent for agent in presets()}
+    roster.update(chat_members(chat_id))
+    return {alias: agent for alias, agent in roster.items() if not is_orchestrator(agent)}
+
+
+def add_chat_member(chat_id: str, alias: str, runtime: str, **fields: Any) -> str:
+    name = f"{alias[: 30 - len(str(chat_id))]}-c{chat_id}"
+    with CONFIG_LOCK:
+        cfg = load_config()
+        if any(item["name"] == name for item in cfg["agents"]):
+            raise AgentError(f"agent already exists: {alias}")
+        cfg["agents"].append(
+            {
+                "name": name,
+                "alias": alias,
+                "chat": str(chat_id),
+                "project": chats.get_chat(chat_id)["project"],
+                "runtime": runtime,
+                "cwd": f"workspace/{name}",
+                **fields,
+            }
+        )
+        save_config(cfg)
+    return name
+
+
+def find_chat_alias(chat_id: str, wanted: str) -> str:
+    wanted = wanted.strip().lower()
+    roster = chat_roster(chat_id)
+    alias = wanted if wanted in roster else None
+    if alias is None:
+        alias = next((key for key, agent in roster.items() if wanted in {agent["name"], agent["role"].lower()}), None)
+    if alias is None:
+        alias = next((key for key, agent in roster.items() if wanted in agent["role"].lower()), None)
+    if alias is None:
+        raise AgentError(
+            f"There is no agent called {wanted}. Available: {', '.join(roster) or 'none'}. CREATE one if you need another role."
+        )
+    return alias
+
+
+def resolve_chat_target(chat_id: str, wanted: str) -> str:
+    alias = find_chat_alias(chat_id, wanted)
+    members = chat_members(chat_id)
+    if alias in members:
+        return members[alias]["name"]
+    return add_chat_member(chat_id, alias, chat_roster(chat_id)[alias]["runtime"], preset=alias)
+
+
+def chat_copy(chat_id: str, alias: str, taken: list[str]) -> str:
+    """The chat's agent, or another copy of it when it already has a task in this batch."""
+    first = resolve_chat_target(chat_id, alias)
+    if first not in taken:
+        return first
+    agent = require_agent(first)
+    original = agent["copy_of"] or alias
+    members = chat_members(chat_id)
+    for member in members.values():
+        if original in {member["alias"], member["copy_of"]} and member["name"] not in taken:
+            return member["name"]
+    number = 2
+    while f"{original[:24]}-{number}" in chat_roster(chat_id):
+        number += 1
+    source = resolve_chat_target(chat_id, original)
+    return add_chat_member(chat_id, f"{original[:24]}-{number}", agent["runtime"], preset=source, copy_of=original)
+
+
+def run_chat_command(chat_id: str, parsed: dict[str, str]) -> str:
+    """Commands from a chat's master act on that chat. Only CREATE reaches further: it adds a preset every chat can use."""
+    kind, alias = parsed["kind"], (parsed.get("agent") or "").strip().lower()
+    if kind in {"stop", "pause", "resume", "kill", "restore"}:
+        return f"{parsed['command']} is not available in a chat. Agents stop after each turn. Continue, or reply DONE: or ASK:."
+    if kind == "memory":
+        project = chats.get_chat(chat_id)["project"]
+        text = (parsed.get("text") or "").strip()
+        if not text:
+            return team.read_memory(project) or "Team memory is empty."
+        team.write_memory(text, project)
+        result = "Team memory saved."
+    elif kind == "create":
+        runtime = (parsed.get("runtime") or "claude").lower()
+        if alias in chat_roster(chat_id):
+            return f"{alias} is already available. Hand off to it."
+        if not NAME_RE.match(alias) or runtime not in RUNTIMES:
+            return "CREATE needs a simple lower-case name and RUNTIME: claude, codex or cursor."
+        role = parsed.get("role") or alias
+        if role.strip().lower() == "orchestrator" or alias == "orchestrator":
+            return "A chat has one master. Create a different role."
+        if alias in agent_configs():
+            return f"The user removed an agent called {alias}. Pick another name, or ask them to restore it on the Agents page."
+        try:
+            create_agent(alias, runtime, role, parsed.get("instructions") or "")
+        except AgentError as exc:
+            return f"Could not create {alias}: {exc}"
+        result = f"Added {alias} ({role}) to your agents. Every chat can use it."
+    elif kind in {"update", "respawn"}:
+        members = chat_members(chat_id)
+        master = next((agent for agent in members.values() if is_orchestrator(agent)), None)
+        if alias in {"master", "orchestrator"} and master:
+            name = master["name"]
+        else:
+            try:
+                name = resolve_chat_target(chat_id, alias)
+            except AgentError as exc:
+                return str(exc)
+        if kind == "update":
+            if not parsed.get("role") and not parsed.get("instructions"):
+                return "UPDATE needs ROLE: or INSTRUCTIONS:."
+            update_agent(name, role=parsed.get("role") or "", instructions=parsed.get("instructions") or "")
+            result = f"Changed {alias} for this chat."
+        else:
+            with lock_for(name):
+                write_state(name, default_state(require_agent(name)))
+            result = f"Restarted {alias} with an empty session."
+    else:
+        return execute_command(parsed, source="loop")
+    chats.append_event(chat_id, "note", "master", result)
+    return result
+
+
+def keep_reply_before_interrupt(loop_id: str, name: str, label: str, reply: str) -> None:
+    """The user wrote while a turn was running. Keep what that turn produced."""
+    with LOOP_LOCK:
+        loop = next((item for item in read_loops() if str(item.get("id")) == loop_id), None)
+        if not loop or not reply:
+            return
+        if name != loop.get("orchestrator"):
+            loop["pending_user"] = f"{loop['pending_user']}\n\nRESULT from {label}:\n{reply}"
+            save_loop(loop)
+            chats.append_event(loop["chat"], "result", label, reply)
+            return
+        parsed = commands.parse_chat_reply(reply)
+        if parsed is None or parsed["kind"] in {"done", "ask"}:
+            chats.append_event(loop["chat"], "reply", "master", parsed["text"] if parsed else reply)
+
+
+def chat_loop(chat_id: str) -> dict[str, Any] | None:
+    return next((loop for loop in active_loops() if loop.get("chat") == str(chat_id)), None)
+
+
+def set_chat_models(chat_id: str | None, wanted: dict[str, str | dict[str, str]]) -> dict[str, dict[str, str]]:
+    """Choose models for one chat, as a name or as {runtime, model} to use another app.
+
+    An empty model means the app's default, or the agent's usual model if it is the agent's own app.
+    """
+    known = chat_roster(chat_id) if chat_id else {item["name"]: item for item in presets() if not is_orchestrator(item)}
+    master = find_orchestrator()
+    own = chat_members(chat_id).get("master") if chat_id else None
+    if own or master:
+        known["master"] = own or require_agent(master)
+    models = dict(chats.get_chat(chat_id).get("models") or {}) if chat_id else {}
+    for alias, choice in wanted.items():
+        if alias not in known:
+            raise AgentError(f"There is no agent called {alias}.")
+        usual = known[alias]["runtime"]
+        choice = choice if isinstance(choice, dict) else {"model": choice}
+        runtime, model = choice.get("runtime") or usual, check_model(choice.get("model"))
+        if runtime not in RUNTIMES:
+            raise AgentError("runtime must be claude, codex, or cursor")
+        if runtime != usual:
+            which_runtime(runtime)
+        models.pop(alias, None)
+        if model or runtime != usual:
+            models[alias] = {"runtime": runtime, "model": model}
+    if chat_id:
+        chats.update_chat(chat_id, models=models)
+    return models
+
+
+def send_chat(
+    chat_id: str | None, message: str, project: str | None = None, models: dict[str, str | dict[str, str]] | None = None
+) -> dict[str, Any]:
+    """Send to a chat, or start a new one when chat_id is None."""
+    message = message.strip()
+    if not message:
+        raise AgentError("message is empty")
+    with CHAT_LOCK:
+        loop = chat_loop(chat_id) if chat_id else None
+        if loop:
+            chats.append_event(chat_id, "user", "you", message)
+            interrupt_loop(message, str(loop["id"]))
+            return chats.get_chat(chat_id)
+        if len(active_loops()) >= MAX_LOOPS:
+            raise AgentError(f"{MAX_LOOPS} chats are already working. Wait for one to finish, or stop one.")
+        preset = find_orchestrator()
+        if chat_id:
+            chat = chats.get_chat(chat_id)
+        else:
+            if not preset:
+                raise AgentError("There is no master agent. Add one with the role orchestrator.")
+            folder = str(check_folder(project)) if project else default_folder()
+            chosen = set_chat_models(None, models or {})
+            chat = chats.create_chat(message, folder)
+            if chosen:
+                chats.update_chat(chat["id"], models=chosen)
+        master = next((item["name"] for item in chat_members(chat["id"]).values() if is_orchestrator(item)), None)
+        if not master:
+            if not preset:
+                raise AgentError("There is no master agent. Add one with the role orchestrator.")
+            master = add_chat_member(chat["id"], "master", require_agent(preset)["runtime"], preset=preset)
+        chats.append_event(chat["id"], "user", "you", message)
+        try:
+            send_message(master, message, source="master")
+        except AgentError as exc:
+            chats.append_event(chat["id"], "stopped", "controller", str(exc))
+        return chats.get_chat(chat["id"])
+
+
+def check_folder(path: str) -> Path:
+    folder = Path(path).expanduser()
+    if not folder.is_absolute() or not folder.is_dir():
+        raise AgentError(f"folder does not exist: {path}")
+    return folder.resolve()
+
+
+def default_folder() -> str | None:
+    """New chats start in the folder the user chose last, wherever they chose it."""
+    cfg = load_config()
+    recent = sorted(chats.list_chats(), key=lambda chat: int(chat["id"]), reverse=True)
+    used = [chat.get("project") for chat in recent if not chat.get("imported")]
+    for path in [cfg.get("new_chat_folder"), cfg.get("project"), *used]:
+        if path and Path(path).is_dir():
+            return path
+    return None
+
+
+def set_default_folder(path: str) -> str:
+    folder = str(check_folder(path))
+    with CONFIG_LOCK:
+        cfg = load_config()
+        if cfg.get("new_chat_folder") != folder:
+            cfg["new_chat_folder"] = folder
+            save_config(cfg)
+    return folder
+
+
+def pinned_folders(cfg: dict[str, Any]) -> list[str]:
+    """Until the user pins something, start with the current project."""
+    if "folders" in cfg:
+        return list(cfg["folders"])
+    project = current_project()
+    return [str(project)] if project and project.is_dir() else []
+
+
+def nearby_folders(known: list[str]) -> list[str]:
+    """Other projects that sit next to the folders already in use."""
+    home = Path.home().resolve()
+    parents = dict.fromkeys(Path(path).parent for path in known)
+    out = []
+    for parent in parents:
+        # Listing a whole drive or home folder would be noise, not projects.
+        if parent == home or parent == Path(parent.anchor) or not parent.is_dir():
+            continue
+        try:
+            found = [item for item in parent.iterdir() if item.is_dir() and not item.name.startswith((".", "$"))]
+        except OSError:
+            continue
+        out += [str(item) for item in sorted(found, key=lambda item: item.name.lower())]
+    return out
+
+
+def list_folders() -> dict[str, Any]:
+    """Pinned folders first, then every other folder a chat has used, newest first."""
+    pinned = pinned_folders(load_config())
+    project = current_project()
+    used = [chat["project"] for chat in chats.list_chats() if chat.get("project")]
+    out: dict[str, dict[str, Any]] = {}
+    for path in [*pinned, *used, *([str(project)] if project else [])]:
+        key = os.path.normcase(path)
+        if key not in out:
+            out[key] = {"path": path, "pinned": path in pinned, "exists": Path(path).is_dir()}
+    known = [item for item in out.values() if item["pinned"] or item["exists"]]
+    return {
+        "folders": known,
+        "nearby": [path for path in nearby_folders([item["path"] for item in known]) if os.path.normcase(path) not in out],
+        "default": default_folder(),
+    }
+
+
+def pin_folder(path: str, pinned: bool) -> None:
+    folder = str(check_folder(path)) if pinned else path
+    with CONFIG_LOCK:
+        cfg = load_config()
+        others = [item for item in pinned_folders(cfg) if os.path.normcase(item) != os.path.normcase(folder)]
+        cfg["folders"] = [*others, folder] if pinned else others
+        save_config(cfg)
+
+
+def known_folder(path: str | None) -> str | None:
+    """Limit memory reads and writes to folders the user has chosen."""
+    if path and not any(item["path"] == path for item in list_folders()["folders"]):
+        raise AgentError(f"not one of your folders: {path}")
+    return path or None
+
+
+def move_chat(chat_id: str, path: str) -> dict[str, Any]:
+    """Switch a chat's folder. CLI sessions belong to a folder, so the next turn starts a new one."""
+    folder = str(check_folder(path))
+    with CHAT_LOCK:
+        chat = chats.get_chat(chat_id)
+        if chat.get("project") and os.path.normcase(chat["project"]) == os.path.normcase(folder):
+            return chat
+        if chat_loop(chat_id):
+            raise AgentError("This chat is working. Stop it or wait before changing its folder.")
+        with CONFIG_LOCK:
+            cfg = load_config()
+            for item in cfg.get("agents", []):
+                if item.get("chat") == str(chat_id):
+                    item["project"] = folder
+            cfg["new_chat_folder"] = folder
+            save_config(cfg)
+        chats.update_chat(chat_id, project=folder, moved=True)
+        chats.append_event(chat_id, "note", "controller", f"Now working in {folder}")
+        return chats.get_chat(chat_id)
+
+
+def stop_chat(chat_id: str) -> None:
+    loop = chat_loop(chat_id)
+    if not loop:
+        return
+    working = waiting_names(loop)
+    stop_loop("You stopped this.", str(loop["id"]))
+    for name in working:
+        if agent_is_busy(name):
+            stop_agent(name)
+
+
+def chat_status(chat: dict[str, Any], loops: list[dict[str, Any]]) -> dict[str, Any]:
+    loop = next((item for item in loops if item.get("chat") == chat["id"]), None)
+    working = None
+    if loop:
+        everyone = []
+        for name in waiting_names(loop) or [loop["orchestrator"]]:
+            agent = require_agent(name)
+            state = read_state(name)
+            note = "" if is_orchestrator(agent) else (state.get("last_reply") or "")[-600:]
+            everyone.append({"who": agent["alias"], "since": state.get("busy_since"), "note": note})
+        working = {**everyone[0], "queued": bool(loop.get("pending_user")), "all": everyone}
+    return {**chat, "working": working}
+
+
+def list_chats() -> list[dict[str, Any]]:
+    loops = active_loops()
+    return [chat_status(chat, loops) for chat in chats.list_chats()]
+
+
+def chat_detail(chat_id: str) -> dict[str, Any]:
+    chat = chat_status(chats.get_chat(chat_id), active_loops())
+    members = [
+        {"alias": item["alias"], "role": item["role"], "runtime": item["runtime"], "model": item["model"], "copy_of": item["copy_of"]}
+        for item in chat_members(chat_id).values()
+    ]
+    return {"chat": chat, "events": chats.read_events(chat_id), "members": members}
+
+
+def preset_view(agent: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **{key: agent[key] for key in ("name", "runtime", "role", "instructions", "model", "parallel")},
+        "master": agent["name"] == find_orchestrator(),
+    }
+
+
+def save_preset(
+    name: str, runtime: str, role: str, instructions: str, model: str | None = None, parallel: bool | None = None
+) -> dict[str, Any]:
+    """model=None keeps the current model, unless it belongs to another runtime."""
+    if model is not None:
+        model = check_model(model)
+    if runtime not in RUNTIMES:
+        raise AgentError("runtime must be claude, codex, or cursor")
+    if not role.strip():
+        raise AgentError("role is required")
+    if name not in team_agents():
+        raise AgentError(f"unknown agent: {name}")
+    if name == find_orchestrator() and name != "orchestrator" and role.strip().lower() != "orchestrator":
+        raise AgentError("the master's role must stay orchestrator")
+    if agent_is_busy(name):
+        raise AgentError(f"{name} is busy; wait before changing it")
+    which_runtime(runtime)
+    with CONFIG_LOCK:
+        cfg = load_config()
+        item = next(entry for entry in cfg["agents"] if entry["name"] == name)
+        changed = item["runtime"] != runtime
+        item.update(runtime=runtime, role=role.strip(), instructions=instructions.strip())
+        if model is not None or changed:
+            item["model"] = model or ""
+        if parallel is not None:
+            item["parallel"] = parallel
+        save_config(cfg)
+    if changed:
+        state = read_state(name)
+        state["session_id"] = None
+        write_state(name, state)
+    return preset_view(require_agent(name))
+
+
+def remove_preset(name: str, removed: bool) -> None:
+    if name not in team_agents():
+        raise AgentError(f"unknown agent: {name}")
+    if removed and name == find_orchestrator():
+        raise AgentError("chats need a master agent, so it can't be removed")
+    if removed and not agent_is_free(name):
+        raise AgentError(f"{name} is busy; wait before removing it")
+    set_killed(name, removed)
+
+
+def stop_agent(name: str) -> None:
+    require_agent(name)
+    with lock_for(name):
+        state = read_state(name)
+        pid = state.get("pid")
+        proc = PROCS.get(name)
+        if proc is not None and proc.poll() is None:
+            pid = proc.pid
+        if pid and pid_alive(pid):
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False)
+            else:
+                os.killpg(pid, 9)
+            append_log(name, f"[{now_iso()}] KILLED pid={pid}")
+        else:
+            append_log(name, f"[{now_iso()}] KILL requested; no live process")
+        PROCS.pop(name, None)
+        state["status"] = "stopped"
+        state["pid"] = None
+        state["busy_since"] = None
+        write_state(name, state)
+        print(f"killed {name}")
+
+
+def capture_handover(name: str) -> None:
+    require_agent(name)
+    state = read_state(name)
+    reply = (state.get("last_reply") or "").strip() or "(none)"
+    recent = ""
+    path = log_path(name)
+    if path.exists():
+        recent = "\n".join(path.read_text(encoding="utf-8").splitlines()[-30:])
+    team.write_handover(name, f"## Last reply\n{reply}\n\n## Recent log\n{recent}")
+
+
+def kill_agent(name: str) -> None:
+    capture_handover(name)
+    stop_agent(name)
+    stop_loop_if_waiting(name, f"{name} was killed")
+    set_killed(name, True)
+    append_log(name, f"[{now_iso()}] ARCHIVED {name}; chat and session kept")
+    print(f"archived {name}")
+
+
+def restore_agent(name: str) -> dict[str, Any]:
+    require_agent(name)
+    start_agent(name, reopen_terminal=False)
+    append_log(name, f"[{now_iso()}] RESTORED {name}")
+    print(f"restored {name}")
+    return snapshot_agent(name)
+
+
+def respawn_agent(name: str) -> None:
+    capture_handover(name)
+    stop_agent(name)
+    with lock_for(name):
+        agents = agent_configs()
+        state = default_state(agents[name])
+        state["terminal_opened"] = read_state(name).get("terminal_opened", False)
+        write_state(name, state)
+        append_log(name, f"[{now_iso()}] RESPAWN {name}; session cleared")
+    start_agent(name, reopen_terminal=True)
+    print(f"respawned {name}")
+
+
+def format_status(name: str) -> str:
+    state = refresh_liveness(name, read_state(name))
+    busy_for = ""
+    if state.get("busy_since"):
+        started = datetime.fromisoformat(state["busy_since"])
+        busy_for = f"{int((datetime.now(timezone.utc) - started).total_seconds())}s"
+    reply = (state.get("last_reply") or "").replace("\n", " ")
+    if len(reply) > 80:
+        reply = reply[:77] + "..."
+    return (
+        f"{name:10} {state['runtime']:7} {state['status']:8} "
+        f"pid={state.get('pid') or '-':<6} busy={busy_for or '-':<6} "
+        f"session={state.get('session_id') or '-'}  {reply}"
+    )
+
+
+def show_status(name: str | None = None) -> None:
+    names = [name] if name else list(agent_configs())
+    for item in names:
+        print(format_status(item))
+        state = read_state(item)
+        if name and state.get("last_error"):
+            print(f"  error: {state['last_error']}")
+        if name and state.get("last_message"):
+            print(f"  last message: {state['last_message']}")
+        if name:
+            print(f"  log: {log_path(item)}")
+
+
+def show_logs(name: str, lines: int = 40) -> None:
+    path = log_path(name)
+    if not path.exists():
+        print(f"no log yet for {name}")
+        return
+    content = path.read_text(encoding="utf-8").splitlines()
+    print("\n".join(content[-lines:]))
+
+
+def print_help() -> None:
+    print(
+        "commands:\n"
+        "  start [name]         start one agent or all agents\n"
+        "  send <name> <text>   send a message\n"
+        "  status [name]        show status\n"
+        "  logs <name>          show recent log lines\n"
+        "  kill <name>          kill an agent and hide it; keep chat and session\n"
+        "  restore <name>       bring back a killed agent with its context\n"
+        "  respawn <name>       kill, clear session, start again\n"
+        "  folder               choose the project folder\n"
+        "  loop                 show handoff loop status\n"
+        "  stoploop             stop the handoff loop\n"
+        "  pause                pause the handoff loop after the current turn\n"
+        "  resume               resume a paused handoff loop\n"
+        "  interrupt <text>     send a new instruction into the running loop\n"
+        "  memory [text]        show or replace team MEMORY.md\n"
+        "  timeline             show the shared team timeline\n"
+        "  list                 list configured agents\n"
+        "  help                 show this help\n"
+        "  quit                 exit the REPL"
+    )
+
+
+def list_agents() -> None:
+    for name, agent in agent_configs().items():
+        print(f"{name:10} {agent['runtime']:7} {agent['role']:12} {agent['cwd']}")
+
+
+def snapshot_agent(name: str) -> dict[str, Any]:
+    agent = require_agent(name)
+    state = refresh_liveness(name, read_state(name))
+    return {
+        "name": name,
+        "runtime": agent["runtime"],
+        "role": agent["role"],
+        "instructions": agent["instructions"],
+        "cwd": str(agent["cwd"]),
+        "project": str(current_project()) if current_project() else None,
+        "killed": bool(agent.get("killed")),
+        "status": "killed" if agent.get("killed") else state.get("status"),
+        "pid": state.get("pid"),
+        "session_id": state.get("session_id"),
+        "last_message": state.get("last_message"),
+        "last_reply": state.get("last_reply"),
+        "last_error": state.get("last_error"),
+        "busy_since": state.get("busy_since"),
+        "started_at": state.get("started_at"),
+        "artifact_dir": str(team.artifact_path(name, "current")),
+        "handover": str(team.handover_path(name)) if team.read_handover(name) else None,
+    }
+
+
+def list_snapshots() -> list[dict[str, Any]]:
+    return [snapshot_agent(name) for name, agent in team_agents().items() if not agent.get("killed")]
+
+
+def list_killed() -> list[dict[str, Any]]:
+    return [snapshot_agent(name) for name, agent in team_agents().items() if agent.get("killed")]
+
+
+def backfill_timeline() -> None:
+    if team.TIMELINE_PATH.exists() and team.TIMELINE_PATH.stat().st_size:
+        return
+    records: list[tuple[str, str]] = []
+    for name in agent_configs():
+        path = log_path(name)
+        if not path.exists():
+            continue
+        current: list[str] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("[") and "] " in line:
+                if current:
+                    records.append((name, current[-1] if len(current) == 1 else "\n".join(current)))
+                    current = []
+                current = [line]
+            elif current:
+                current.append(line)
+        if current:
+            records.append((name, "\n".join(current)))
+    records.sort(key=lambda item: item[1][1:9] if item[1].startswith("[") else "")
+    for name, record in records:
+        team.record_log_line(name, record)
+
+
+def chat_messages(name: str) -> list[dict[str, str]]:
+    require_agent(name)
+    path = log_path(name)
+    if not path.exists():
+        return []
+    records: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("[") and "] " in line:
+            records.append(line)
+        elif records:
+            records[-1] += "\n" + line
+        else:
+            records.append(line)
+    messages: list[dict[str, str]] = []
+    prefix = f"{name}: "
+    for record in records:
+        stamp = ""
+        text = record
+        if record.startswith("[") and "] " in record:
+            stamp, text = record[1:].split("] ", 1)
+        if text.startswith("YOU: "):
+            raw = text[5:]
+            marker = "User message:"
+            if marker in raw:
+                raw = raw.split(marker, 1)[1].strip()
+            messages.append({"role": "user", "text": raw, "at": stamp})
+        elif text.startswith(prefix):
+            messages.append({"role": "assistant", "text": text[len(prefix) :], "at": stamp})
+        elif text.startswith(("ERROR:", "HANDOFF ", "RESULT ", "LOOP ", "CREATE ")):
+            messages.append({"role": "system", "text": text, "at": stamp})
+    return messages
+
+
+def create_agent(
+    name: str,
+    runtime: str,
+    role: str,
+    instructions: str = "",
+    *,
+    model: str = "",
+    parallel: bool | None = None,
+    start: bool = True,
+) -> dict[str, Any]:
+    name = name.strip().lower()
+    runtime = runtime.strip().lower()
+    role = role.strip()
+    instructions = instructions.strip()
+    if not NAME_RE.match(name):
+        raise AgentError("name must start with a letter and use only a-z, 0-9, _ or -")
+    if runtime not in RUNTIMES:
+        raise AgentError("runtime must be claude, codex, or cursor")
+    if not role:
+        raise AgentError("role is required")
+    model = check_model(model)
+    which_runtime(runtime)
+    with CONFIG_LOCK:
+        cfg = load_config()
+        existing = next((item for item in cfg.get("agents", []) if item.get("name") == name), None)
+        if existing and not existing.get("killed"):
+            raise AgentError(f"agent already exists: {name}")
+        if existing and existing.get("killed"):
+            existing["runtime"] = runtime
+            existing["role"] = role
+            existing["instructions"] = instructions
+            existing["model"] = model
+            existing["parallel"] = parallel
+            existing["killed"] = False
+            save_config(cfg)
+        else:
+            cfg.setdefault("agents", []).append(
+                {
+                    "name": name,
+                    "runtime": runtime,
+                    "role": role,
+                    "instructions": instructions,
+                    "model": model,
+                    "parallel": parallel,
+                    "cwd": f"workspace/{name}",
+                }
+            )
+            save_config(cfg)
+    if start:
+        start_agent(name, reopen_terminal=False)
+    return snapshot_agent(name)
+
+
+def update_agent(name: str, role: str = "", instructions: str = "") -> dict[str, Any]:
+    name = name.strip().lower()
+    role = role.strip()
+    instructions = instructions.strip()
+    if not role and not instructions:
+        raise AgentError("UPDATE needs ROLE or INSTRUCTIONS")
+    with CONFIG_LOCK:
+        cfg = load_config()
+        existing = next((item for item in cfg.get("agents", []) if item.get("name") == name), None)
+        if not existing:
+            raise AgentError(f"unknown agent: {name}")
+        if role:
+            existing["role"] = role
+        if instructions:
+            existing["instructions"] = instructions
+        save_config(cfg)
+    state = read_state(name)
+    if role:
+        state["role"] = role
+    if instructions:
+        state["instructions"] = instructions
+    write_state(name, state)
+    return snapshot_agent(name)
+
+
+def dispatch(argv: list[str]) -> bool:
+    if not argv:
+        return True
+    cmd = argv[0].lower()
+    if cmd in {"quit", "exit"}:
+        return False
+    if cmd == "help":
+        print_help()
+    elif cmd == "list":
+        list_agents()
+    elif cmd == "start":
+        if len(argv) == 1:
+            start_all()
+        else:
+            start_agent(argv[1])
+    elif cmd == "send":
+        if len(argv) < 3:
+            raise SystemExit("usage: send <name> <message>")
+        send_message(argv[1], " ".join(argv[2:]))
+    elif cmd == "status":
+        show_status(argv[1] if len(argv) > 1 else None)
+    elif cmd == "logs":
+        if len(argv) < 2:
+            raise SystemExit("usage: logs <name>")
+        show_logs(argv[1])
+    elif cmd == "kill":
+        if len(argv) < 2:
+            raise SystemExit("usage: kill <name>")
+        kill_agent(argv[1])
+    elif cmd == "restore":
+        if len(argv) < 2:
+            raise SystemExit("usage: restore <name>")
+        restore_agent(argv[1])
+    elif cmd == "respawn":
+        if len(argv) < 2:
+            raise SystemExit("usage: respawn <name>")
+        respawn_agent(argv[1])
+    elif cmd == "folder":
+        result = pick_project_folder()
+        print(result["project"] or "no folder selected")
+    elif cmd == "loop":
+        print(json.dumps(loop_snapshot(), indent=2))
+    elif cmd == "stoploop":
+        stop_loop("stopped from CLI")
+        print("loop stopped")
+    elif cmd == "pause":
+        pause_loop()
+        print("loop pause requested")
+    elif cmd == "resume":
+        unpause_loop()
+        print("loop resumed")
+    elif cmd == "interrupt":
+        if len(argv) < 2:
+            raise SystemExit("usage: interrupt <message>")
+        interrupt_loop(" ".join(argv[1:]))
+        print("interrupt queued")
+    elif cmd == "memory":
+        if len(argv) == 1:
+            print(team.read_memory() or "(empty)")
+        else:
+            print(team.write_memory(" ".join(argv[1:])))
+    elif cmd == "timeline":
+        for event in team.read_timeline():
+            agent = event.get("agent") or "-"
+            print(f"{event.get('at')} {event.get('kind')} {agent}: {event.get('text')}")
+    else:
+        raise SystemExit(f"unknown command: {cmd}")
+    return True
+
+
+def repl() -> None:
+    print("stationcrew  |  type help")
+    list_agents()
+    while True:
+        try:
+            line = input("agents> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        try:
+            if not dispatch(line.split()):
+                break
+        except (SystemExit, AgentError) as exc:
+            print(exc)
+
+
+def main(argv: list[str]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if not argv:
+        repl()
+        # Keep the process alive briefly so background sends can start.
+        return
+    try:
+        dispatch(argv)
+    except AgentError as exc:
+        raise SystemExit(str(exc)) from exc
+    # One-shot send returns immediately; wait so the turn can finish when
+    # the caller wants a completed run. Status/kill stay instant.
+    if argv[0] == "send":
+        name = argv[1]
+        worker = WORKERS.get(name)
+        if worker:
+            worker.join()
+            show_status(name)

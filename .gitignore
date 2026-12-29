@@ -1,0 +1,20 @@
+# Private: chats, sessions, logs and the access token. Versions before the package kept them here.
+.state/
+# Private: your agents and folder paths. agents.example.json is the public sample.
+agents.json
+agents.tmp
+agents.*.tmp
+# Private: which Python this computer uses
+local.cmd
+# Files agents write
+.stationcrew/
+.local-agents/
+workspace/
+
+__pycache__/
+*.pyc
+.venv/
+.env
+.env.*
+dist/
+node_modules/

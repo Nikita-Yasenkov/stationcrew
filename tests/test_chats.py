@@ -1,0 +1,395 @@
+"""Chats: separate sessions, replies in the right chat, unread counts, and recovery."""
+
+from __future__ import annotations
+
+import sys
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from stationcrew import agents  # noqa: E402
+from stationcrew import chats  # noqa: E402
+from stationcrew import commands  # noqa: E402
+from stationcrew import import_goals  # noqa: E402
+from stationcrew import team  # noqa: E402
+import test_loops  # noqa: E402
+
+
+class ChatTests(unittest.TestCase):
+    _start_agent = test_loops.LoopTests._start_agent
+    _run_turn = test_loops.LoopTests._run_turn
+    wait_turns = test_loops.LoopTests.wait_turns
+    tearDown = test_loops.LoopTests.tearDown
+
+    def setUp(self) -> None:
+        test_loops.LoopTests.setUp(self)
+        agents.WORKERS.clear()
+        # The fake turns use this process's pid, so a real stop would kill the test run.
+        self.stopped: list[str] = []
+        original = agents.stop_agent
+        agents.stop_agent = self.stopped.append
+        self.addCleanup(setattr, agents, "stop_agent", original)
+
+    def reply(self, name: str, text: str, status: str = "idle", error: str | None = None) -> None:
+        self.wait_turns()
+        state = agents.read_state(name)
+        self.assertEqual(state["status"], "busy", name)
+        state.update(status=status, last_reply=text, last_error=error)
+        agents.write_state(name, state)
+        agents.continue_loop(name)
+        self.wait_turns()
+
+    def kinds(self, chat_id: str) -> list[tuple[str, str]]:
+        return [(item["kind"], item["who"]) for item in chats.read_events(chat_id)]
+
+    def test_agent_results_land_in_their_own_chat_as_unread(self) -> None:
+        one = agents.send_chat(None, "Build login")["id"]
+        two = agents.send_chat(None, "Add settings")["id"]
+        self.reply(f"master-c{one}", "HANDOFF researcher\nTASK: Look at login\nDone means tested")
+        self.reply(f"master-c{two}", "HANDOFF researcher: Look at settings")
+        self.assertEqual(self.turns[-1][0], f"researcher-c{two}")
+        self.reply(f"researcher-c{one}", "Login findings")
+        self.reply(f"master-c{one}", "DONE: All set.\n\n1. First\nMemory: 4GB")
+        self.assertEqual(
+            self.kinds(one),
+            [("user", "you"), ("handoff", "researcher"), ("result", "researcher"), ("reply", "master")],
+        )
+        events = chats.read_events(one)
+        self.assertEqual(events[1]["text"], "Look at login\nDone means tested")
+        self.assertEqual(events[-1]["text"], "All set.\n\n1. First\nMemory: 4GB")
+        self.assertEqual(team.read_memory(), "")
+        self.assertEqual(chats.get_chat(one)["unread"], 2)
+        self.assertEqual(self.kinds(two), [("user", "you"), ("handoff", "researcher")])
+        self.assertEqual(chats.mark_read(one, 3)["unread"], 1)
+        self.assertEqual(chats.mark_read(one, 99)["unread"], 0)
+
+    def test_follow_up_uses_same_master_and_plain_answers_work(self) -> None:
+        chat = agents.send_chat(None, "Hello")["id"]
+        self.reply(f"master-c{chat}", "Hi! Ask me anything.")
+        agents.send_chat(chat, "Stop calling me that. What is this repo?")
+        self.wait_turns()
+        self.assertEqual([name for name, _ in self.turns], [f"master-c{chat}"] * 2)
+        self.assertEqual(self.kinds(chat), [("user", "you"), ("reply", "master"), ("user", "you")])
+
+    def test_message_during_a_turn_keeps_result_and_both_messages(self) -> None:
+        chat = agents.send_chat(None, "Build login")["id"]
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: Look")
+        agents.send_chat(chat, "Use OAuth")
+        agents.send_chat(chat, "And keep it small")
+        self.reply(f"researcher-c{chat}", "Found it")
+        name, prompt = self.turns[-1]
+        self.assertEqual(name, f"master-c{chat}")
+        for part in ("Use OAuth", "And keep it small", "Found it"):
+            self.assertIn(part, prompt)
+        self.assertIn(("result", "researcher"), self.kinds(chat))
+        self.assertEqual(len(agents.active_loops()), 1)
+
+    def test_presets_stay_clean_and_edits_reach_existing_chats(self) -> None:
+        chat = agents.send_chat(None, "Build login")["id"]
+        self.reply(f"master-c{chat}", "CREATE designer\nRUNTIME: claude\nROLE: designer\nINSTRUCTIONS: Draw.")
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: Look")
+        self.assertEqual([item["name"] for item in agents.presets()], ["orchestrator", "researcher", "designer"])
+        self.assertEqual({item["name"] for item in agents.list_snapshots()}, {"orchestrator", "researcher", "designer"})
+        agents.save_preset("researcher", "claude", "researcher", "New rules.")
+        self.assertEqual(agents.require_agent(f"researcher-c{chat}")["instructions"], "New rules.")
+
+    def test_an_agent_the_master_creates_is_on_the_agents_page_and_in_every_chat(self) -> None:
+        create = "CREATE designer\nRUNTIME: claude\nROLE: UI designer\nINSTRUCTIONS: Draw."
+        one = agents.send_chat(None, "Make a designer")["id"]
+        self.reply(f"master-c{one}", create)
+        self.assertIn("Every chat can use it", self.turns[-1][1])
+        self.assertIn("designer", [item["name"] for item in agents.presets()])
+        two = agents.send_chat(None, "Draw a page")["id"]
+        self.reply(f"master-c{two}", "HANDOFF designer\nTASK: Draw")
+        self.assertEqual(self.turns[-1][0], f"designer-c{two}")
+        self.assertEqual(agents.require_agent(f"designer-c{two}")["instructions"], "Draw.")
+        # Creating it again must not overwrite an agent the user removed.
+        agents.set_killed("designer", True)
+        three = agents.send_chat(None, "Another")["id"]
+        self.reply(f"master-c{three}", create.replace("Draw.", "Other."))
+        self.assertIn("removed an agent called designer", self.turns[-1][1])
+        self.assertEqual(agents.require_agent("designer")["instructions"], "Draw.")
+
+    def test_models_come_from_the_chat_then_the_agent_then_the_cli(self) -> None:
+        agents.save_preset("orchestrator", "claude", "orchestrator", "Hand out work.", "sonnet")
+        one = agents.send_chat(None, "Hi", models={"researcher": "haiku"})["id"]
+        two = agents.send_chat(None, "Hi")["id"]
+        model = lambda name: agents.model_for(agents.require_agent(name))
+        self.assertEqual(model(f"master-c{one}"), "sonnet")
+        agents.set_chat_models(one, {"master": "claude-opus-5-5"})
+        self.assertEqual((model(f"master-c{one}"), model(f"master-c{two}")), ("claude-opus-5-5", "sonnet"))
+        self.reply(f"master-c{one}", "HANDOFF researcher\nTASK: Look")
+        self.assertEqual(model(f"researcher-c{one}"), "haiku")
+        agents.set_chat_models(one, {"master": ""})
+        self.assertEqual(model(f"master-c{one}"), "sonnet")
+        # Saving without a model keeps it; moving to another CLI drops it.
+        agents.save_preset("orchestrator", "claude", "orchestrator", "New.")
+        self.assertEqual(agents.require_agent("orchestrator")["model"], "sonnet")
+        agents.save_preset("orchestrator", "codex", "orchestrator", "New.")
+        self.assertEqual(agents.require_agent("orchestrator")["model"], "")
+        self.assertEqual(model(f"master-c{two}"), "")
+        for bad in ("a & calc", "--help", 'x" y', "%PATH%"):
+            with self.assertRaises(agents.AgentError):
+                agents.set_chat_models(one, {"master": bad})
+        with self.assertRaises(agents.AgentError):
+            agents.set_chat_models(one, {"nobody": "opus"})
+
+    def test_a_chat_can_move_an_agent_to_another_app(self) -> None:
+        chat = agents.send_chat(None, "Hi", models={"master": {"runtime": "cursor", "model": "gpt-5.3-codex"}, "researcher": "haiku"})["id"]
+        master = lambda: agents.require_agent(f"master-c{chat}")
+        runs = lambda: (agents.with_model(master())["runtime"], agents.with_model(master())["model"])
+        self.assertEqual(runs(), ("cursor", "gpt-5.3-codex"))
+        agents.set_chat_models(chat, {"master": {"runtime": "cursor", "model": ""}})
+        self.assertEqual(runs(), ("cursor", ""))
+        agents.set_chat_models(chat, {"master": {"runtime": "claude", "model": ""}})
+        self.assertEqual(runs(), ("claude", ""))
+        self.assertEqual(list(agents.chats.get_chat(chat)["models"]), ["researcher"])
+        with self.assertRaises(agents.AgentError):
+            agents.set_chat_models(chat, {"master": {"runtime": "other", "model": "x"}})
+        with mock.patch.object(agents, "which_runtime", side_effect=agents.AgentError("not found")), self.assertRaises(agents.AgentError):
+            agents.set_chat_models(chat, {"master": {"runtime": "codex", "model": "x"}})
+        self.assertEqual(runs(), ("claude", ""))
+
+    def test_a_session_is_never_resumed_in_another_app(self) -> None:
+        agent = {"runtime": "claude"}
+        old = {"session_id": "s1"}  # saved before session_runtime existed
+        self.assertEqual(agents.session_for(agent, old, "claude"), ("s1", False))
+        self.assertEqual(agents.session_for(agent, old, "cursor"), (None, True))
+        moved = {"session_id": "s2", "session_runtime": "cursor"}
+        self.assertEqual(agents.session_for(agent, moved, "cursor"), ("s2", False))
+        self.assertEqual(agents.session_for(agent, moved, "claude"), (None, True))
+        # The first turn after the move failed before it had a session: still catch up.
+        self.assertEqual(agents.session_for(agent, {"session_id": None, "switched": True}, "cursor"), (None, True))
+        self.assertEqual(agents.session_for(agent, {}, "claude"), (None, False))
+        chat = agents.send_chat(None, "Hi")["id"]
+        member = agents.require_agent(f"master-c{chat}")
+        self.assertIn("Read its history first", agents.role_prompt({**member, "switched": True}, "x"))
+        self.assertNotIn("Read its history first", agents.role_prompt(member, "x"))
+
+    def test_every_cli_gets_the_model_before_the_prompt(self) -> None:
+        for runtime in ("claude", "codex", "cursor"):
+            agent = {"runtime": runtime, "cwd": self.root, "model": "some-model"}
+            cmd = agents.build_command(agent, "prompt", "session")
+            self.assertEqual(cmd[cmd.index("--model") + 1], "some-model")
+            self.assertLess(cmd.index("--model"), cmd.index("session"))
+            self.assertNotIn("--model", agents.build_command({**agent, "model": ""}, "prompt", None))
+
+    PAIR = "HANDOFF researcher\nTASK: Question A\n\nHANDOFF researcher\nTASK: Question B"
+
+    def test_agents_run_at_the_same_time_and_the_master_waits_for_all(self) -> None:
+        chat = agents.send_chat(None, "Compare", models={"researcher": "haiku"})["id"]
+        self.reply(f"master-c{chat}", self.PAIR)
+        one, two = f"researcher-c{chat}", f"researcher-2-c{chat}"
+        self.assertEqual({name: prompt for name, prompt in self.turns[1:]}, {one: "Question A", two: "Question B"})
+        self.assertEqual([item["who"] for item in agents.chat_detail(chat)["chat"]["working"]["all"]], ["researcher", "researcher-2"])
+        copy = agents.require_agent(two)
+        self.assertEqual((copy["role"], copy["instructions"], agents.model_for(copy)), ("researcher", "Research.", "haiku"))
+        self.assertIn("same time", agents.role_prompt(copy, "x"))
+        self.reply(two, "Answer B")
+        self.assertEqual(len(self.turns), 3)  # the master is still waiting
+        self.assertEqual(self.kinds(chat)[-1], ("result", "researcher-2"))
+        self.reply(one, "Partial", status="dead", error="limit reached")
+        name, prompt = self.turns[-1]
+        self.assertEqual(name, f"master-c{chat}")
+        for part in ("RESULT from researcher:\nresearcher failed: limit reached", "RESULT from researcher-2:\nAnswer B", "All 2"):
+            self.assertIn(part, prompt)
+        self.assertEqual(len(self.turns), 4)
+        # The copies are used again, not multiplied.
+        self.reply(f"master-c{chat}", self.PAIR)
+        self.assertEqual(len(agents.chat_members(chat)), 3)
+        self.assertEqual([item["name"] for item in agents.presets()], ["orchestrator", "researcher"])
+
+    def test_a_batch_with_an_agent_that_must_work_alone_starts_nobody(self) -> None:
+        agents.create_agent("implementer", "claude", "implementer")
+        chat = agents.send_chat(None, "Build")["id"]
+        mixed = "HANDOFF researcher\nTASK: Look\nHANDOFF implementer\nTASK: Fix"
+        self.reply(f"master-c{chat}", mixed)
+        self.assertEqual(self.turns[-1][0], f"master-c{chat}")
+        self.assertIn("No agent was started. implementer can't", self.turns[-1][1])
+        self.assertEqual(len(agents.chat_members(chat)), 1)
+        agents.save_preset("implementer", "claude", "implementer", "", parallel=True)
+        self.reply(f"master-c{chat}", mixed)
+        self.assertEqual({name for name, _ in self.turns[-2:]}, {f"researcher-c{chat}", f"implementer-c{chat}"})
+
+    def test_stop_and_messages_during_a_batch(self) -> None:
+        chat = agents.send_chat(None, "Compare")["id"]
+        one, two = f"researcher-c{chat}", f"researcher-2-c{chat}"
+        self.reply(f"master-c{chat}", self.PAIR)
+        agents.send_chat(chat, "Also check C")
+        self.reply(one, "Answer A")
+        self.assertEqual(len(self.turns), 3)
+        self.reply(two, "Answer B")
+        for part in ("Also check C", "Answer A", "Answer B"):
+            self.assertIn(part, self.turns[-1][1])
+        self.assertEqual(len(self.turns), 4)
+        self.reply(f"master-c{chat}", self.PAIR)
+        agents.stop_chat(chat)
+        self.assertEqual(set(self.stopped), {one, two})
+        self.assertIsNone(agents.chat_loop(chat))
+        self.reply(one, "Too late")
+        self.assertEqual(self.kinds(chat)[-1], ("stopped", "controller"))
+
+    def test_agents_finishing_at_the_same_moment_wake_the_master_once(self) -> None:
+        for _ in range(5):
+            chat = agents.send_chat(None, "Compare")["id"]
+            self.reply(f"master-c{chat}", self.PAIR)
+            names = [f"researcher-c{chat}", f"researcher-2-c{chat}"]
+            for name in names:
+                state = agents.read_state(name)
+                state.update(status="idle", last_reply="ok")
+                agents.write_state(name, state)
+            before = len(self.turns)
+            workers = [threading.Thread(target=agents.continue_loop, args=(name,)) for name in names]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+            self.wait_turns()
+            self.assertEqual([name for name, _ in self.turns[before:]], [f"master-c{chat}"])
+            self.reply(f"master-c{chat}", "DONE: ok")
+
+    def test_master_cannot_kill_presets_or_stop_other_chats(self) -> None:
+        one = agents.send_chat(None, "One")["id"]
+        two = agents.send_chat(None, "Two")["id"]
+        self.reply(f"master-c{one}", "KILL researcher")
+        self.reply(f"master-c{one}", "STOP")
+        self.assertFalse(agents.require_agent("researcher")["killed"])
+        self.assertIsNotNone(agents.chat_loop(one))
+        agents.stop_chat(one)
+        self.assertEqual(self.stopped, [f"master-c{one}"])
+        self.assertIsNone(agents.chat_loop(one))
+        self.assertIsNotNone(agents.chat_loop(two))
+
+    def test_failures_are_shown_and_the_chat_can_continue(self) -> None:
+        chat = agents.send_chat(None, "Go")["id"]
+        self.reply(f"master-c{chat}", "HANDOFF nobody\nTASK: x")
+        self.assertIn("no agent called nobody", self.turns[-1][1])
+        self.reply(f"master-c{chat}", "", status="dead", error="rate limit")
+        last = chats.read_events(chat)[-1]
+        self.assertEqual(last["kind"], "stopped")
+        self.assertIn("rate limit", last["text"])
+        agents.send_chat(chat, "Try again")
+        self.assertIsNotNone(agents.chat_loop(chat))
+
+        def boom(name: str, prompt: str) -> None:
+            raise OSError("cannot launch")
+
+        self.reply(f"master-c{chat}", "DONE: ok")
+        agents.run_turn = boom
+        agents.send_chat(chat, "Again")
+        self.wait_turns()
+        self.assertIn("cannot launch", chats.read_events(chat)[-1]["text"])
+        self.assertIsNone(agents.chat_loop(chat))
+
+    def test_restart_ends_the_turn_and_hop_limit_does_not_deadlock(self) -> None:
+        chat = agents.send_chat(None, "Go")["id"]
+        self.wait_turns()
+        agents.resume_loop()
+        self.assertEqual(self.kinds(chat)[-1], ("stopped", "controller"))
+        agents.send_chat(chat, "Carry on")
+        self.wait_turns()
+        agents.save_loop({**agents.chat_loop(chat), "hops": agents.MAX_LOOP_HOPS})
+        worker = threading.Thread(target=self.reply, args=(f"master-c{chat}", "HANDOFF researcher\nTASK: x"), daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "deadlocked at the handoff limit")
+        self.assertIsNone(agents.chat_loop(chat))
+
+    def test_chat_keeps_the_folder_it_started_in(self) -> None:
+        chat = agents.send_chat(None, "Go")["id"]
+        self.reply(f"master-c{chat}", "DONE: ok")
+        other = self.root / "other"
+        other.mkdir()
+        agents.set_project(other)
+        self.assertEqual(agents.require_agent(f"master-c{chat}")["cwd"], self.project.resolve())
+        self.assertFalse((other / ".stationcrew").exists())
+
+    def test_import_past_goals_once_and_let_the_master_read_them(self) -> None:
+        for kind, who, text, at in [
+            ("loop", "orchestrator", "LOOP started: Is it Django?", "23:59:50"),
+            ("handoff", "orchestrator", "HANDOFF researcher: Look", "23:59:55"),
+            ("handoff", "researcher", "HANDOFF from orchestrator: Look", "23:59:55"),
+            ("result", "orchestrator", "RESULT from researcher: RESULT: Yes", "00:00:10"),
+            ("reply", "orchestrator", "DONE: Yes.\n\n- Version 5", "00:00:20"),
+            ("loop", "orchestrator", "LOOP done: Yes.", "00:00:20"),
+            ("loop", "orchestrator", "LOOP started: Still going", "00:01:00"),
+        ]:
+            team.append_timeline(kind, who, text, at)
+        agents.save_loop({**agents.default_loop(), "id": "1", "active": True, "orchestrator": "orchestrator", "waiting_on": "researcher"})
+        added = import_goals.import_goals()
+        self.assertEqual([item["title"] for item in added], ["Is it Django?"])
+        self.assertEqual(import_goals.import_goals(), [])
+        chat = added[0]
+        self.assertLess(chat["created"], chat["updated"])
+        self.assertEqual(
+            self.kinds(chat["id"]),
+            [("user", "you"), ("handoff", "researcher"), ("result", "researcher"), ("reply", "master")],
+        )
+        self.assertEqual(chats.read_events(chat["id"])[-1]["text"], "Yes.\n\n- Version 5")
+        self.assertEqual(chats.get_chat(chat["id"])["unread"], 0)
+        agents.send_chat(chat["id"], "Which version?")
+        prompt = agents.role_prompt(agents.require_agent(f"master-c{chat['id']}"), "Which version?")
+        self.assertIn("read its history", prompt)
+
+    def test_new_chats_start_in_the_folder_chosen_last(self) -> None:
+        one, two, three = (self.root / name for name in ("one", "two", "three"))
+        for folder in (one, two, three):
+            folder.mkdir()
+        chat = agents.send_chat(None, "Hi", str(one))["id"]
+        self.reply(f"master-c{chat}", "DONE: Hello")
+        agents.set_project(two)  # the classic page and the command line
+        self.assertEqual(agents.default_folder(), str(two.resolve()))
+        agents.set_default_folder(str(three))  # the new chat screen
+        self.assertEqual(agents.default_folder(), str(three.resolve()))
+        agents.move_chat(chat, str(two))  # an existing chat
+        self.assertEqual(agents.default_folder(), str(two.resolve()))
+
+    def test_switching_a_chat_folder_moves_only_that_chat(self) -> None:
+        other = self.root / "other"
+        other.mkdir()
+        agents.pin_folder(str(other), True)
+        one = agents.send_chat(None, "One")["id"]
+        two = agents.send_chat(None, "Two", str(other))["id"]
+        with self.assertRaisesRegex(agents.AgentError, "working"):
+            agents.move_chat(one, str(other))
+        self.reply(f"master-c{one}", "DONE: ok")
+        self.reply(f"master-c{two}", "DONE: ok")
+        master = agents.require_agent(f"master-c{one}")
+        self.assertNotIn("read its history", agents.role_prompt(master, "x"))
+        agents.move_chat(one, str(other))
+        self.assertEqual(agents.move_chat(one, str(other))["count"], 3)
+        master = agents.require_agent(f"master-c{one}")
+        self.assertEqual(master["cwd"], other.resolve())
+        self.assertIn("read its history", agents.role_prompt(master, "x"))
+        self.assertEqual(chats.get_chat(one)["unread"], 1)
+        agents.move_chat(two, str(self.project))
+        self.assertEqual(agents.require_agent(f"master-c{one}")["cwd"], other.resolve())
+        self.assertEqual(agents.current_project(), self.project.resolve())
+        listed = agents.list_folders()["folders"]
+        self.assertEqual({Path(item["path"]).name for item in listed if item["pinned"]}, {"other", "project"})
+        (self.root / "third").mkdir()
+        self.assertIn("third", [Path(path).name for path in agents.list_folders()["nearby"]])
+        agents.pin_folder(str(self.root), False)
+        self.assertNotIn(self.root.name, [Path(item["path"]).name for item in agents.list_folders()["folders"]])
+        for bad in (str(self.root / "nope"), "relative"):
+            with self.assertRaises(agents.AgentError):
+                agents.move_chat(one, bad)
+        with self.assertRaises(agents.AgentError):
+            agents.known_folder(str(self.root))
+
+    def test_parse_chat_reply(self) -> None:
+        parse = commands.parse_chat_reply
+        self.assertIsNone(parse("Memory usage is fine.\nStop here if happy."))
+        self.assertEqual(parse("Notes first.\n**DONE:** Yes")["text"], "Notes first.\n\nYes")
+        self.assertEqual(parse("HANDOFF researcher\nTASK: a\nb")["task"], "a\nb")
+        self.assertEqual(parse("MEMORY\nTEXT: keep it short")["text"], "keep it short")
+
+
+if __name__ == "__main__":
+    unittest.main()

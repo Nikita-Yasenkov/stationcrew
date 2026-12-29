@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "stationcrew"
+dynamic = ["version"]
+description = "Run a team of coding agents (Claude Code, Codex, Cursor) on your own computer, from the browser."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["fastapi>=0.115", "uvicorn>=0.30", "websockets>=15"]
+keywords = ["agents", "claude-code", "codex", "cursor", "orchestrator"]
+
+[project.scripts]
+stationcrew = "stationcrew.cli:main"
+
+[dependency-groups]
+dev = ["httpx>=0.27"]
+
+[tool.hatch.version]
+path = "stationcrew/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["stationcrew"]
+
+# Listed one by one, so private files in this folder can never be published.
+[tool.hatch.build.targets.sdist]
+only-include = ["stationcrew", "tests", "npm", "README.md", "LICENSE", "pyproject.toml"]
