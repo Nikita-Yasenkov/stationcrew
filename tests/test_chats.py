@@ -180,6 +180,28 @@ class ChatTests(unittest.TestCase):
             self.assertLess(cmd.index("--model"), cmd.index("session"))
             self.assertNotIn("--model", agents.build_command({**agent, "model": ""}, "prompt", None))
 
+    def test_effort_reaches_claude_and_codex(self) -> None:
+        for runtime, part in (("claude", ["--effort", "high"]), ("codex", ["-c", "model_reasoning_effort=high"])):
+            agent = {"runtime": runtime, "cwd": self.root, "effort": "high"}
+            cmd = agents.build_command(agent, "prompt", "session")
+            self.assertEqual(cmd[cmd.index(part[1]) - 1 : cmd.index(part[1]) + 1], part)
+            self.assertLess(cmd.index(part[1]), cmd.index("session"))
+            self.assertNotIn(part[1], agents.build_command({**agent, "effort": ""}, "prompt", None))
+
+    def test_a_chat_can_choose_its_own_effort(self) -> None:
+        agents.save_preset("researcher", "claude", "researcher", "", model="haiku", effort="low")
+        chat = agents.send_chat(None, "Hi", models={"researcher": {"runtime": "claude", "model": "", "effort": "max"}})["id"]
+        name = agents.add_chat_member(chat, "researcher", "claude", preset="researcher")
+        now = agents.with_model(agents.require_agent(name))
+        self.assertEqual((now["model"], now["effort"]), ("haiku", "max"))  # The usual model stays.
+        agents.set_chat_models(chat, {"researcher": {"model": ""}})
+        self.assertEqual(agents.with_model(agents.require_agent(name))["effort"], "low")
+        agents.set_chat_models(chat, {"researcher": {"runtime": "cursor", "model": ""}})
+        self.assertEqual(agents.with_model(agents.require_agent(name))["effort"], "")
+        for bad in ({"effort": "huge"}, {"effort": "x&calc"}, {"runtime": "cursor", "effort": "high"}, {"runtime": "codex", "effort": "a b"}):
+            with self.assertRaises(agents.AgentError, msg=bad):
+                agents.set_chat_models(chat, {"researcher": bad})
+
     PAIR = "HANDOFF researcher\nTASK: Question A\n\nHANDOFF researcher\nTASK: Question B"
 
     def test_agents_run_at_the_same_time_and_the_master_waits_for_all(self) -> None:

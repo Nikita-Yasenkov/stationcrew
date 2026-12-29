@@ -44,6 +44,7 @@ class CreateAgentBody(BaseModel):
     role: str = Field(min_length=1, max_length=80)
     instructions: str = ""
     model: str = ""
+    effort: str = ""
     parallel: bool | None = None
 
 
@@ -65,6 +66,7 @@ class ModelBody(BaseModel):
     agent: str
     model: str = ""
     runtime: str = ""
+    effort: str = ""
 
 
 class FolderBody(BaseModel):
@@ -87,6 +89,7 @@ class CommandsBody(BaseModel):
 class PresetBody(BaseModel):
     runtime: str
     model: str | None = None
+    effort: str | None = None
     parallel: bool | None = None
     role: str = Field(min_length=1, max_length=80)
     instructions: str = ""
@@ -206,7 +209,7 @@ def post_chat_folder(chat_id: str, body: FolderBody) -> dict:
 
 @app.post("/api/chats/{chat_id}/model")
 def post_chat_model(chat_id: str, body: ModelBody) -> dict:
-    return {"models": agents.set_chat_models(chat_id, {body.agent: {"runtime": body.runtime, "model": body.model}})}
+    return {"models": agents.set_chat_models(chat_id, {body.agent: {"runtime": body.runtime, "model": body.model, "effort": body.effort}})}
 
 
 @app.get("/api/models/{runtime}")
@@ -342,7 +345,7 @@ def get_presets() -> dict:
 
 @app.post("/api/presets/{name}")
 def post_preset(name: str, body: PresetBody) -> dict:
-    return {"preset": agents.save_preset(name, body.runtime, body.role, body.instructions, body.model, body.parallel)}
+    return {"preset": agents.save_preset(name, body.runtime, body.role, body.instructions, body.model, body.parallel, body.effort)}
 
 
 @app.post("/api/presets/{name}/remove")
@@ -481,6 +484,7 @@ def post_agent(body: CreateAgentBody) -> dict:
             body.role,
             body.instructions,
             model=body.model,
+            effort=body.effort,
             parallel=body.parallel,
         )
     except agents.AgentError as exc:

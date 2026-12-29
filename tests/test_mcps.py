@@ -66,6 +66,19 @@ class HomeCase(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
 
 
+class FindAppTests(unittest.TestCase):
+    def test_apps_installed_with_fnm_are_found_without_its_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "fnm" / "aliases" / "default"
+            folder.mkdir(parents=True)
+            for name in ("claude.cmd", "codex.cmd"):
+                (folder / name).write_text("@echo 1.0", encoding="utf-8")
+            clean = {"APPDATA": str(Path(tmp).resolve()), "LOCALAPPDATA": tmp, "FNM_DIR": "", "PATH": ""}
+            with mock.patch.dict(agents.os.environ, clean), mock.patch.object(agents, "_runtime_works", return_value=True):
+                for runtime in ("claude", "codex"):
+                    self.assertEqual(Path(agents.which_runtime(runtime)).parent, folder)
+
+
 class McpTests(HomeCase):
     def test_lists_every_cli_without_keys(self) -> None:
         self.put("repo/.mcp.json", {"mcpServers": {"team": {"command": "C:\\bin\\srv.exe", "env": {"K": "secret5"}}}})
