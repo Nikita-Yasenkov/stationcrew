@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -83,6 +84,157 @@ class JobTests(unittest.TestCase):
                 worker.join(timeout=10)
                 self.assertFalse(worker.is_alive(), "a turn hangs")
 
+    def may_be_late(self, act, *args) -> None:
+        """The random steps also press buttons that no longer fit."""
+        try:
+            act(*args)
+        except agents.AgentError:
+            pass
+
+    def begin(self, reply: str) -> str:
+        """A chat whose master has just given out work."""
+        self.guard, self.open = threading.Lock(), []
+        self.stopped: list[str] = []
+        self.addCleanup(setattr, agents, "stop_agent", agents.stop_agent)
+        agents.stop_agent = self.stopped.append
+        chat = agents.send_chat(None, "Go")["id"]
+        self.settle()
+        self.end(self.open.pop(), reply, False)
+        self.settle()
+        return chat
+
+    def turn(self, alias: str) -> tuple[str, str]:
+        """Take the newest open turn of an agent."""
+        found = next(turn for turn in reversed(self.open) if turn[0].startswith(f"{alias}-c"))
+        self.open.remove(found)
+        return found
+
+    def last(self) -> tuple[str, str]:
+        self.settle()
+        return self.turns[-1]
+
+    THREE = "\n\n".join(f"HANDOFF researcher\nTASK: Part {n}" for n in (1, 2, 3))
+
+    def test_one_agent_stops_and_goes_on_while_the_others_work(self) -> None:
+        chat = self.begin(self.THREE)
+        old = self.turn("researcher-2")
+        state = agents.read_state(old[0])
+        agents.write_state(old[0], {**state, "last_reply": "Half of it"})
+        agents.stop_job(chat, "researcher-2")
+        detail = agents.chat_detail(chat)["chat"]
+        self.assertEqual([item["who"] for item in detail["working"]["all"]], ["researcher", "researcher-3"])
+        self.assertEqual(detail["jobs"], [{"who": "researcher-2", "state": "stopped", "restarted": False}])
+        self.assertEqual(chats.read_events(chat)[-1]["outcome"], "stopped")
+        with self.assertRaisesRegex(agents.AgentError, "moved on"):
+            agents.stop_job(chat, "researcher-2")
+        for alias in ("researcher", "researcher-3"):
+            self.end(self.turn(alias), f"{alias} is done", False)
+        self.settle()
+        # Nobody works, and the master is not woken before the user decides.
+        self.assertEqual(self.open, [])
+        self.assertIsNone(agents.chat_detail(chat)["chat"]["working"])
+        agents.resume_job(chat, "researcher-2")
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("researcher-2"))
+        self.assertIn("Part 2", prompt)
+        self.assertIn("already done", prompt)
+        self.end(old, "Late", False)
+        self.end(self.turn("researcher-2"), "Second half", False)
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("master"))
+        for part in ("researcher is done", "researcher-3 is done", "Second half", "All 3"):
+            self.assertIn(part, prompt)
+        self.assertNotIn("Late", prompt)
+
+    def test_a_task_can_be_given_away_or_left_out(self) -> None:
+        agents.create_agent("implementer", "claude", "implementer")
+        agents.create_agent("planner", "claude", "planner")
+        chat = self.begin(self.THREE)
+        self.end(self.turn("researcher"), "Got this far", True)
+        with self.assertRaisesRegex(agents.AgentError, "same time"):
+            agents.give_job(chat, "researcher", "implementer")
+        with self.assertRaisesRegex(agents.AgentError, "already has"):
+            agents.give_job(chat, "researcher", "researcher")
+        self.assertEqual(agents.give_job(chat, "researcher", "planner"), "planner")
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("planner"))
+        for part in ("Part 1", "Got this far", "half changed"):
+            self.assertIn(part, prompt)
+        agents.stop_job(chat, "researcher-3")
+        self.end(self.turn("planner"), "Finished it", False)
+        self.end(self.turn("researcher-2"), "Fine", False)
+        with self.assertRaises(agents.AgentError):
+            agents.skip_job(chat, "researcher-2")
+        agents.skip_job(chat, "researcher-3")
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("master"))
+        for part in ("after researcher did not finish it", "Finished it", "go on without this result", "Part 3"):
+            self.assertIn(part, prompt)
+        self.assertEqual([event["text"] for event in chats.read_events(chat) if event["kind"] == "note"], ["You gave researcher's task to planner.", "The team goes on without researcher-3."])
+
+    def test_a_message_reaches_the_master_when_everyone_left_is_stopped(self) -> None:
+        chat = self.begin("HANDOFF researcher\nTASK: Look around")
+        agents.stop_job(chat, "researcher")
+        agents.send_chat(chat, "Forget that")
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("master"))
+        self.assertIn("Forget that", prompt)
+        self.assertIn("Look around", prompt)
+        with self.assertRaises(agents.AgentError):
+            agents.resume_job(chat, "researcher")
+
+    def test_a_restart_keeps_the_request_and_starts_nobody(self) -> None:
+        chat = self.begin(self.THREE)
+        self.end(self.turn("researcher"), "Done before", False)
+        agents.stop_job(chat, "researcher-2")
+        self.open.clear()
+        before = len(self.turns)
+        for _ in range(2):  # and once more
+            agents.resume_loop()
+        self.settle()
+        self.assertEqual(len(self.turns), before)
+        detail = agents.chat_detail(chat)["chat"]
+        self.assertEqual([(item["who"], item["restarted"]) for item in detail["jobs"]], [("researcher-2", False), ("researcher-3", True)])
+        self.assertEqual(detail["last_outcome"], "interrupted")
+        for alias in ("researcher-2", "researcher-3"):
+            agents.resume_job(chat, alias)
+            self.settle()
+            self.end(self.turn(alias), f"{alias} later", False)
+        prompt = self.last()[1]
+        for part in ("Done before", "researcher-2 later", "researcher-3 later"):
+            self.assertIn(part, prompt)
+
+    def test_a_process_left_from_before_a_restart_is_ended_and_no_other(self) -> None:
+        chat = self.begin("HANDOFF researcher\nTASK: Look")
+        name = f"researcher-c{chat}"
+        for made, ended in (("someone else", False), (None, True)):
+            group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **group)
+            try:
+                real = agents.process_made(proc.pid)
+                self.assertTrue(real)
+                self.assertEqual(real, agents.process_made(proc.pid))
+                agents.write_state(name, {**agents.read_state(name), "status": "busy", "pid": proc.pid, "pid_made": made or real})
+                agents.resume_loop()
+                if ended:
+                    proc.wait(timeout=10)
+                    self.assertIsNone(agents.process_made(proc.pid))
+                else:
+                    time.sleep(0.5)
+                    self.assertIsNone(proc.poll())
+            finally:
+                proc.kill()
+                proc.wait()
+
+    def test_the_card_can_name_the_files_an_agent_edited(self) -> None:
+        chat = self.begin("HANDOFF researcher\nTASK: Look")
+        name = f"researcher-c{chat}"
+        inside = agents.require_agent(name)["cwd"] / "src" / "a b.ts"
+        for line in ("YOU: before", "tool: Edit: old.py", "YOU: Look", "tool: Read: seen.py", f"tool: Write: {inside}", "tool: Edit: one.py, two.py", "tool: Edit: one.py"):
+            agents.append_log(name, f"[10:20:30] {line}")
+        self.end(self.turn("researcher"), "", True)
+        self.assertEqual(next(event for event in chats.read_events(chat) if event["kind"] == "result")["files"], [os.path.join("src", "a b.ts"), "one.py", "two.py"])
+
     def test_random_steps_lose_nothing_and_never_hang(self) -> None:
         self.guard, self.open = threading.Lock(), []
         agents.create_agent("tester", "claude", "tester")
@@ -106,12 +258,19 @@ class JobTests(unittest.TestCase):
             for _ in range(dice.choice([1, 1, 2, 3])):  # Several things can happen at the same moment.
                 count += 1
                 what = dice.random()
-                if what < 0.70 and self.open:
+                jobs = (agents.chat_loop(chat) or {}).get("jobs") or {}
+                if what < 0.30 and jobs:
+                    alias = agents.require_agent(dice.choice(list(jobs)))["alias"]
+                    actions.append(dice.choice([
+                        (self.may_be_late, (agents.stop_job, chat, alias)), (self.may_be_late, (agents.resume_job, chat, alias)), (self.may_be_late, (agents.skip_job, chat, alias)),
+                        (self.may_be_late, (agents.give_job, chat, alias, dice.choice(["researcher", "tester", "implementer"]))),
+                    ]))
+                elif what < 0.75 and self.open:
                     turn = self.open.pop(dice.randrange(len(self.open)))
                     actions.append((self.end, (turn, *answer(turn, count))))
                 elif what < 0.92:
                     actions.append((agents.send_chat, (chat, f"say-{count}.")))
-                elif what < 0.97:
+                elif what < 0.95:
                     actions.append((agents.stop_chat, (chat,)))
                 elif not actions:
                     self.open.clear()  # The processes' output went to the old server.
@@ -126,14 +285,17 @@ class JobTests(unittest.TestCase):
             loop = agents.chat_loop(chat)
             if loop:
                 waiting = agents.waiting_names(loop)
-                self.assertTrue(waiting, f"nobody works on the request: {loop}")
+                stopped = [job for job in (loop["jobs"] or {}).values() if job["state"] == "stopped"]
+                self.assertTrue(waiting or stopped, f"nobody works on the request: {loop}")
                 for name in waiting:
                     self.assertTrue(any(who == name and agents.is_current(name, run) for who, run in self.open), f"{name} never started: {loop}")
 
         events = chats.read_events(chat)
         told = "\n".join(prompt for name, prompt in self.turns if name.startswith("master"))
+        # A failed result also counts when it was handed to whoever tried again.
+        handed = "\n".join(prompt for name, prompt in self.turns if not name.startswith("master"))
         stops = [event["n"] for event in events if event["kind"] == "stopped"]
-        results = [re.search(r"found-\d+\.", event["text"])[0] for event in events if event["kind"] == "result"]
+        results = [re.search(r"found-\d+\.", event["text"])[0] for event in events if event["kind"] == "result" and event["outcome"] in {"finished", "failed"}]
         self.assertEqual(len(results), len(set(results)))
         open_now = agents.chat_loop(chat)
         for event in events:
@@ -143,7 +305,7 @@ class JobTests(unittest.TestCase):
             seen = told.count(mark[0])
             if event["kind"] == "user":
                 self.assertLessEqual(seen, 1, mark[0])
-            if not seen and "STATUS: fix_" not in event["text"]:  # A fix cycle passes results on without the master.
+            if not seen and mark[0] not in handed:  # A fix cycle passes results on without the master.
                 self.assertTrue(open_now or any(n > event["n"] for n in stops), f"{mark[0]} was lost")
 
     def test_a_message_as_the_master_answers_is_not_lost(self) -> None:

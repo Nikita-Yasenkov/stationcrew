@@ -55,7 +55,7 @@ export function grip({ vertical, label, key, normal, limits, apply }) {
   return { node, place };
 }
 
-export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
+export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onGive }) {
   let id = "", project = "", layout = { wide: false, panes: [] }, context = null, views = new Map();
   const away = new Map();   // the tabs a tool button put away, for each chat and tool
   const node = el("section", { class: "work", "aria-label": t("app.work") });
@@ -196,7 +196,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
   /* drawing */
   function viewOf(tab) {
     const kind = kindOf(tab), rest = restOf(tab);
-    if (!views.has(tab)) views.set(tab, kind === "run" ? runView(rest) : kind === "web" ? webView() : kind === "term" ? terminalView(rest, { onNew: addTerminal, onGone: loadTerminals }) : kind === "file" ? (rest ? fileView(rest, { onOpen: onFile }) : filesView({ onOpen: onFile })) : crewView({ onOpen: (who) => open(`run:${who}`), onStop }));
+    if (!views.has(tab)) views.set(tab, kind === "run" ? runView(rest) : kind === "web" ? webView() : kind === "term" ? terminalView(rest, { onNew: addTerminal, onGone: loadTerminals }) : kind === "file" ? (rest ? fileView(rest, { onOpen: onFile }) : filesView({ onOpen: onFile })) : crewView({ onOpen: (who) => open(`run:${who}`), onStop, onAct, onGive }));
     return views.get(tab);
   }
   function drop(tab) { views.get(tab)?.end?.(); views.delete(tab); }

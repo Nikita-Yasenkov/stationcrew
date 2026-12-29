@@ -104,6 +104,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         use_home(self, Path(tmp.name) / "home")
         self.sent: list[tuple[str | None, str]] = []
         self.started_with: dict[str, Any] = {}
+        self.jobs: dict[str, list[dict[str, Any]]] = {}
+        self.acted: list[tuple[str, ...]] = []
         self.send_error = ""
         self.available = True
         self.signed: list[str] = []
@@ -128,7 +130,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             # The page must never start a real provider from a test.
             mock.patch.object(agents, "send_chat", side_effect=self.send),
             mock.patch.object(agents, "stop_chat", side_effect=lambda number: self.working.pop(number, None)),
-            mock.patch.object(agents, "chat_status", side_effect=lambda item, loops: {**item, "working": self.working.get(item["id"])}),
+            mock.patch.object(agents, "chat_status", side_effect=lambda item, loops: {**item, "working": self.working.get(item["id"]), "jobs": self.jobs.get(item["id"], [])}),
             # Skills, servers and agent files are read from the user's folder, and servers are saved there.
             mock.patch.object(Path, "home", return_value=Path(tmp.name).resolve() / "user"),
             mock.patch.object(mcps, "_cli", side_effect=self.cli),
@@ -599,6 +601,17 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.js("document.querySelector('.times').previousElementSibling.innerText.includes('All good')"))
         wide = "[...document.querySelectorAll('.times > *')].map(e => Number(e.style.flexGrow))"
         self.assertEqual(await self.js(wide), [10, 60, 10, 30, 5])
+        # An agent that was stopped and went on starts later in the bar. The wait is nobody's time.
+        self.write("5", [
+            ("user", "you", "Go", at(0)), ("handoff", "tester", "Test", {**at(10), "batch": 2}), ("handoff", "reviewer", "Review", {**at(10), "batch": 2}),
+            ("result", "tester", "tester was stopped.", {**at(20), "outcome": "stopped"}), ("handoff", "tester", "Test", {**at(40), "again": True}),
+            ("result", "reviewer", "Fine", {**at(50), "outcome": "finished"}), ("result", "tester", "tester was stopped.", {**at(60), "outcome": "stopped"}),
+            ("handoff", "tester", "Test", {**at(90), "again": True}), ("result", "tester", "Fine", {**at(95), "outcome": "finished"}), ("reply", "master", "Ok", at(100)),
+        ])
+        await self.open("5")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.tl')].map(e => [...e.children].map(c => Number(c.style.flexGrow)))"), [[10, 40], [40, 10], [30, 20]])
+        self.assertEqual(await self.js("[...document.querySelectorAll('.times > .tp')].map(e => e.innerText.replace(/\\s+/g, ' '))"), ["Master 0:10", "Tester 0:05", "Master 0:05"])
+        await self.open("3")
         # While it runs, the bar grows.
         with chats.LOCK:
             chats.append_event("3", "user", "you", "More")
@@ -744,7 +757,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js(chip)
         await self.menu("Stop")
         await self.until("document.querySelector('.toast')?.innerText.includes('Stopped 2 agents')")
-        self.assertEqual(await self.js("[...document.querySelectorAll('.toast button')].map(e => e.getAttribute('aria-label') || e.innerText)"), ["Dismiss"])
+        self.assertEqual(await self.js("[...document.querySelectorAll('.toast button')].map(e => e.getAttribute('aria-label') || e.innerText)"), ["Resume", "Dismiss"])
         # It stays while it is used, and leaves by itself afterwards.
         await self.js("document.querySelector('.toast button').focus()")
         await asyncio.sleep(8.5)
@@ -794,6 +807,89 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.member("1", "tester", "YOU: First test", *[f"tool: Bash: step {n}" for n in range(60)], "NAME: Good", "DONE", "YOU: Second **test**", "tool: Bash: npm test")
         self.member("1", "implementer", "YOU: Write it", "ERROR: no disk")
         await self.open("1")
+
+    def act(self, action: str) -> Any:
+        """Stands in for what the server does with one agent."""
+        def done(number: str, alias: str, *more: str) -> str | None:
+            if self.send_error:
+                raise agents.AgentError(self.send_error)
+            self.acted.append((action, number, alias, *more))
+            with chats.LOCK:
+                now = self.working.get(number)
+                left = [item for item in (now or {}).get("all", []) if item["who"] != alias]
+                self.jobs[number] = [job for job in self.jobs.get(number, []) if job["who"] != alias]
+                if action == "stop":
+                    chats.append_event(number, "result", alias, f"{alias} was stopped.", outcome="stopped", files=["src/a.ts"])
+                    self.jobs[number].append({"who": alias, "state": "stopped", "restarted": False})
+                elif action in {"resume", "give"}:
+                    who = more[0] if more else alias
+                    chats.append_event(number, "handoff", who, "Second test", again=True)
+                    left.append({"who": who, "since": datetime.now(timezone.utc).isoformat(), "note": ""})
+                self.working[number] = {**left[0], "queued": False, "all": left} if left else None
+            return more[0] if more else None
+        return done
+
+    def agents_can(self) -> None:
+        for name in ("stop", "resume", "give", "skip"):
+            patch = mock.patch.object(agents, f"{name}_job", side_effect=self.act(name))
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    async def test_stopping_one_agent_and_going_on(self) -> None:
+        self.agents_can()
+        self.write("1", [("user", "you", "Go"), ("handoff", "tester", "Second test", {"batch": 2}), ("handoff", "researcher", "Look", {"batch": 2})])
+        self.member("1", "tester")
+        self.member("1", "researcher")
+        await self.open("1")
+        toast = "document.querySelector('.toast')?.innerText || ''"
+        await self.js("document.querySelector('.runs [aria-label=\"Stop Tester\"]').click()")
+        await self.until(f"({toast}).includes('Stopped Tester') && document.querySelector('.card.halt')")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.runs .st')].map(e => e.getAttribute('aria-label'))"), ["Stopped", "Working"])
+        card = await self.js("document.querySelector('.card.halt').innerText")
+        for part in ("Stopped: Tester", "Second test", "src/a.ts", "Resume", "Give to another agent", "Go on without it"):
+            self.assertIn(part, card)
+        self.assertEqual(await self.js("document.activeElement.tagName"), "TEXTAREA")
+        await self.js("[...document.querySelectorAll('.toast button')].find(e => e.innerText === 'Resume').click()")
+        await self.until("!document.querySelector('.card.halt') && document.querySelectorAll('.runs li').length === 3")
+        # The same from the crew, and then to another agent.
+        await self.js("document.querySelector('[aria-label=Crew]').click()")
+        await self.until("document.querySelector('.li [aria-label=\"Stop Tester\"]')")
+        await self.js("document.querySelector('.li [aria-label=\"Stop Tester\"]').click()")
+        await self.until("document.querySelector('.li [aria-label=\"Resume: Tester\"]:not([hidden])')")
+        self.assertFalse(await self.js("document.documentElement.scrollWidth > innerWidth"))
+        await self.js("document.querySelector('.li [aria-label=\"More for Tester\"]').click()")
+        await self.until("document.querySelector('[role=menu]')")
+        items = await self.js("[...document.querySelectorAll('[role=menu] button')].map(e => e.innerText.trim())")
+        self.assertEqual(items[:2], ["Go on without it", "Open full run"])
+        self.assertIn("Implementer", items)
+        self.assertNotIn("Tester", items)
+        self.assertNotIn("Master", items)
+        # The researcher is still working, and the implementer may only work alone.
+        self.assertEqual(await self.js("[...document.querySelectorAll('[role=menu] button:disabled')].map(e => e.innerText.trim())"), ["Implementer"])
+        await self.menu("Planner")
+        await self.until("[...document.querySelectorAll('.runs li')].at(-1).innerText.includes('Planner')")
+        self.assertEqual(self.acted, [("stop", "1", "tester"), ("resume", "1", "tester"), ("stop", "1", "tester"), ("give", "1", "tester", "planner")])
+
+    async def test_a_request_that_a_restart_cut_off(self) -> None:
+        self.agents_can()
+        with chats.LOCK:
+            self.write("3", [("user", "you", "Go"), ("handoff", "tester", "Check"), ("result", "tester", "stationcrew restarted while tester was working.", {"outcome": "interrupted"})])
+            self.jobs["3"] = [{"who": "tester", "state": "stopped", "restarted": True}]
+        await self.until("document.querySelector('.att').innerText.trim() === '2'")
+        row = "document.querySelector('.cr a[href=\"#/chat/3\"]')"
+        self.assertEqual(await self.js(f"[{row}.querySelector('.st').getAttribute('aria-label'), {row}.querySelector('.now').innerText]"), ["Stopped", "Stopped: Tester"])
+        await self.js("document.querySelector('.att').click()")
+        await self.until("document.querySelector('.needs .card.halt')")
+        self.assertIn("stationcrew restarted while Tester was working", await self.js("document.querySelector('.needs .card.halt').innerText"))
+        # What can't be done says why, and the buttons work again.
+        self.send_error = "tester has moved on already."
+        await self.js("document.querySelector('.needs .card.halt .pri').click()")
+        await self.until("document.querySelector('.notice, [role=alert]:not(.sr)')?.innerText.includes('moved on') || document.body.innerText.includes('moved on already')")
+        self.assertFalse(await self.js("document.querySelector('.needs .card.halt .pri').disabled"))
+        self.send_error = ""
+        await self.js("document.querySelector('.needs .card.halt .pri').click()")
+        await self.until("document.querySelector('.att').innerText.trim() === '1'")
+        self.assertEqual(self.acted, [("resume", "3", "tester")])
 
     async def test_the_crew_and_a_full_run(self) -> None:
         await self.three_agents()

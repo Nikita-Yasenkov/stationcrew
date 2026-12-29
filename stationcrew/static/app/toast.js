@@ -9,14 +9,14 @@ let after = () => {};
 // Where the focus goes when a message with the focus leaves.
 export const toastFocus = (move) => { after = move; };
 
-export function toast(text, undo) {
+export function toast(text, undo, label = "toast.undo") {
   let left = TIME, since = 0, timer = 0;
   const end = () => { clearTimeout(timer); const inside = node.contains(document.activeElement); node.remove(); if (inside) after(); };
   const stop = () => { if (timer) { clearTimeout(timer); timer = 0; left -= Date.now() - since; } };
   const go = () => { if (!timer && node.isConnected && !node.matches(":hover, :focus-within")) { since = Date.now(); timer = setTimeout(end, Math.max(left, 1000)); } };
   const node = el("div", { class: "toast", onpointerenter: stop, onpointerleave: go, onfocusin: stop, onfocusout: () => setTimeout(go) },
     el("span", { class: "grow" }, text),
-    undo ? el("button", { type: "button", class: "tb", onclick: () => { end(); undo(); } }, t("toast.undo")) : null,
+    undo ? el("button", { type: "button", class: "tb", onclick: () => { end(); undo(); } }, t(label)) : null,
     iconButton("x", t("toast.dismiss"), end));
   node.end = end;
   box.append(node);

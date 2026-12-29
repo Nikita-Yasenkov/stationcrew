@@ -1,7 +1,7 @@
 // The messages of one chat. Every message and agent run keeps its element; only what changed is touched.
-import { t, el, icon, setText, setAttr, arrange, clock, agentName, plain } from "./util.js";
+import { t, el, icon, iconButton, setText, setAttr, arrange, clock, agentName, plain } from "./util.js";
 import { markdown } from "./markdown.js";
-import { questionCard, failureCard } from "./cards.js";
+import { questionCard, failureCard, jobCard } from "./cards.js";
 import { showStatus, endOf, asking } from "./status.js";
 import { turnsOf, worthShowing, timeBar } from "./times.js";
 
@@ -22,7 +22,7 @@ export function itemsOf(events, chat) {
     if (e.kind === "result") {
       const run = open.find((item) => item.who === e.who);
       if (run) {
-        Object.assign(run, { end: endOf("result", e.outcome, e.text), until: e.at, report: e.text });
+        Object.assign(run, { end: endOf("result", e.outcome, e.text), until: e.at, report: e.text, files: e.files });
         open.splice(open.indexOf(run), 1);
         if (run.end === "fail") failed = run.who;
         continue;
@@ -41,7 +41,14 @@ export function itemsOf(events, chat) {
   const last = items.findLast((item) => item.type !== "note");
   if (last?.type === "ask" && asking(chat)) last.waiting = true;
   // Work that had begun goes on from where it was. Otherwise the request itself is sent again.
+  if (last?.end === "stop" && last.type === "stopped" && !chat.working && request) last.resume = true;
   if (last?.end === "fail" && !chat.working && request) Object.assign(last, { retry: begun ? t("fail.retry") : request, failed });
+  // Agents that stopped or failed, while the request still waits for them or for the others.
+  const runs = items.flatMap((item) => item.runs || []);
+  for (const job of chat.jobs || []) {
+    const run = runs.findLast((item) => item.who === job.who);
+    if (run && run.end !== "run") items.push({ key: `job-${run.key}`, type: "job", ...job, text: run.report, files: run.files, task: plain(run.task.split("\n")[0]) });
+  }
   // The master works between runs, and has no saved event until it answers.
   if (chat.working && !open.length) items.push({ key: "live", type: "runs", runs: [{ key: "live-run", who: "master", task: "", at: chat.working.since, end: "run" }] });
   // How many tasks ago each run was, to find it in the agent's log.
@@ -51,12 +58,15 @@ export function itemsOf(events, chat) {
   return items;
 }
 
-function makeRun(onOpenRun) {
+function makeRun({ onOpenRun, onAct }) {
   const status = el("span", { class: "st", role: "img" }), name = el("b"), task = el("span", { class: "mute grow el" }), time = el("span", { class: "num" });
   let run = null;
   const button = el("button", { type: "button", class: "job", title: t("fail.open"), onclick: () => onOpenRun(run.who, run.back) }, status, name, task, time);
-  return Object.assign(el("li", {}, button), { draw(next) {
+  const stop = iconButton("circle-stop", "", () => onAct(run.who, "stop"));
+  return Object.assign(el("li", {}, button, stop), { draw(next) {
     run = next;
+    stop.hidden = run.end !== "run";
+    for (const name of ["aria-label", "title"]) setAttr(stop, name, t("crew.stop", { agent: agentName(run.who) }));
     showStatus(status, run.end);
     setText(name, agentName(run.who));
     setText(task, plain((run.task || "").split("\n")[0]) || t("st." + run.end));
@@ -64,23 +74,24 @@ function makeRun(onOpenRun) {
     setText(time, run.at && (run.until || run.end === "run") ? clock(run.at, run.until) : "");
   } });
 }
-function makeRuns(onOpenRun) {
+function makeRuns(actions) {
   const rows = new Map(), list = el("ul", { class: "runs" });
   return Object.assign(list, { draw(item) {
     arrange(list, item.runs.map((run) => {
-      if (!rows.has(run.key)) rows.set(run.key, makeRun(onOpenRun));
+      if (!rows.has(run.key)) rows.set(run.key, makeRun(actions));
       rows.get(run.key).draw(run);
       return rows.get(run.key);
     }));
   } });
 }
-function makeMessage(item, { onAnswer, onOpenRun }) {
+function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive }) {
   const who = (name) => el("span", { class: "sr" }, name + ": ");
   if (item.type === "user" && item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })));
   if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text);
+  if (item.type === "job") return jobCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "note") return el("p", { class: "mute" }, item.text);
   if (item.type === "stopped") {
-    if (item.end !== "fail") return el("p", { class: "said" }, icon("circle-stop"), el("span", {}, item.text));
+    if (item.end !== "fail") return el("p", { class: "said" }, icon("circle-stop"), el("span", {}, item.text), item.resume ? el("button", { type: "button", class: "tb small", onclick: () => onAnswer(t("job.goOn")) }, t("toast.resume")) : null);
     return failureCard({ text: item.text, onRetry: item.retry && (() => onAnswer(item.retry)), onOpen: () => onOpenRun(item.failed || "master") });
   }
   if (item.waiting) return questionCard({ who: item.who, text: item.question || item.text, options: item.options, onAnswer });
@@ -115,7 +126,7 @@ export function conversation(actions) {
       for (const item of events ? withTimes(events, chat) : []) {
         const same = item.type === "runs" ? "runs" : JSON.stringify(item);
         let part = nodes.get(item.key);
-        if (!part || part.same !== same) { part = item.type === "runs" ? makeRuns(actions.onOpenRun) : item.type === "time" ? timeBar(item.parts) : makeMessage(item, actions); part.same = same; }
+        if (!part || part.same !== same) { part = item.type === "runs" ? makeRuns(actions) : item.type === "time" ? timeBar(item.parts) : makeMessage(item, actions); part.same = same; }
         part.draw?.(item);
         next.set(item.key, part);
       }

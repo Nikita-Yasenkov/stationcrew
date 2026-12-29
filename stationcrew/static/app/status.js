@@ -22,11 +22,15 @@ export function endOf(kind, outcome, text = "") {
 
 // Questions in imported history were settled long ago.
 export const asking = (chat) => !chat.working && chat.last_kind === "ask" && chat.count > (chat.imported_count || 0);
+// A request whose agents are all stopped. After a restart that is news to the user, and they have to decide.
+export const held = (chat) => !chat.working && !!chat.jobs?.length;
+const cutOff = (chat) => held(chat) && chat.jobs.some((job) => job.restarted);
 // A failure stops counting once its chat was opened. A question counts until it is answered.
-export const needsYou = (chat) => !chat.archived && (asking(chat) || (chat.unread > 0 && chatStatus(chat) === "fail"));
+export const needsYou = (chat) => !chat.archived && (asking(chat) || cutOff(chat) || (chat.unread > 0 && chatStatus(chat) === "fail"));
 export function chatStatus(chat) {
   if (chat.working) return "run";
   if (asking(chat)) return "ask";
+  if (held(chat)) return "stop";
   if (chat.last_kind === "stopped") return endOf("stopped", chat.last_outcome, chat.last_text);
   return chat.unread ? "ok" : "idle";
 }

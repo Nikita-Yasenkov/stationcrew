@@ -19,7 +19,7 @@ import { openPalette } from "./palette.js";
 import { toast, toastFocus } from "./toast.js";
 import { loadEdits, sendEdits, watchDocs, unsaved } from "./docs.js";
 import { say, sayNow } from "./say.js";
-import { asking, needsYou, endOf } from "./status.js";
+import { asking, held, needsYou, endOf } from "./status.js";
 
 const $ = (id) => document.getElementById(id), root = document.documentElement;
 const wide = matchMedia("(min-width: 1000px)");
@@ -171,7 +171,7 @@ function palette() {
   openPalette([
     { icon: "plus", label: t("list.new"), run: newChat },
     { icon: "message-circle-question-mark", label: t("pal.next"), keys: keys("."), run: nextNeed },
-    ...(chat?.working ? [{ icon: "circle-stop", label: t("chat.stop"), keys: keys(".", true), run: () => stop(chat) }] : []),
+    ...(chat && busy(chat) ? [{ icon: "circle-stop", label: t("chat.stop"), keys: keys(".", true), run: () => stop(chat) }] : []),
     { icon: "panel-left", label: t("pal.list"), keys: keys("B"), run: () => foldList(!listShown()) },
     ...(chat ? Object.entries(TOOLS).map(([kind, [name, label]]) => ({ icon: name, label: t(label), keys: TOOL_KEYS[kind]?.() || "", run: () => openTool(kind) })) : []),
     ...(chat ? [{ icon: "plus", label: t("term.new"), run: async () => { if (talkReady() && await manage.close()) { side = "work"; work.addTerminal(); } } }] : []),
@@ -257,8 +257,8 @@ function chatMenu(chat, button, at) {
       const title = await ask({ title: t("list.renameTitle"), label: t("list.name"), value: chat.title, yes: t("list.rename") });
       if (title && title !== chat.title && await act("title", { title })()) toast(t("toast.renamed", { name: title }), act("title", { title: chat.title }));
     } },
-    { icon: "folder", label: t("project.move"), off: !!chat.working, run: () => moveMenu(chat, button, at) },
-    { icon: "circle-stop", label: t("list.stop"), off: !chat.working, run: () => stop(chat) },
+    { icon: "folder", label: t("project.move"), off: busy(chat), run: () => moveMenu(chat, button, at) },
+    { icon: "circle-stop", label: t("list.stop"), off: !busy(chat), run: () => stop(chat) },
     { icon: "box", label: t(chat.archived ? "list.unarchive" : "list.archive"), run: async () => {
       const was = chat.archived;
       if (await act("archive", { value: !was })()) toast(t(was ? "toast.unarchived" : "toast.archived", { name: chat.title }), act("archive", { value: was }));
@@ -298,11 +298,41 @@ async function answerHere(text) {
   if (sent) box.focus(true);
   return sent;
 }
+// A request also counts as running while it waits for the user to decide about a stopped agent.
+const busy = (chat) => !!chat.working || held(chat);
 async function stop(chat) {
-  const team = chat?.working?.all || [];
-  if (!chat?.working) return;
+  if (!chat || !busy(chat)) return;
+  const team = chat.working?.all || chat.jobs;
+  // Here a message to the master is what makes the team go on.
+  const resume = async () => { if (await run(async () => { await api(`chats/${chat.id}/send`, { message: t("job.goOn") }); await tick(true); }) && chat.id === openId()) log.toEnd(); };
   if (await run(async () => { await api(`chats/${chat.id}/stop`, {}); await tick(true); }))
-    toast(team.length > 1 ? t("toast.stoppedMany", { n: team.length }) : t("toast.stopped", { agent: agentName(chat.working.who) }));
+    toast(team.length > 1 ? t("toast.stoppedMany", { n: team.length }) : t("toast.stopped", { agent: agentName(team[0].who) }), resume, "toast.resume");
+}
+/* ---------- one agent of a request ---------- */
+async function act(who, action, chat = openChat(), body = {}) {
+  let got = null;
+  const done = await run(async () => {
+    try { got = await api(`chats/${chat.id}/agents/${encodeURIComponent(who)}/${action}`, body); } finally { await tick(true); }
+  });
+  if (done && action === "stop") toast(t("toast.stopped", { agent: agentName(who) }), () => act(who, "resume", chat), "toast.resume");
+  if (done && action === "give") say(t("job.given", { agent: agentName(who), other: agentName(got.to) }));
+  // The button that was pressed is gone now.
+  if (done && document.activeElement === document.body) box.focus(true);
+  return done;
+}
+async function giveMenu(who, button, all = false, chat = openChat()) {
+  let members = membersNow();
+  if (chat.id !== openId()) try { ({ members } = await api(`chats/${chat.id}`)); } catch { members = []; }
+  const job = chat.jobs?.find((item) => item.who === who), copies = new Set(members.filter((member) => member.copy_of).map((member) => member.alias));
+  const own = members.find((member) => member.alias === who)?.copy_of || who;
+  const team = [...new Set([...presets().filter((agent) => !agent.master).map((agent) => agent.name), ...members.map((member) => member.alias)])].filter((name) => !["master", who, own].includes(name) && !copies.has(name));
+  const others = !!chat.working || chat.jobs?.some((item) => item.who !== who && item.state === "stopped");
+  const alone = new Set(others ? presets().filter((agent) => agent.parallel === false).map((agent) => agent.name) : []);
+  openMenu(button, [
+    ...(all ? [...(job?.state === "stopped" ? [{ icon: "arrow-right", label: t("job.skip"), run: () => act(who, "skip", chat) }] : []), { icon: "scroll-text", label: t("fail.open"), run: () => openRun(who) }, "-"] : []),
+    { head: t("fail.give") },
+    ...(team.length ? team.map((name) => ({ icon: "bot", label: agentName(name), off: alone.has(name), title: alone.has(name) ? t("job.alone") : null, run: () => act(who, "give", chat, { to: name }) })) : [{ icon: "bot", label: t("crew.none"), off: true, run() {} }]),
+  ], t("fail.give"));
 }
 const membersNow = () => talkReady() ? talk.members : [];
 function getModel(who) {
@@ -324,7 +354,7 @@ function build() {
   const projectButton = el("button", { type: "button", class: "pick project", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => menuOpen() ? closeMenu() : projectMenu() }, icon("folder"), projectName, icon("chevron-down"));
   const settings = el("span", { class: "row settings", role: "group", "aria-label": t("app.manage") }, ...manageButtons());
   const chatButton = el("button", { type: "button", class: "pick", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => chatMenu(openChat(), chatButton) }, icon("message-square"), chatName, icon("chevron-down"));
-  needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true) });
+  needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true), onAct: act, onGive: giveMenu });
   const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette);
   const back = iconButton("message-square", t("top.back"), toChat, { "aria-pressed": "false" });
   const toolButtons = Object.entries(TOOLS).map(([kind, [name, label]]) => Object.assign(iconButton(name, t(label), () => toggleTool(kind), { "aria-pressed": "false" }), { kind }));
@@ -336,9 +366,9 @@ function build() {
   const start = startView({ onChoose: pickFolder, onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };
   down = downScreen({ onTry: () => tick(true) });
-  log = conversation({ onAnswer: answerHere, onOpenRun: openRun });
+  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu });
   docked = dock({ onAnswer: answerHere, onOpen: toChat });
-  work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onFile: (path) => work.openFile(path) });
+  work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onAct: act, onGive: giveMenu, onFile: (path) => work.openFile(path) });
   manage = manageArea({ onChange: () => {
     const left = !manage.area() && manage.node.contains(document.activeElement);
     if (!manage.area()) side = work.has() ? sideBefore : "chat";
@@ -384,7 +414,7 @@ function draw() {
   place();
   if (workShown() && !manage.area()) work.draw({ chat, talk, crew: crewOf(chat, talk, presets()) }); else work.rest();
   box.open(chat ? chat.id : "new");
-  box.draw(!!chat?.working);
+  box.draw(!!chat && busy(chat));
   const unread = chats.reduce((sum, item) => sum + (item.archived ? 0 : item.unread), 0);
   document.title = `${unread ? `(${unread}) ` : ""}${chat ? chat.title : t("list.new")} – stationcrew`;
   list.update(chats, chat?.id || "");
@@ -409,7 +439,7 @@ function announce() {
       const failed = (e.kind === "result" || e.kind === "stopped") && endOf(e.kind, e.outcome, e.text) === "fail";
       if (failed) sayNow(t("say.fail", { ...values, reason: plain(e.text) }));
       else if (e.kind === "ask") sayNow(t("say.ask", { ...values, question: plain(e.question || e.text) }));
-      else if (e.kind === "result") say(t("say.finished", values));
+      else if (e.kind === "result" && endOf(e.kind, e.outcome, e.text) === "ok") say(t("say.finished", values));
       else if (e.kind === "reply") say(t("say.reply", values) + (here ? `: ${plain(e.text)}` : ""));
     }
   }

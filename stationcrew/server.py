@@ -94,6 +94,10 @@ class ModelBody(BaseModel):
     effort: str = ""
 
 
+class GiveBody(BaseModel):
+    to: str = Field("", max_length=80)
+
+
 class FolderBody(BaseModel):
     path: str = Field(min_length=1, max_length=1000)
     pinned: bool = True
@@ -306,6 +310,16 @@ def post_chat_message(chat_id: str, body: SendBody) -> dict:
 @app.post("/api/chats/{chat_id}/stop")
 def post_chat_stop(chat_id: str) -> dict:
     agents.stop_chat(chat_id)
+    return {"ok": True}
+
+
+@app.post("/api/chats/{chat_id}/agents/{alias}/{action}")
+def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip"], body: GiveBody) -> dict:
+    """Decide about one agent of the running request."""
+    chats.get_chat(chat_id)
+    if action == "give":
+        return {"to": agents.give_job(chat_id, alias, body.to)}
+    {"stop": agents.stop_job, "resume": agents.resume_job, "skip": agents.skip_job}[action](chat_id, alias)
     return {"ok": True}
 
 

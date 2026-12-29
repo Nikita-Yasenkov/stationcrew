@@ -55,6 +55,7 @@ RUNTIMES = {provider.id for provider in PROVIDERS}
 # Claude Code uses the nearest lower level when a model lacks one. Codex lists its own per model.
 CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 OPTION_RE = re.compile(r"(?m)^[ \t]*(?:[-*][ \t]+)?[*_`]*OPTION:[*_`]*[ \t]*(\S.*)$")
+EDIT_RE = re.compile(r"(?m)^\[\d\d:\d\d:\d\d\] tool: (?:Edit|Write|MultiEdit|Delete): (.+)$")
 EFFORT_RE = re.compile(r"^[a-z]{1,20}$")
 PROMPT_LIMIT = 6000
 ORCHESTRATOR_PROTOCOL = (
@@ -414,6 +415,34 @@ def pid_alive(pid: int | None) -> bool:
         return True
     except OSError:
         return False
+
+
+def process_made(pid: int) -> str | None:
+    """When a process was started, to tell it from a later one with the same number. None if it is gone or unknown."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return None
+            try:
+                made, ended, *rest = (wintypes.FILETIME() for _ in range(4))
+                ok = kernel.GetProcessTimes(wintypes.HANDLE(handle), *(ctypes.byref(item) for item in (made, ended, *rest)))
+                gone = ended.dwLowDateTime or ended.dwHighDateTime
+                return f"{made.dwHighDateTime}:{made.dwLowDateTime}" if ok and not gone else None
+            finally:
+                kernel.CloseHandle(wintypes.HANDLE(handle))
+        stat = Path(f"/proc/{pid}/stat")
+        if stat.exists():
+            return stat.read_text().rsplit(")", 1)[1].split()[19]
+        done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        return done.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return None
 
 
 def refresh_liveness(name: str, state: dict[str, Any]) -> dict[str, Any]:
@@ -893,10 +922,12 @@ def run_turn(name: str, prompt: str) -> None:
         start_new_session=os.name != "nt",  # so that stopping it also stops what it started
     )
     PROCS[name] = proc
+    made = process_made(proc.pid)
     with lock_for(name):
         state = read_state(name)
         state["status"] = "busy"
         state["pid"] = proc.pid
+        state["pid_made"] = made
         state["busy_since"] = datetime.now(timezone.utc).isoformat()
         state["cwd"] = str(agent["cwd"])
         state["session_id"] = session_id
@@ -1613,8 +1644,8 @@ def find_loop(loop_id: str) -> dict[str, Any] | None:
 def waiting_names(loop: dict[str, Any]) -> list[str]:
     """Agents whose turn is running.
 
-    In a chat, "jobs" has one entry per agent the master gave work to: agent -> {task, run, state, result}.
-    A state is working, finished, failed or stopped. While the master itself works, "jobs" is None.
+    In a chat, "jobs" has one entry per agent the master gave work to: agent -> {task, shown, run, state, result}.
+    A state is working, finished, failed, stopped (waits for the user) or skipped. While the master itself works, "jobs" is None.
     """
     if loop.get("jobs") is not None:
         return [name for name, job in loop["jobs"].items() if job["state"] == "working"]
@@ -1835,6 +1866,8 @@ def interrupt_loop(message: str, loop_id: str | None = None) -> None:
     log_loop(loop.get("orchestrator"), f"INTERRUPT queued: {message}")
     if idle:
         apply_pending_interrupt(current_id)
+    else:
+        advance(current_id, "")  # when everyone left is stopped
 
 
 def pause_loop() -> None:
@@ -2071,7 +2104,7 @@ def start_handoffs(loop_id: str, chat_id: str, orchestrator: str, handoffs: list
 
 def start_jobs(loop_id: str, work: list[tuple[str, str, str]]) -> None:
     """Give each agent its task: (agent, what the chat shows, the full message)."""
-    jobs = {name: {"task": task, "run": new_run(), "state": "working", "result": None} for name, _, task in work}
+    jobs = {name: {"task": task, "shown": shown, "run": new_run(), "state": "working", "result": None} for name, shown, task in work}
     with LOOP_LOCK:
         loop = find_loop(loop_id)
         if not loop or not loop.get("active"):
@@ -2093,63 +2126,124 @@ def start_jobs(loop_id: str, work: list[tuple[str, str, str]]) -> None:
 
 
 def job_results(jobs: dict[str, dict[str, Any]]) -> str:
-    return "\n\n".join(f"RESULT from {require_agent(name)['alias']}:\n{job['result']}" for name, job in jobs.items())
+    """What the master reads about each agent."""
+    parts = []
+    for name, job in jobs.items():
+        text = job["result"]
+        if job["state"] in {"stopped", "skipped"}:
+            text = f"{text} It did not finish this task:\n{job['shown']}"
+            if job["state"] == "skipped":
+                text = f"The user wants to go on without this result. {text}"
+            if job.get("partial"):
+                text += f"\n\nThe last thing it wrote:\n{job['partial']}"
+        if job.get("from"):
+            text = f"(The user gave it this task after {job['from']} did not finish it.)\n{text}"
+        parts.append(f"RESULT from {require_agent(name)['alias']}:\n{text}")
+    return "\n\n".join(parts)
+
+
+def edited_files(name: str) -> list[str]:
+    """The files an agent edited in its last run, as far as its log shows. Commands it ran may have changed others."""
+    path = log_path(name)
+    if not path.exists():
+        return []
+    with path.open("rb") as fh:
+        fh.seek(max(0, fh.seek(0, 2) - 2_000_000))
+        text = fh.read().decode("utf-8", errors="replace")
+    last = text[text.rfind("] YOU: ") + 1 :]
+    folder, found = str(require_agent(name)["cwd"]), []
+    for match in EDIT_RE.finditer(last):
+        for file in match[1].strip().split(", "):
+            file = os.path.relpath(file, folder) if Path(file).is_absolute() and Path(file).is_relative_to(folder) else file
+            if file not in found and not file.endswith("…"):
+                found.append(file)
+    return found[:30]
+
+
+def record_job(loop: dict[str, Any], name: str, state: str, result: str, **more: Any) -> None:
+    """Save and post how an agent's run ended. The caller holds LOOP_LOCK."""
+    if state != "finished":
+        try:
+            more["files"] = edited_files(name)
+        except (OSError, ValueError):
+            pass  # a missing hint must not lose the result
+    loop["jobs"][name].update(state=state, result=result)
+    save_loop(loop)
+    chats.append_event(loop["chat"], "result", require_agent(name)["alias"], result, **{"outcome": state, **more})
+
+
+def hold_job(loop: dict[str, Any], name: str, *, restarted: bool = False) -> None:
+    """Stop waiting for an agent, but keep its task so that the user can decide. The caller holds LOOP_LOCK."""
+    label = require_agent(name)["alias"]
+    loop["jobs"][name].update(partial=(read_state(name).get("last_reply") or "").strip(), restarted=restarted)
+    text = f"stationcrew restarted while {label} was working." if restarted else f"{label} was stopped."
+    record_job(loop, name, "stopped", text, outcome="interrupted" if restarted else "stopped")
 
 
 def finish_job(
     loop_id: str, name: str, problem: str | None = None, *, run: str | None = None, force: bool = False, outcome: str = "failed"
 ) -> None:
     """Record and post one agent's result. When it was the last one, go on with the request."""
-    agent = require_agent(name)
-    label = agent["alias"]
+    label = require_agent(name)["alias"]
     with LOOP_LOCK:
         loop = find_loop(loop_id)
         job = (loop.get("jobs") or {}).get(name) if loop and loop.get("active") else None
         if not job or (run and job["run"] != run):
             return
-        if job["state"] == "working":
+        if job["state"] != "working":
+            if not force:
+                return
+        elif outcome == "stopped":
+            hold_job(loop, name)
+        else:
+            state = read_state(name)
+            reply, error = (state.get("last_reply") or "").strip(), (state.get("last_error") or "").strip()
+            result, outcome = reply or error or f"{label} finished with no reply", "finished"
             if problem:
-                result = f"{label} failed: {problem}"
-            else:
-                state = read_state(name)
-                reply, error = (state.get("last_reply") or "").strip(), (state.get("last_error") or "").strip()
-                result = reply or error or f"{label} finished with no reply"
-                outcome = "failed" if state.get("status") == "dead" else "finished"
-                if outcome == "failed":
-                    result = f"{label} failed: {error or 'unknown error'}\n\n{reply}".strip()
-            job.update(state=outcome, result=result)
-            save_loop(loop)
-            chats.append_event(loop["chat"], "result", label, result, outcome=outcome)
-        elif not force:
+                result, outcome = f"{label} failed: {problem}", "failed"
+            elif state.get("status") == "dead":
+                said = "" if reply == error else reply  # some providers give the error as their answer
+                result, outcome = f"{label} failed: {error or 'unknown error'}\n\n{said}".strip(), "failed"
+            record_job(loop, name, outcome, result)
+    advance(loop_id, name, force=force)
+
+
+def advance(loop_id: str, name: str, *, force: bool = False) -> None:
+    """Go on with the request once nobody works on it any more and no stopped agent waits for the user."""
+    with LOOP_LOCK:
+        loop = find_loop(loop_id)
+        if not loop or not loop.get("active") or not loop.get("jobs") or waiting_names(loop):
             return
-        if waiting_names(loop):
+        if not force and not loop.get("awaiting_reply"):
+            return  # another thread is already moving it on
+        interrupted = bool(loop.get("pending_user"))
+        # A message to the master is read at once, together with what is unfinished.
+        if not interrupted and any(job["state"] == "stopped" for job in loop["jobs"].values()):
             return
         # From here on only this thread moves the request forward.
         loop["awaiting_reply"] = False
-        interrupted = bool(loop.get("pending_user"))
         if not interrupted and loop.get("paused") and not force:
             loop.update(paused_continue=name, status="paused")
             save_loop(loop)
             return
         save_loop(loop)
     jobs, orchestrator = loop["jobs"], loop["orchestrator"]
-    if len(jobs) == 1:
+    (only, job), status = next(iter(jobs.items())), None
+    if len(jobs) == 1 and job["state"] in {"finished", "failed"}:
         status = team.parse_child_status(job["result"])
         if status:
-            team.append_timeline("status", name, f"STATUS: {status}")
+            team.append_timeline("status", only, f"STATUS: {status}")
     if interrupted:
         apply_pending_interrupt(loop_id)
         return
     try:
-        if len(jobs) == 1:
-            next_alias = team.next_cycle_target(label, status, chat_roster(loop["chat"]))
+        if status:
+            next_alias = team.next_cycle_target(require_agent(only)["alias"], status, chat_roster(loop["chat"]))
             if next_alias:
                 target = resolve_chat_target(loop["chat"], next_alias)
-                start_jobs(loop_id, [(target, *cycle_task(name, target, status, job["result"]))])
+                start_jobs(loop_id, [(target, *cycle_task(only, target, status, job["result"]))])
                 return
-            ending = ""
-        else:
-            ending = f"All {len(jobs)} agents are done. "
+        ending = "" if len(jobs) == 1 else f"All {len(jobs)} agents are done. "
         log_loop(orchestrator, f"RESULT from {', '.join(jobs)}")
         dispatch_loop_message(
             orchestrator,
@@ -2160,6 +2254,99 @@ def finish_job(
         stop_loop(str(exc), loop_id)
 
 
+# --- what the user can do with one agent of a request --------------------------
+
+
+def open_job(chat_id: str, alias: str, *states: str) -> tuple[dict[str, Any], str]:
+    """The request and the agent's full name, if its task is in one of these states. The caller holds LOOP_LOCK."""
+    loop, member = chat_loop(chat_id), chat_members(chat_id).get(alias)
+    job = (loop.get("jobs") or {}).get(member["name"]) if loop and member else None
+    if not job or job["state"] not in states or not loop.get("awaiting_reply"):
+        raise AgentError(f"{alias} has moved on already.")
+    return loop, member["name"]
+
+
+def stop_job(chat_id: str, alias: str) -> None:
+    """Stop one agent. The others go on, and the request waits until the user says what to do with its task."""
+    with LOOP_LOCK:
+        loop, name = open_job(chat_id, alias, "working")
+        hold_job(loop, name)
+    if agent_is_busy(name):
+        stop_agent(name)
+    advance(str(loop["id"]), name)
+
+
+def begin_again(loop: dict[str, Any], name: str, prompt: str) -> None:
+    job = loop["jobs"][name]
+    try:
+        send_message(name, prompt, source="loop", run=job["run"])
+    except Exception as exc:
+        finish_job(str(loop["id"]), name, f"could not start: {exc}", run=job["run"])
+
+
+def resume_job(chat_id: str, alias: str) -> None:
+    """Let a stopped or failed agent go on with its task."""
+    with LOOP_LOCK:
+        loop, name = open_job(chat_id, alias, "stopped", "failed")
+        job = loop["jobs"][name]
+        if waiting_names(loop) and not require_agent(name)["parallel"]:
+            raise AgentError(f"{alias} can't work at the same time as others. Wait until they are done.")
+        why = "You were stopped before you finished this task." if job["state"] == "stopped" else f"Your last run ended with a problem: {job['result']}"
+        job.update(state="working", run=new_run(), result=None, restarted=False, partial="")
+        save_loop(loop)
+        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True)
+    begin_again(loop, name, f"{why}\n\nCheck what is already done, then go on with it. The task:\n{job['task']}")
+
+
+def give_job(chat_id: str, alias: str, to: str) -> str:
+    """Give a stopped or failed agent's task to another one. Returns who got it."""
+    with LOOP_LOCK:
+        loop, name = open_job(chat_id, alias, "stopped", "failed")
+        old = loop["jobs"][name]
+        wanted = find_chat_alias(chat_id, to)
+        if wanted == alias:
+            raise AgentError(f"{alias} already has this task. Pick another agent.")
+        others = [job for key, job in loop["jobs"].items() if key != name and job["state"] in {"working", "stopped"}]
+        if others and not chat_roster(chat_id)[wanted]["parallel"]:
+            raise AgentError(f"{wanted} can't work at the same time as others. Pick another agent, or wait until they are done.")
+        target = chat_copy(chat_id, wanted, list(loop["jobs"]))
+        if missing_keys_for_agent(target):
+            raise AgentError(setup_key_ask())
+        label = require_agent(target)["alias"]
+        new = {"task": old["task"], "shown": old["shown"], "run": new_run(), "state": "working", "result": None, "from": alias}
+        loop["jobs"] = {(target if key == name else key): (new if key == name else job) for key, job in loop["jobs"].items()}
+        save_loop(loop)
+        chats.append_event(chat_id, "note", "controller", f"You gave {alias}'s task to {label}.")
+        chats.append_event(chat_id, "handoff", label, old["shown"], again=True)
+    wrote = old.get("partial") or old["result"]
+    begin_again(
+        loop,
+        target,
+        f"You take over a task that {alias} did not finish. Files may be half changed, so check what is already done, then go on.\n\n"
+        f"The task:\n{old['task']}\n\nThe last thing from {alias}:\n{wrote}",
+    )
+    return label
+
+
+def skip_job(chat_id: str, alias: str) -> None:
+    """Go on without a stopped agent's result."""
+    with LOOP_LOCK:
+        loop, name = open_job(chat_id, alias, "stopped")
+        loop["jobs"][name]["state"] = "skipped"
+        save_loop(loop)
+        chats.append_event(chat_id, "note", "controller", f"The team goes on without {alias}.")
+    advance(str(loop["id"]), name)
+
+
+def end_leftover(name: str, state: dict[str, Any]) -> None:
+    """End a provider's process that outlived the server which started it. Its output can't be read any more."""
+    pid = state.get("pid")
+    # Another program may have got the same number since, so the start time must match too.
+    if pid and state.get("pid_made") and process_made(pid) == state["pid_made"]:
+        append_log(name, f"[{now_iso()}] KILLED pid={pid}")
+        end_process(pid)
+
+
 def resume_loop() -> None:
     for loop in active_loops():
         waiting = loop.get("waiting_on")
@@ -2168,8 +2355,16 @@ def resume_loop() -> None:
             # The turn's output went to the previous controller process and cannot be picked up again.
             for member in chat_members(loop["chat"]).values():
                 state = read_state(member["name"])
+                end_leftover(member["name"], state)
                 state.update(status="stopped", pid=None, busy_since=None)
                 write_state(member["name"], state)
+            if working := waiting_names(loop) if loop.get("jobs") else []:
+                with LOOP_LOCK:
+                    for name in working:
+                        hold_job(loop, name, restarted=True)
+                continue
+            if any(job["state"] == "stopped" for job in (loop.get("jobs") or {}).values()):
+                continue  # still waits for the user
             stop_loop("The controller restarted during this turn. Send a message to carry on.", loop_id, "interrupted")
             continue
         if not waiting:
@@ -2645,14 +2840,24 @@ def chat_status(chat: dict[str, Any], loops: list[dict[str, Any]]) -> dict[str, 
     loop = next((item for item in loops if item.get("chat") == chat["id"]), None)
     working = None
     if loop:
-        everyone = []
+        everyone, waits = [], []
+        jobs = loop.get("jobs") or {}
+        # Stopped and failed agents, as long as the user can still decide about them.
+        if loop.get("awaiting_reply"):
+            waits = [
+                {"who": require_agent(name)["alias"], "state": job["state"], "restarted": bool(job.get("restarted"))}
+                for name, job in jobs.items()
+                if job["state"] in {"stopped", "failed"}
+            ]
+            if jobs and not waiting_names(loop):
+                return {**chat, "working": None, "jobs": waits}
         for name in waiting_names(loop) or [loop["orchestrator"]]:
             agent = require_agent(name)
             state = read_state(name)
             note = "" if is_orchestrator(agent) else (state.get("last_reply") or "")[-600:]
             everyone.append({"who": agent["alias"], "since": state.get("busy_since"), "note": note})
         working = {**everyone[0], "queued": bool(loop.get("pending_user")), "all": everyone}
-    return {**chat, "working": working}
+    return {**chat, "working": working, "jobs": waits if loop else []}
 
 
 def list_chats() -> list[dict[str, Any]]:

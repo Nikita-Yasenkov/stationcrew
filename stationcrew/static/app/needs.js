@@ -1,10 +1,10 @@
 // The button that counts the chats waiting for the user, and the list it opens. Questions can be answered there.
 import { t, el, icon, setText, setAttr, arrange, keys } from "./util.js";
 import { openPanel, closeMenu } from "./menu.js";
-import { questionCard, failureCard } from "./cards.js";
-import { asking, needsYou } from "./status.js";
+import { questionCard, failureCard, jobCard } from "./cards.js";
+import { asking, held, needsYou } from "./status.js";
 
-export function needsButton({ onAnswer, onDone }) {
+export function needsButton({ onAnswer, onDone, onAct, onGive }) {
   const count = el("span"), quiet = icon("bell"), loud = icon("message-circle-question-mark");
   const button = el("button", { type: "button", class: "att", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: open }, quiet, count);
   const none = el("p", { class: "mute" }, t("say.none"));
@@ -12,7 +12,7 @@ export function needsButton({ onAnswer, onDone }) {
 
   function cardFor(chat) {
     const ask = asking(chat), text = ask ? chat.question?.text || chat.last_text : chat.last_text;
-    const key = `${chat.id} ${chat.count} ${chat.title}`;
+    const key = `${chat.id} ${chat.count} ${chat.title} ${chat.jobs?.length || 0}`;
     if (!cards.has(key)) cards.set(key, ask
       ? questionCard({ who: chat.last_who, text, options: chat.question?.options, chat, onAnswer: async (answer) => {
         if (!await onAnswer(chat, answer)) return false;
@@ -20,6 +20,11 @@ export function needsButton({ onAnswer, onDone }) {
         if (next) next.focus(); else { closeMenu(false); onDone(); }
         return true;
       } })
+      : held(chat) ? jobCard({ ...chat.jobs[0], text: "", chat, onAct: async (who, action) => {
+        if (!await onAct(who, action, chat)) return false;
+        if (panel?.isConnected && !waiting.length) { closeMenu(false); onDone(); }
+        return true;
+      }, onGive: (who, button) => onGive(who, button, false, chat) })
       : failureCard({ text, chat }));
     return cards.get(key);
   }

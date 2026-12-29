@@ -39,6 +39,27 @@ export function questionCard({ who, text, options = [], chat, onAnswer }) {
   return card;
 }
 
+// An agent that stopped or failed while its request is still open. The user decides what happens with its task.
+export function jobCard({ who, state, restarted, text, files, task, chat, onAct, onGive, onOpen }) {
+  const agent = agentName(who), failed = state === "failed";
+  const title = t(failed ? "fail.title" : restarted ? "job.restarted" : "job.stopped", { agent });
+  const act = (action) => async () => {
+    const buttons = [...row.querySelectorAll("button")];
+    for (const button of buttons) button.disabled = true;
+    if (!await onAct(who, action)) for (const button of buttons) button.disabled = false;
+  };
+  const give = el("button", { type: "button", class: "tb", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => onGive(who, give) }, t("fail.give"));
+  const row = el("div", { class: "row wrap" },
+    el("button", { type: "button", class: "tb pri", onclick: act("resume") }, t(failed ? "fail.retry" : "toast.resume")), give,
+    failed ? null : el("button", { type: "button", class: "tb", onclick: act("skip") }, t("job.skip")),
+    onOpen ? iconButton("scroll-text", t("fail.open"), onOpen, { class: "ib box" }) : null);
+  return el("section", { class: `card ${failed ? "fail" : "halt"}`, "aria-label": title + (chat ? `: ${chat.title}` : "") },
+    el("h3", {}, icon(failed ? "triangle-alert" : "circle-stop"), title),
+    chat ? el("a", { class: "where", href: `#/chat/${encodeURIComponent(chat.id)}` }, chat.title) : null,
+    failed ? markdown(text.replace(/^[a-z][a-z0-9_-]* failed: /, "")) : task ? el("p", { class: "mute" }, task) : null,
+    files ? el("p", { class: "mute" }, files.length ? t("job.files", { files: files.join(", ") }) : t("job.noFiles")) : null, row);
+}
+
 export function failureCard({ text, chat, onRetry, onOpen }) {
   return el("section", { class: "card fail", "aria-label": t("chat.failed") + (chat ? `: ${chat.title}` : "") },
     el("h3", {}, icon("triangle-alert"), t("chat.failed")),

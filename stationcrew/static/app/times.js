@@ -8,21 +8,24 @@ const seconds = (from, to) => Math.max(0, (new Date(to) - new Date(from)) / 1000
 export function turnsOf(events, working) {
   const turns = new Map();
   let parts = null, who = "", at = "", group = null;
-  const close = (to) => { if (!group && seconds(at, to) >= 1) parts.push({ who, from: at, to }); at = to; };
+  // Once an agent is stopped, the time until it goes on is nobody's.
+  const after = (e) => ["stopped", "interrupted"].includes(e.outcome) ? "" : "master";
+  const close = (to) => { if (who && !group && seconds(at, to) >= 1) parts.push({ who, from: at, to }); at = to; };
   const endGroup = (to, lost) => { for (const lane of group.lanes) if (!lane.to) Object.assign(lane, { to, lost }); group.to = to; group = null; };
   for (const e of events) {
     // A message sent while agents work doesn't start a new turn.
     if (e.kind === "user") { if (!parts) { parts = []; who = "master"; at = e.at; group = null; } }
     else if (!parts || e.kind === "note") continue;
+    else if (e.kind === "handoff" && e.again && group) { group.size++; group.lanes.push({ who: e.who, from: e.at, to: null }); }
     else if (e.kind === "handoff" && e.batch) {
       if (!group) { close(e.at); parts.push(group = { lanes: [], size: e.batch, from: e.at, to: null }); }
       group.lanes.push({ who: e.who, from: e.at, to: null });
     } else if (e.kind === "result" && group) {
       const lane = group.lanes.find((item) => item.who === e.who && !item.to);
-      if (lane) lane.to = e.at;
-      if (group.lanes.length === group.size && group.lanes.every((item) => item.to)) { endGroup(e.at, false); who = "master"; at = e.at; }
+      if (lane) Object.assign(lane, { to: e.at, lost: e.outcome === "interrupted" });
+      if (group.lanes.length === group.size && group.lanes.every((item) => item.to)) { endGroup(e.at, false); who = after(e); at = e.at; }
     } else if (e.kind === "handoff") { close(e.at); who = e.who; }
-    else if (e.kind === "result") { close(e.at); who = "master"; }
+    else if (e.kind === "result") { close(e.at); if (e.outcome === "interrupted" && parts.length) parts.at(-1).lost = true; who = after(e); }
     else {
       // When stationcrew was closed in the middle of a turn, nobody knows when the work really ended.
       const lost = e.kind === "stopped" && /controller restarted/i.test(e.text);
@@ -48,7 +51,9 @@ export function timeBar(parts) {
   // After an agent that finished early comes the time it waited for the others.
   function lane(item, group) {
     const rest = item.to && !item.lost && (!group.to || seconds(item.to, group.to) >= 1) ? grow(el("i"), { from: item.to, to: group.to }) : null;
-    return el("div", { class: "tl" }, part(item), rest);
+    // An agent that went on after a stop, or took over a task, began later than the others.
+    const before = seconds(group.from, item.from) >= 1 ? grow(el("i"), { from: group.from, to: item.from }) : null;
+    return el("div", { class: "tl" }, before, part(item), rest);
   }
   const all = parts.flatMap((item) => item.lanes || [item]);
   const node = el("div", { class: "times", role: "img", "aria-label": `${t("time.bar")}: ${all.map((item) => `${agentName(item.who)} ${item.to ? time(item) : t("st.run")}`).join(", ")}` },
