@@ -28,6 +28,7 @@ from stationcrew import chats  # noqa: E402
 from stationcrew import paths  # noqa: E402
 from stationcrew import security  # noqa: E402
 from stationcrew import server  # noqa: E402
+from stationcrew import views  # noqa: E402
 from tests.test_browser import has_browser  # noqa: E402
 
 APP = ROOT / "stationcrew" / "static" / "app"
@@ -309,16 +310,15 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.js(labels), [["Finished", "Implementer"], ["Failed", "Tester"], ["Working", "Tester"]])
         self.assertEqual(await self.js("document.querySelectorAll('.runs').length"), 2)
         self.assertIn("Add CSV <b>export</b>", await self.js("document.querySelector('.me').textContent"))
-        await self.js("window.first = document.querySelector('.job'); first.click()")
-        self.assertEqual(await self.js("first.nextSibling.querySelector('strong').innerText"), "Written")
-        # The run ends in place, and an opened report stays open.
+        await self.js("window.first = document.querySelector('.job')")
+        # The run ends in place.
         with chats.LOCK:
             chats.append_event("1", "result", "tester", "All good", outcome="finished")
             chats.append_event("1", "stopped", "master", "It broke", outcome="failed")
             self.working.pop("1")
         await self.until("document.querySelector('.card.fail')")
         self.assertEqual((await self.js(labels))[2], ["Finished", "Tester"])
-        self.assertTrue(await self.js("document.querySelector('.job') === first && !first.nextSibling.hidden"))
+        self.assertTrue(await self.js("document.querySelector('.job') === first"))
         await self.until("document.querySelector('.ch .st').getAttribute('aria-label') === 'Failed'")
         await self.open("2")
         self.assertIn("Master asks", await self.js("document.querySelector('.log .card h3').innerText"))
@@ -579,6 +579,132 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.activeElement.getAttribute('aria-current') === 'page'")
         await self.browser.press(self.tab, "Shift+F6")
         await self.until("document.activeElement.tagName === 'TEXTAREA'")
+
+    def member(self, number: str, alias: str, *lines: str) -> str:
+        """Add an agent to a chat, with these lines in its log. NAME stands for its own name."""
+        name = f"{alias}-c{number}"
+        if alias not in agents.chat_members(number):
+            agents.add_chat_member(number, alias, "claude", role=alias)
+        for line in lines:
+            agents.append_log(name, f"[10:20:30] {line.replace('NAME', name)}")
+        return name
+
+    async def three_agents(self) -> None:
+        self.write("1", [("user", "you", "Go"), ("handoff", "tester", "First test"), ("result", "tester", "Good", {"outcome": "finished"}), ("handoff", "implementer", "Write it"),
+                         ("result", "implementer", "implementer failed: no disk", {"outcome": "failed"}), ("handoff", "tester", "Second test")])
+        self.member("1", "tester", "YOU: First test", *[f"tool: Bash: step {n}" for n in range(60)], "NAME: Good", "DONE", "YOU: Second **test**", "tool: Bash: npm test")
+        self.member("1", "implementer", "YOU: Write it", "ERROR: no disk")
+        await self.open("1")
+
+    async def test_the_crew_and_a_full_run(self) -> None:
+        await self.three_agents()
+        await self.js("document.querySelector('[aria-label=Crew]').click()")
+        await self.until("document.querySelectorAll('.work .li').length > 3")
+        rows = await self.js("[...document.querySelectorAll('.work .li')].map(e => [e.querySelector('.st').getAttribute('aria-label'), e.querySelector('b').innerText, e.querySelector('.open span').innerText])")
+        self.assertEqual(rows[:2], [["Failed", "Implementer", "implementer failed: no disk"], ["Working", "Tester", "Second test"]])
+        self.assertEqual({row[0] for row in rows[2:]}, {"Idle"})
+        self.assertIn("Master", [row[1] for row in rows])
+        await self.js("[...document.querySelectorAll('.fc')].find(e => e.getAttribute('aria-label') === 'Failed: 1').click()")
+        self.assertEqual(await self.js("document.querySelectorAll('.work .li').length"), 1)
+        await self.js("document.querySelector('.fc').click()")
+        # A run opens as a tab, at the task that was pressed.
+        await self.js("document.querySelector('.job').click()")
+        await self.until("document.querySelectorAll('.steps .told').length === 2")
+        top = "document.querySelectorAll('.steps .told')[%d].getBoundingClientRect().top - document.querySelector('.steps').getBoundingClientRect().top"
+        self.assertTrue(await self.js(f"0 <= {top % 0} && {top % 0} < 40"))
+        await self.js("[...document.querySelectorAll('.job')].at(-1).click()")
+        await self.until("(e => e.scrollHeight - e.scrollTop - e.clientHeight < 5)(document.querySelector('.steps'))")
+        self.assertEqual(await self.js("document.querySelectorAll('.work [role=tab]').length"), 2, "the same run opened twice")
+        self.assertEqual(await self.js("document.querySelectorAll('.steps strong').length"), 1)
+        # New steps are added below, and the old ones stay the same elements.
+        await self.js("window.kept = document.querySelector('.steps .told')")
+        self.member("1", "tester", "NAME: Nearly <b>there</b>", "tool: Bash: npm run last")
+        await self.until("document.querySelector('.steps').innerText.includes('npm run last')")
+        self.assertTrue(await self.js("kept === document.querySelector('.steps .told') && document.querySelector('.steps').innerText.includes('Nearly <b>there</b>')"))
+        self.assertTrue(await self.js("(e => e.scrollHeight - e.scrollTop - e.clientHeight < 5)(document.querySelector('.steps'))"))
+        # A chat from before there were logs still shows its messages.
+        self.write("3", [("user", "you", "Hi"), ("handoff", "planner", "Plan it"), ("result", "planner", "The plan"), ("reply", "master", "Ok")])
+        await self.open("3")
+        await self.js("document.querySelector('.job').click()")
+        await self.until("document.querySelector('.steps')?.innerText.includes('Plan it') && document.querySelector('.steps').innerText.includes('The plan')")
+
+    async def test_panes_come_back_after_a_restart(self) -> None:
+        await self.size(1440)
+        await self.three_agents()
+        tabs = "[...document.querySelectorAll('.pane')].filter(e => e.offsetParent).map(e => [...e.querySelectorAll('[role=tab]')].map(b => b.innerText + (b.getAttribute('aria-selected') === 'true' ? '*' : '')))"
+        await self.js("document.querySelector('[aria-label=Crew]').click()")
+        await self.js("document.querySelectorAll('.job')[1].click()")
+        await self.js("document.querySelectorAll('.job')[0].click()")
+        self.assertEqual(await self.js(tabs), [["Crew", "Implementer", "Tester*"]])
+        await self.until("document.activeElement.innerText === 'Tester'")
+        await self.browser.press(self.tab, "ArrowLeft")
+        await self.until("document.activeElement.innerText === 'Implementer'")
+        await self.js("document.querySelector('[aria-label=\"Move tab to a lower pane\"]').click()")
+        self.assertEqual(await self.js(tabs), [["Crew", "Tester*"], ["Implementer*"]])
+        # The sizes change with the arrow keys, within limits.
+        width = "document.querySelector('.chat').offsetWidth"
+        self.assertEqual(await self.js(width), 440)
+        await self.js("document.querySelector('.grip.v').focus()")
+        await self.browser.press(self.tab, "ArrowRight")
+        self.assertEqual(await self.js(f"[{width}, document.activeElement.getAttribute('aria-valuenow')]"), [460, "460"])
+        await self.js("document.querySelector('.grip.h').focus()")
+        await self.browser.press(self.tab, "ArrowUp")
+        self.assertEqual(await self.js("document.querySelector('.pane.two').offsetHeight"), 290)
+        await self.type("")
+        await self.js("document.querySelector('textarea').focus()")
+        await self.type("Not sent")
+        end = time.monotonic() + 5
+        while views.load().get("1", {}).get("draft") != "Not sent" and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        # A browser that knows nothing gets all of it from the server, without the tab of an agent that is gone.
+        saved = views.load()["1"]
+        self.assertEqual(saved["layout"], {"wide": False, "panes": [{"tabs": ["crew", "run:tester"], "on": 1}, {"tabs": ["run:implementer"], "on": 0}]})
+        saved["layout"]["panes"][0]["tabs"].append("run:gone")
+        views.save("1", **saved)
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.cdp.send("Storage.clearDataForOrigin", {"origin": self.address.rsplit("/", 1)[0], "storageTypes": "local_storage"}, self.tab.page.session)
+        await self.browser.navigate(self.tab, f"{self.address}#/chat/1")
+        await self.until("document.querySelectorAll('.work [role=tab]').length === 3")
+        self.assertEqual(await self.js(tabs), [["Crew", "Tester*"], ["Implementer*"]])
+        self.assertEqual(await self.js("document.querySelector('textarea').value"), "Not sent")
+        # Closing a pane can be undone. Closing the last tab gives the chat the full width again.
+        await self.js("[...document.querySelectorAll('.pane.two .acts button')].at(-1).click()")
+        await self.menu("Close pane")
+        await self.until("document.querySelector('.toast')")
+        self.assertEqual(await self.js(tabs), [["Crew", "Tester*"]])
+        await self.js("[...document.querySelectorAll('.toast button')].find(e => e.innerText === 'Undo').click()")
+        self.assertEqual(await self.js(tabs), [["Crew", "Tester*"], ["Implementer*"]])
+        for _ in range(3):
+            await self.browser.press(self.tab, "Delete")
+        await self.until("!document.querySelector('.work').offsetParent && document.activeElement.tagName === 'TEXTAREA'")
+
+    async def test_full_width_and_narrow_windows(self) -> None:
+        await self.size(1440)
+        await self.open("2")
+        await self.js("document.querySelector('[aria-label=Crew]').click()")
+        await self.js("document.querySelector('[aria-label=\"Full width, chat below\"]').click()")
+        # The open question is answered from the chat below the work.
+        await self.until("document.querySelector('.docked .card') && !document.querySelector('.log').offsetParent")
+        self.assertTrue(await self.js("document.querySelector('.work').getBoundingClientRect().bottom <= document.querySelector('.chat').getBoundingClientRect().top + 1"))
+        await self.js("document.querySelector('.docked .card button').click()")
+        await self.type("Yes")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('.docked .last')?.innerText.includes('Master is working')")
+        self.assertEqual(self.sent, [("2", "Yes")])
+        await self.js("document.querySelector('.last').click()")
+        await self.until("document.querySelector('.log').offsetParent && document.querySelector('.work').offsetParent")
+        shown = "getComputedStyle(document.querySelector('.chats')).display !== 'none'"
+        for width, both, beside in ((1440, True, True), (1100, True, False), (800, False, False), (390, False, False)):
+            await self.size(width)
+            await self.until(f"({shown}) === {str(beside).lower()} && !!document.querySelector('.work').offsetParent === {str(both).lower()}")
+            self.assertTrue(await self.js("!!document.querySelector('.log').offsetParent && document.documentElement.scrollWidth <= innerWidth"), width)
+        # One at a time: the tool buttons switch.
+        await self.js("document.querySelector('[aria-label=Crew]').click()")
+        await self.until("document.querySelector('.work').offsetParent && document.querySelector('.docked .last').offsetParent")
+        self.assertTrue(await self.js("document.documentElement.scrollWidth <= innerWidth"))
+        self.assertTrue(await self.js("document.querySelector('.ib.go').getBoundingClientRect().right <= document.querySelector('.comp form').getBoundingClientRect().right"))
+        await self.js("document.querySelector('.tooling button').click()")
+        await self.until("!document.querySelector('.work').offsetParent && document.querySelector('.log').offsetParent")
 
 
 if __name__ == "__main__":

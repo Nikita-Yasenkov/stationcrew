@@ -7,10 +7,10 @@ import { showStatus, endOf, asking } from "./status.js";
 // Turns the saved events into what is shown: messages, and one group of runs for agents that worked together.
 export function itemsOf(events, chat) {
   const items = [];
-  let group = null, open = [], request = null, begun = false, before = null;
+  let group = null, open = [], request = null, begun = false, failed = "", before = null;
   const endAll = (end, at) => { for (const run of open) Object.assign(run, { end, until: at }); open = []; };
   for (const e of events) {
-    if (e.kind === "user") { request = e.text; begun = false; } else if (e.kind === "handoff" || e.kind === "result") begun = true;
+    if (e.kind === "user") { request = e.text; begun = false; failed = ""; } else if (e.kind === "handoff" || e.kind === "result") begun = true;
     if (e.kind === "handoff") {
       if (!group) items.push(group = { key: `runs-${e.n}`, type: "runs", runs: [] });
       const run = { key: `run-${e.n}`, who: e.who, task: e.text, at: e.at, end: "run" };
@@ -23,6 +23,7 @@ export function itemsOf(events, chat) {
       if (run) {
         Object.assign(run, { end: endOf("result", e.outcome, e.text), until: e.at, report: e.text });
         open.splice(open.indexOf(run), 1);
+        if (run.end === "fail") failed = run.who;
         continue;
       }
     }
@@ -39,55 +40,47 @@ export function itemsOf(events, chat) {
   const last = items.findLast((item) => item.type !== "note");
   if (last?.type === "ask" && asking(chat)) last.waiting = true;
   // Work that had begun goes on from where it was. Otherwise the request itself is sent again.
-  if (last?.end === "fail" && !chat.working && request) last.retry = begun ? t("fail.retry") : request;
+  if (last?.end === "fail" && !chat.working && request) Object.assign(last, { retry: begun ? t("fail.retry") : request, failed });
   // The master works between runs, and has no saved event until it answers.
   if (chat.working && !open.length) items.push({ key: "live", type: "runs", runs: [{ key: "live-run", who: "master", task: "", at: chat.working.since, end: "run" }] });
+  // How many tasks ago each run was, to find it in the agent's log.
+  const tasks = {};
+  for (const item of [...items].reverse()) if (item.type === "runs") for (const run of [...item.runs].reverse()) run.back = tasks[run.who] = (tasks[run.who] || 0) + 1;
   if (chat.working?.queued) items.push({ key: "queued", type: "note", text: t("chat.queued") });
   return items;
 }
 
-function makeRun(key) {
+function makeRun(onOpenRun) {
   const status = el("span", { class: "st", role: "img" }), name = el("b"), task = el("span", { class: "mute grow el" }), time = el("span", { class: "num" });
-  const more = el("div", { class: "report", id: `${key}-more`, hidden: true });
-  let run = null, drawn = "";
-  const button = el("button", { type: "button", class: "job", "aria-expanded": "false", "aria-controls": more.id, onclick: () => { more.hidden = !more.hidden; setAttr(button, "aria-expanded", !more.hidden); fill(); } }, status, name, task, time);
-  const row = el("li", {}, button, more);
-  function fill() {
-    if (more.hidden || drawn === (run.report ?? "")+run.task) return;
-    drawn = (run.report ?? "") + run.task;
-    more.replaceChildren(
-      ...(run.task ? [el("h3", {}, t("chat.task")), markdown(run.task)] : []),
-      ...(run.report ? [el("h3", {}, t("chat.report", { agent: agentName(run.who) })), markdown(run.report)] : []));
-  }
-  return Object.assign(row, { draw(next) {
+  let run = null;
+  const button = el("button", { type: "button", class: "job", title: t("fail.open"), onclick: () => onOpenRun(run.who, run.back) }, status, name, task, time);
+  return Object.assign(el("li", {}, button), { draw(next) {
     run = next;
     showStatus(status, run.end);
     setText(name, agentName(run.who));
     setText(task, plain((run.task || "").split("\n")[0]) || t("st." + run.end));
     if (run.end === "run" && run.at) time.dataset.since = run.at; else delete time.dataset.since;
     setText(time, run.at && (run.until || run.end === "run") ? clock(run.at, run.until) : "");
-    button.disabled = !run.task && !run.report;
-    fill();
   } });
 }
-function makeRuns() {
+function makeRuns(onOpenRun) {
   const rows = new Map(), list = el("ul", { class: "runs" });
   return Object.assign(list, { draw(item) {
     arrange(list, item.runs.map((run) => {
-      if (!rows.has(run.key)) rows.set(run.key, makeRun(run.key));
+      if (!rows.has(run.key)) rows.set(run.key, makeRun(onOpenRun));
       rows.get(run.key).draw(run);
       return rows.get(run.key);
     }));
   } });
 }
-function makeMessage(item, { onAnswer }) {
+function makeMessage(item, { onAnswer, onOpenRun }) {
   const who = (name) => el("span", { class: "sr" }, name + ": ");
   if (item.type === "user" && item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })));
   if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text);
   if (item.type === "note") return el("p", { class: "mute" }, item.text);
   if (item.type === "stopped") {
     if (item.end !== "fail") return el("p", { class: "said" }, icon("circle-stop"), el("span", {}, item.text));
-    return failureCard({ text: item.text, onRetry: item.retry && (() => onAnswer(item.retry)) });
+    return failureCard({ text: item.text, onRetry: item.retry && (() => onAnswer(item.retry)), onOpen: () => onOpenRun(item.failed || "master") });
   }
   if (item.waiting) return questionCard({ who: item.who, text: item.question || item.text, options: item.options, onAnswer });
   return el("div", { class: "ai" }, item.who === "master" ? who(agentName(item.who)) : el("b", {}, agentName(item.who)), markdown(item.text));
@@ -112,7 +105,7 @@ export function conversation(actions) {
       for (const item of events ? itemsOf(events, chat) : []) {
         const same = item.type === "runs" ? "runs" : JSON.stringify(item);
         let part = nodes.get(item.key);
-        if (!part || part.same !== same) { part = item.type === "runs" ? makeRuns() : makeMessage(item, actions); part.same = same; }
+        if (!part || part.same !== same) { part = item.type === "runs" ? makeRuns(actions.onOpenRun) : makeMessage(item, actions); part.same = same; }
         if (item.type === "runs") part.draw(item);
         next.set(item.key, part);
       }

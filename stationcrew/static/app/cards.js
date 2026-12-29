@@ -39,11 +39,11 @@ export function questionCard({ who, text, options = [], chat, onAnswer }) {
   return card;
 }
 
-export function failureCard({ text, chat, onRetry }) {
+export function failureCard({ text, chat, onRetry, onOpen }) {
   return el("section", { class: "card fail", "aria-label": t("chat.failed") + (chat ? `: ${chat.title}` : "") },
     el("h3", {}, icon("triangle-alert"), t("chat.failed")),
     chat ? el("b", {}, chat.title) : null,
     markdown(text),
-    onRetry ? el("div", { class: "row wrap" }, el("button", { type: "button", class: "tb pri", onclick: async (e) => { const button = e.currentTarget; button.disabled = true; if (!await onRetry()) button.disabled = false; } }, t("fail.retry"))) : null,
+    onRetry ? el("div", { class: "row wrap" }, el("button", { type: "button", class: "tb pri", onclick: async (e) => { const button = e.currentTarget; button.disabled = true; if (!await onRetry()) button.disabled = false; } }, t("fail.retry")), iconButton("scroll-text", t("fail.open"), onOpen, { class: "ib box" })) : null,
     chat ? el("div", { class: "row wrap" }, el("a", { class: "tb", href: `#/chat/${encodeURIComponent(chat.id)}` }, t("dock.open"))) : null);
 }

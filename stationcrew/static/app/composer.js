@@ -1,5 +1,6 @@
 // The message box: drafts per chat, the / list, model choice, stop and send. It is built once and never redrawn.
-import { t, el, icon, iconButton, api, load, save, keys, setAttr } from "./util.js";
+import { t, el, icon, iconButton, api, keys, setAttr } from "./util.js";
+import { draftOf, setDraft } from "./views.js";
 import { modelButton, anyReady } from "./models.js";
 
 export function composer({ onSend, onStop, getModel, setModel }) {
@@ -14,13 +15,11 @@ export function composer({ onSend, onStop, getModel, setModel }) {
     if (!word()) box.setRangeText(/(^|\s)$/.test(box.value.slice(0, box.selectionStart)) ? "/" : " /", box.selectionStart, box.selectionEnd, "end");
     box.focus();
     changed();
-  });
+  }, { class: "ib opt" });
   const model = modelButton(getModel, async (choice) => { await setModel(choice); loadSkills(); });
   const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, box, el("div", { class: "row tools" }, slash, model.button, el("span", { class: "grow" }), stop, send));
   const node = el("div", { class: "comp" }, list, form);
 
-  const drafts = () => load("drafts") || {};
-  function keep(name, text) { const all = drafts(); if (text) all[name] = text; else delete all[name]; save("drafts", all); }
   function grow() { box.style.height = "auto"; box.style.height = Math.min(160, box.scrollHeight) + "px"; box.style.overflowY = box.scrollHeight > 160 ? "auto" : "hidden"; }
   function ready() { send.disabled = sending || !box.value.trim() || box.disabled; }
 
@@ -46,7 +45,7 @@ export function composer({ onSend, onStop, getModel, setModel }) {
     box.setRangeText(`/${name} `, end - found[2].length - 1, end, "end");
     changed();
   }
-  function changed() { keep(key, box.value); grow(); ready(); drawList(); }
+  function changed() { setDraft(key, box.value); grow(); ready(); drawList(); }
 
   async function submit() {
     const text = box.value.trim(), from = key;
@@ -57,8 +56,8 @@ export function composer({ onSend, onStop, getModel, setModel }) {
     sending = false;
     if (sent) {
       // Keep anything typed while it was being sent.
-      const now = from === key ? box.value : drafts()[from] || "", rest = now.trim() === text ? "" : now;
-      keep(from, rest);
+      const now = from === key ? box.value : draftOf(from), rest = now.trim() === text ? "" : now;
+      setDraft(from, rest);
       if (from === key) { box.value = rest; grow(); }
     }
     ready();
@@ -84,12 +83,11 @@ export function composer({ onSend, onStop, getModel, setModel }) {
     open(name) {
       if (name === key) return;
       key = name;
-      box.value = drafts()[name] || "";
+      box.value = draftOf(name);
       hidden = true;
       grow(); ready(); drawList(); model.draw();
     },
     seed(text) { box.value = text; box.focus(); changed(); },
-    forget(name) { keep(name, ""); },
     draw(working) {
       const none = anyReady() === false;
       if (busy !== working) { busy = working; stop.hidden = !working; }

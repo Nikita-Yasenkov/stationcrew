@@ -46,9 +46,9 @@ export function arrange(parent, children) {
   if (focused !== document.activeElement && parent.contains(focused)) focused.focus({ preventScroll: true });
 }
 
-export async function api(path, body) {
+export async function api(path, body, options = {}) {
   const res = await fetch("/api/" + path, body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), ...options,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

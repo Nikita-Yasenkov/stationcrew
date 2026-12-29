@@ -6,13 +6,14 @@ const NAMES = { claude: "Claude Code", codex: "Codex", cursor: "Cursor" };
 const EFFORTS = { low: "agent.low", medium: "agent.medium", high: "agent.high", xhigh: "effort.xhigh", max: "effort.max" };
 const effortName = (level) => EFFORTS[level] ? t(EFFORTS[level]) : level[0].toUpperCase() + level.slice(1);
 const offers = {};   // provider -> what the server says it offers
-let master = null;
+let agents = [], master = null;
+export const presets = () => agents;
 
 // null until every provider has answered. A provider that couldn't be checked may still work.
 export const anyReady = () => Object.keys(NAMES).every((id) => offers[id]) ? Object.values(offers).some((offer) => offer.available) : null;
 export async function loadModels(changed) {
   await Promise.all([
-    api("presets").then((data) => { master = data.presets.find((agent) => agent.master) || null; }).catch(() => {}),
+    api("presets").then((data) => { agents = data.presets; master = data.presets.find((agent) => agent.master) || null; }).catch(() => {}),
     ...Object.keys(NAMES).map((id) => api(`models/${id}`).then((offer) => { offers[id] = offer; changed(); }).catch(() => {})),
   ]);
   changed();
@@ -31,7 +32,7 @@ function resolve(choice, own) {
 // get() returns {choice, own}; set(choice) saves it.
 export function modelButton(get, set) {
   const name = el("span", { class: "el" }), effort = el("span"), gauge = icon("gauge");
-  const button = el("button", { type: "button", class: "chip", "aria-haspopup": "dialog", "aria-expanded": "false", title: t("chat.model"), onclick: open }, icon("cpu"), name, gauge, effort, icon("chevron-down"));
+  const button = el("button", { type: "button", class: "chip opt", "aria-haspopup": "dialog", "aria-expanded": "false", title: t("chat.model"), onclick: open }, icon("cpu"), name, gauge, effort, icon("chevron-down"));
   const now = () => { const { choice, own } = get(); return resolve(choice, own || master); };
 
   function draw() {

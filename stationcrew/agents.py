@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import chats
+from . import views
 from . import commands
 from . import team
 from .paths import CONFIG_PATH, ROOT, STATE_DIR
@@ -736,6 +737,36 @@ def extract_text(value: Any) -> str:
     return ""
 
 
+def tool_line(tool: str, args: Any) -> str:
+    """One readable line for a tool an agent used, such as "Bash: npm test"."""
+    if tool.startswith("mcp__"):
+        tool = " ".join(part for part in tool.split("__")[1:] if part)
+    args = args if isinstance(args, dict) else {}
+    keys = ("command", "file_path", "path", "pattern", "globPattern", "query", "url", "skill", "description", "prompt")
+    detail = next((str(args[key]) for key in keys if args.get(key)), "")
+    detail = " ".join(detail.split())
+    return f"{tool}: {detail[:499]}…" if len(detail) > 500 else f"{tool}: {detail}" if detail else tool
+
+
+def tools_used(event: dict[str, Any]) -> list[str]:
+    """The tools in one Claude Code or Cursor event."""
+    if event.get("type") == "assistant":
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        blocks = content if isinstance(content, list) else []
+        return [tool_line(str(item.get("name") or "tool"), item.get("input")) for item in blocks if isinstance(item, dict) and item.get("type") == "tool_use"]
+    if event.get("subtype") == "completed":
+        return []  # Cursor reports each tool twice.
+    call = event.get("tool_call") or event.get("tool_name") or event.get("name") or "tool"
+    if not isinstance(call, dict):
+        return [str(call)]
+    kind = next((key for key in call if key.endswith("ToolCall")), None)
+    if not kind:
+        return [tool_line(str(call.get("name") or "tool"), call.get("args"))]
+    detail = call[kind] if isinstance(call[kind], dict) else {}
+    return [tool_line(kind.removesuffix("ToolCall").capitalize(), detail.get("args"))]
+
+
 def handle_event(name: str, runtime: str, event: dict[str, Any], state: dict[str, Any]) -> None:
     session_id = (
         event.get("session_id")
@@ -760,9 +791,15 @@ def handle_event(name: str, runtime: str, event: dict[str, Any], state: dict[str
                     state["last_reply"] = text
                     append_log(name, f"[{now_iso()}] {name}: {text}")
             elif item_type == "command_execution":
-                append_log(name, f"[{now_iso()}] tool: {item.get('command')}")
+                append_log(name, f"[{now_iso()}] tool: {tool_line('Shell', item)}")
             elif item_type == "file_change":
-                append_log(name, f"[{now_iso()}] file change")
+                paths = [str(change["path"]) for change in item.get("changes") or [] if isinstance(change, dict) and change.get("path")]
+                append_log(name, f"[{now_iso()}] tool: {tool_line('Edit', {'path': ', '.join(paths)})}")
+            elif item_type == "mcp_tool_call":
+                tool = " ".join(str(item[key]) for key in ("server", "tool") if item.get(key)) or "tool"
+                append_log(name, f"[{now_iso()}] tool: {tool_line(tool, item.get('arguments'))}")
+            elif item_type == "web_search":
+                append_log(name, f"[{now_iso()}] tool: {tool_line('Web search', item)}")
         elif etype in {"turn.failed", "error"}:
             err = extract_text(event.get("error") or event) or json.dumps(event)
             state["last_error"] = err
@@ -777,10 +814,12 @@ def handle_event(name: str, runtime: str, event: dict[str, Any], state: dict[str
         if text:
             state["last_reply"] = text
             append_log(name, f"[{now_iso()}] {name}: {text}")
+        for line in tools_used(event):
+            append_log(name, f"[{now_iso()}] tool: {line}")
         return
     if etype == "tool_call":
-        tool = event.get("tool_call") or event.get("tool_name") or event.get("name") or "tool"
-        append_log(name, f"[{now_iso()}] tool: {tool if isinstance(tool, str) else json.dumps(tool)[:200]}")
+        for line in tools_used(event):
+            append_log(name, f"[{now_iso()}] tool: {line}")
         return
     if etype == "result":
         text = event.get("result") or extract_text(event)
@@ -2516,6 +2555,7 @@ def delete_chat(chat_id: str) -> None:
         for path in (state_path(name), log_path(name), raw_path(name)):
             path.unlink(missing_ok=True)
     team.forget_agents(set(names))
+    views.forget(chat_id)
 
 
 def chat_status(chat: dict[str, Any], loops: list[dict[str, Any]]) -> dict[str, Any]:

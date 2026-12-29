@@ -6,6 +6,7 @@ import asyncio
 import mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -19,7 +20,9 @@ from . import chats
 from . import files
 from . import security
 from . import mcps
+from . import runs
 from . import skills
+from . import views
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -95,6 +98,21 @@ class CommandItem(BaseModel):
     usage: str = ""
     help: str = ""
     enabled: bool = True
+
+
+class PaneBody(BaseModel):
+    tabs: list[Annotated[str, Field(min_length=1, max_length=2000)]]
+    on: int = Field(0, ge=0)
+
+
+class LayoutBody(BaseModel):
+    wide: bool = False
+    panes: list[PaneBody] = Field([], max_length=2)
+
+
+class ViewBody(BaseModel):
+    layout: LayoutBody | None = None
+    draft: str | None = None
 
 
 class CommandsBody(BaseModel):
@@ -242,6 +260,23 @@ def get_models(runtime: str) -> dict:
 @app.get("/api/chats/{chat_id}")
 def get_chat(chat_id: str) -> dict:
     return agents.chat_detail(chat_id)
+
+
+@app.get("/api/chats/{chat_id}/runs/{alias}")
+def get_run(chat_id: str, alias: str, after: int = 0) -> dict:
+    chats.get_chat(chat_id)
+    return runs.read(chat_id, alias, after)
+
+
+@app.get("/api/views")
+def get_views() -> dict:
+    return {"views": views.load()}
+
+
+@app.post("/api/views/{chat_id}")
+def post_view(chat_id: str, body: ViewBody) -> dict:
+    views.save(chat_id, **body.model_dump(exclude_none=True))
+    return {"ok": True}
 
 
 @app.post("/api/chats/{chat_id}/send")

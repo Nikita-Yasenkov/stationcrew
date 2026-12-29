@@ -4,7 +4,11 @@ import { openMenu, closeMenu, menuOpen } from "./menu.js";
 import { chatList } from "./chat-list.js";
 import { conversation } from "./conversation.js";
 import { composer } from "./composer.js";
-import { loadModels } from "./models.js";
+import { loadModels, presets } from "./models.js";
+import { crewOf } from "./crew.js";
+import { dock } from "./dock.js";
+import { loadViews, sendViews, forgetView } from "./views.js";
+import { workArea, grip } from "./work.js";
 import { ask, sheet, dialogOpen } from "./dialog.js";
 import { needsButton } from "./needs.js";
 import { openPalette } from "./palette.js";
@@ -15,7 +19,7 @@ import { asking, needsYou, endOf } from "./status.js";
 const $ = (id) => document.getElementById(id), root = document.documentElement;
 const wide = matchMedia("(min-width: 1000px)");
 let chats = [], folder = null, loaded = false, floating = false;
-let bar, list, view, log, box, needs, wantCard = "";
+let bar, list, view, log, box, needs, work, docked, chatSize, wantCard = "", side = "chat";   // side: what a narrow window shows
 let talk = null, newModel = null;   // the open chat with its events; the model picked for the next new chat
 
 const openId = () => decodeURIComponent(location.hash.match(/^#\/chat\/([^/]+)$/)?.[1] || "");
@@ -41,7 +45,8 @@ async function run(work) {
 }
 
 /* ---------- folding the chat list ---------- */
-const listShown = () => wide.matches ? root.dataset.list === "open" : floating;
+const listFloats = () => root.dataset.float === "true";
+const listShown = () => !listFloats() ? root.dataset.list === "open" : floating;
 function drawList() {
   root.dataset.over = String(floating);
   $("veil").hidden = !floating;
@@ -50,12 +55,37 @@ function drawList() {
 }
 function foldList(show, focus = true) {
   const inside = $("chats").contains(document.activeElement);
-  if (wide.matches) { root.dataset.list = show ? "open" : "closed"; save("list", show); }
+  if (!listFloats()) { root.dataset.list = show ? "open" : "closed"; save("list", show); }
   else floating = show;
   drawList();
-  if (show && !wide.matches && focus) list.find.focus();
+  if (show && listFloats() && focus) list.find.focus();
   else if (!show && inside && focus) bar.fold.focus();
 }
+
+/* ---------- chat and work, side by side or one at a time ---------- */
+const talkReady = () => !!talk && talk.chat.id === openChat()?.id;
+const workShown = () => talkReady() && work.has() && (wide.matches || side === "work");
+const isDocked = () => workShown() && (!wide.matches || work.wide());
+function place() {
+  const shown = workShown(), float = String(!wide.matches || (shown && innerWidth < 1161));
+  if (root.dataset.float !== float) { root.dataset.float = float; floating = false; }
+  root.dataset.work = String(shown);
+  root.dataset.docked = String(isDocked());
+  chatSize.node.hidden = !shown || isDocked();
+  if (!chatSize.node.hidden) chatSize.place();
+  drawList();
+}
+function openRun(who, back) { side = "work"; work.openRun(who, back); }
+function toggleCrew() {
+  if (!openChat()) return;
+  if (workShown() && work.showing("crew")) { work.close("crew"); if (work.has()) box.focus(); } else { side = "work"; work.open("crew"); }
+}
+function toChat() {
+  side = "chat";
+  if (wide.matches && work.wide()) work.toggleWide(); else draw();
+  box.focus(true);
+}
+const tabExists = (tab) => tab === "crew" || (tab.startsWith("run:") && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
 
 /* ---------- menus ---------- */
 function themeMenu(button) {
@@ -84,6 +114,8 @@ function palette() {
     { icon: "message-circle-question-mark", label: t("pal.next"), keys: keys("."), run: nextNeed },
     ...(chat?.working ? [{ icon: "circle-stop", label: t("chat.stop"), keys: keys(".", true), run: () => stop(chat) }] : []),
     { icon: "panel-left", label: t("pal.list"), keys: keys("B"), run: () => foldList(!listShown()) },
+    ...(chat ? [{ icon: "activity", label: t("top.crew"), run: () => { side = "work"; work.open("crew"); } }] : []),
+    ...(chat && work.has() && wide.matches ? [{ icon: "maximize-2", label: t("pal.wide"), run: () => work.toggleWide() }] : []),
     ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? leaf(item.project) : "", run: go(item.id) })),
     ...folders.map((path) => ({ icon: "folder", label: t("app.newIn", { project: leaf(path) }), hint: path, run: () => run(() => useFolder(path)) })),
     { icon: "folder-open", label: t("project.open"), run: pickFolder },
@@ -139,7 +171,7 @@ function chatMenu(chat, button, at) {
     "-",
     { icon: "trash-2", label: t("list.delete"), bad: true, run: async () => {
       const yes = await ask({ title: t("var.deleteTitle", { name: chat.title }), body: t("list.deleteBody"), yes: t("list.delete"), bad: true });
-      if (yes !== null && await act("delete", {})()) { box.forget(chat.id); toast(t("toast.deleted", { name: chat.title })); }
+      if (yes !== null && await act("delete", {})()) { forgetView(chat.id); toast(t("toast.deleted", { name: chat.title })); }
     } },
   ], t("list.more", { chat: chat.title }), at);
 }
@@ -196,18 +228,27 @@ function build() {
   const chatButton = el("button", { type: "button", class: "pick", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => chatMenu(openChat(), chatButton) }, icon("message-square"), chatName, icon("chevron-down"));
   needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true) });
   const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette);
-  bar = { chat: chatButton, fold, project: projectButton, projectName, chatName };
-  $("top").append(fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, search, settings);
+  const back = iconButton("message-square", t("top.back"), toChat, { "aria-pressed": "false" });
+  const crewButton = iconButton("activity", t("top.crew"), toggleCrew, { "aria-pressed": "false" });
+  const tools = el("div", { class: "row tooling", role: "group", "aria-label": t("app.tools") }, back, crewButton);
+  bar = { back, crew: crewButton, tools, chat: chatButton, fold, project: projectButton, projectName, chatName };
+  $("top").append(fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, search, settings, tools);
   list = chatList($("chats"), { onNew: newChat, onSettings: themeMenu, onMenu: chatMenu });
   const title = el("h1");
   const choose = el("button", { type: "button", class: "tb pri", onclick: pickFolder }, icon("folder-open"), t("first.choose"));
   const ideas = el("div", { class: "row" }, ...["chat.start1", "chat.start2", "chat.start3"].map((key) => el("button", { type: "button", class: "tb", onclick: () => box.seed(t(key)) }, t(key))));
   const start = el("section", { class: "start" }, title, choose, ideas), name = el("h1", { class: "sr" });
   view = { title, choose, ideas, start, name };
-  log = conversation({ onAnswer: answerHere });
+  log = conversation({ onAnswer: answerHere, onOpenRun: openRun });
+  docked = dock({ onAnswer: answerHere, onOpen: toChat });
+  work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()) });
+  const body = $("body"), chatPart = el("section", { class: "chat", "aria-label": t("top.back") });
+  // The work side keeps at least 500 pixels.
+  chatSize = grip({ vertical: true, label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
   toastFocus(() => box.focus(true));
   box = composer({ onSend: send, onStop: () => stop(openChat()), getModel, setModel });
-  $("body").append(start, name, log.node, box.node);
+  chatPart.append(start, name, log.node, docked.node, box.node);
+  body.append(chatPart, chatSize.node, work.node);
   $("veil").addEventListener("click", () => foldList(false));
 }
 function draw() {
@@ -220,19 +261,31 @@ function draw() {
   setAttr(bar.chat, "aria-label", t("top.chat", { chat: chat ? chat.title : t("list.new") }));
   bar.chat.disabled = !chat;
   view.start.hidden = !!chat;
-  view.name.hidden = log.node.hidden = !chat;
+  const ready = talkReady();
+  if (ready) work.use(chat.id, tabExists);
+  const dockIt = isDocked();
+  work.node.hidden = !workShown();
+  bar.tools.hidden = !chat;
+  bar.back.hidden = !ready || wide.matches || !work.has();
+  setAttr(bar.back, "aria-pressed", side === "chat");
+  setAttr(bar.crew, "aria-pressed", workShown() && work.showing("crew"));
+  view.name.hidden = !chat;
+  log.node.hidden = !chat || dockIt;
   setText(view.name, chat ? chat.title : "");
   setText(view.title, where ? t("chat.start", { project: name }) : t("first.title"));
   view.choose.hidden = !!where;
   view.ideas.hidden = !where;
   // Until its messages arrive, a chat is empty: never show another chat's messages under its name.
-  if (chat) log.draw(chat, talk?.chat.id === chat.id ? talk.events : null);
+  if (chat) log.draw(chat, ready ? talk.events : null);
+  docked.draw(chat, dockIt);
+  place();
+  if (workShown()) work.draw({ chat, talk, crew: crewOf(chat, talk, presets()) });
   box.open(chat ? chat.id : "new");
   box.draw(!!chat?.working);
   document.title = `${chat ? chat.title : t("list.new")} – stationcrew`;
   list.update(chats, chat?.id || "");
   needs.draw(chats);
-  if (chat && wantCard === chat.id && talk?.chat.id === chat.id) { wantCard = ""; if (!log.focusCard()) box.focus(); }
+  if (chat && wantCard === chat.id && talk?.chat.id === chat.id) { wantCard = ""; if (!(dockIt ? docked : log).focusCard()) box.focus(); }
 }
 
 /* ---------- saying what happened ---------- */
@@ -263,6 +316,7 @@ function newChat() {
 function opened() {
   closeMenu(false);
   if (floating) foldList(false, false);
+  side = "chat";
   if (wantCard !== openId()) wantCard = "";
   if (!wantCard) box.focus();
   draw();
@@ -289,6 +343,7 @@ async function loadTalk() {
 async function check() {
   try {
     const data = await api("chats");
+    await loadViews();
     chats = data.chats;
     folder = data.folder;
     loaded = true;
@@ -298,6 +353,7 @@ async function check() {
     await loadTalk();
     announce();
     draw();
+    sendViews();
   } catch (error) {
     failures += 1;
     if (error.status === 401) lost = t("app.signedOut");
@@ -309,16 +365,17 @@ async function check() {
 
 // F6 walks through the areas that are on screen.
 function moveArea(step) {
-  const areas = [["body", () => box.focus(true)], ["chats", () => ($("chats").querySelector("[aria-current]") || list.find).focus()]]
-    .filter(([id]) => id === "chats" ? listShown() : !floating);
-  const now = areas.findIndex(([id]) => $(id).contains(document.activeElement));
+  const areas = floating ? [] : [[$("body").querySelector(".chat"), () => box.focus(true)], ...work.areas().map((pane) => [pane.node, pane.focus])];
+  if (listShown()) areas.push([$("chats"), () => ($("chats").querySelector("[aria-current]") || list.find).focus()]);
+  const now = areas.findIndex(([node]) => node.contains(document.activeElement));
   areas[now < 0 ? 0 : (now + step + areas.length) % areas.length][1]();
 }
 
 await loadTexts();
 build();
 drawList();
-wide.addEventListener("change", () => { closeMenu(false); floating = false; drawList(); });
+wide.addEventListener("change", () => { closeMenu(false); floating = false; });
+addEventListener("resize", draw);
 addEventListener("hashchange", opened);
 addEventListener("keydown", (e) => {
   if (dialogOpen()) return;
