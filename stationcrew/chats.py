@@ -81,7 +81,7 @@ def get_chat(chat_id: str) -> dict[str, Any]:
         return _find(_load(), chat_id)
 
 
-def create_chat(first_message: str, project: str | None) -> dict[str, Any]:
+def create_chat(first_message: str, project: str | None, group: str = "") -> dict[str, Any]:
     with LOCK:
         items = _load()
         line = " ".join(first_message.split())
@@ -89,6 +89,7 @@ def create_chat(first_message: str, project: str | None) -> dict[str, Any]:
             "id": str(_last_id(items) + 1),
             "title": line if len(line) <= TITLE_LIMIT else line[: TITLE_LIMIT - 1].rstrip() + "…",
             "project": project,
+            "group": group,  # Its project, if that has several folders. "project" is then the main one.
             "created": _now(),
             "updated": _now(),
             "count": 0,

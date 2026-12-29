@@ -21,19 +21,24 @@ import { loadEdits, sendEdits, watchDocs, unsaved } from "./docs.js";
 import { say, sayNow } from "./say.js";
 import { poll as pollSignIns } from "./providers.js";
 import { lookFor } from "./web.js";
+import { foldersDialog } from "./folders.js";
 import { questions, held, needsYou, endOf, silent, signs, signText, pagesOf, pageText } from "./status.js";
 
 const $ = (id) => document.getElementById(id), root = document.documentElement;
 const wide = matchMedia("(min-width: 1000px)");
-let chats = [], folder = null, loaded = false, floating = false;
+let chats = [], projects = [], folder = null, group = "", loaded = false, floating = false;
 let bar, list, view, log, box, needs, work, manage, docked, chatSize, wantCard = "", side = "chat";   // side: what a narrow window shows
 let terminalsLoaded = false;
 let talk = null, newModels = {};   // the open chat with its events; the models picked for the next new chat
-let down, startCommand = "stationcrew", places = { folders: [], nearby: [] };
+let down, startCommand = "stationcrew", places = { folders: [], nearby: [], projects: [] };
 
 const openId = () => decodeURIComponent(location.hash.match(/^#\/chat\/([^/]+)$/)?.[1] || "");
 const openChat = () => chats.find((chat) => chat.id === openId());
 const project = () => { const chat = openChat(); return chat ? chat.project : folder; };
+// A project someone made has a name and an id. Any other is just its folder.
+const several = (id) => projects.find((item) => item.id === id);
+const nameOf = (id, path) => several(id)?.name || leaf(path) || t("list.noProject");
+const groupNow = () => { const chat = openChat(), id = chat ? chat.group : group; return several(id) ? id : ""; };
 
 /* ---------- notices: one line under the top bar ---------- */
 let lost = "", problem = "";
@@ -167,7 +172,7 @@ function showKeys() {
 }
 function palette() {
   if (!loaded) return;
-  const folders = [...new Set([folder, ...places.folders.filter((item) => item.exists).map((item) => item.path), ...chats.map((chat) => chat.project), ...places.nearby].filter(Boolean))];
+  const folders = [...new Set([group ? null : folder, ...places.folders.filter((item) => item.exists && !item.part).map((item) => item.path), ...chats.filter((chat) => !several(chat.group)).map((chat) => chat.project), ...places.nearby].filter(Boolean))];
   loadPlaces();   // for the next time
   const chat = openChat(), go = (id) => () => { if (openId() === id) box.focus(); else location.hash = `#/chat/${id}`; };
   openPalette([
@@ -179,9 +184,12 @@ function palette() {
     ...(chat ? [{ icon: "plus", label: t("term.new"), run: async () => { if (talkReady() && await manage.close()) { side = "work"; work.addTerminal(); } } }] : []),
     ...(chat && workShown() && !manage.area() && work.showing("file") ? [{ icon: "save", label: t("key.save"), keys: keys("S"), run: () => work.saveFile() }] : []),
     ...(chat && work.has() && wide.matches && !manage.area() ? [{ icon: "maximize-2", label: t("pal.wide"), run: () => work.toggleWide() }] : []),
-    ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? leaf(item.project) : "", run: go(item.id) })),
+    ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? nameOf(item.group, item.project) : "", run: go(item.id) })),
+    ...projects.map((item) => ({ icon: "layers", label: t("app.newIn", { project: item.name }), hint: item.folders.map((part) => leaf(part.path)).join(", "), run: () => run(() => useFolder(item.folders[0].path, item.id)) })),
     ...folders.map((path) => ({ icon: "folder", label: t("app.newIn", { project: leaf(path) }), hint: path, run: () => run(() => useFolder(path)) })),
     { icon: "folder-open", label: t("project.open"), run: pickFolder },
+    { icon: "plus", label: t("folders.new"), run: () => newProject() },
+    ...(project() ? [{ icon: "layers", label: t(groupNow() ? "folders.menu" : "folders.addTo", { project: nameOf(groupNow(), project()) }), run: () => editFolders() }] : []),
     ...Object.entries(PAGES).flatMap(([area, page]) => Object.entries(page.tabs).map(([tab, [name, label]]) => ({ icon: name, label: t(label), hint: t(page.label), run: () => openManage(area, tab) }))),
     ...themes().options.map(([value, name, label]) => ({ icon: name, label: t("app.theme", { theme: label }), run: () => themes().pick(value) })),
     { icon: "keyboard", label: t("set.keys"), keys: keys("/"), run: showKeys },
@@ -195,8 +203,8 @@ function nextNeed() {
   wantCard = next.id;
   if (next.id === openId()) draw(); else location.hash = `#/chat/${next.id}`;
 }
-async function useFolder(path) {
-  folder = (await api("folders/default", { path })).folder;
+async function useFolder(path, id = "") {
+  ({ folder, group } = await api("folders/default", { path, group: id }));
   newChat();
   draw();
 }
@@ -209,11 +217,12 @@ async function pickFolder() {
   });
 }
 const loadPlaces = async () => { try { places = await api("folders"); } catch { /* the last list is good enough */ } };
-// The folders as menu items, pinned ones first.
-function folderItems(here, use) {
-  const items = (pinned) => places.folders.filter((item) => !!item.pinned === pinned && (item.exists || !pinned)).map((item) => ({ icon: "folder", label: leaf(item.path), title: item.path, checked: item.path === here, off: !item.exists, run: () => use(item.path) }));
+// The projects with several folders as menu items, then the folders, pinned ones first.
+function folderItems(here, id, use) {
+  const items = (pinned) => places.folders.filter((item) => !item.part && !!item.pinned === pinned && (item.exists || !pinned)).map((item) => ({ icon: "folder", label: leaf(item.path), title: item.path, checked: !id && item.path === here, off: !item.exists, run: () => use(item.path) }));
   const [first, rest] = [items(true), items(false)];
-  return [...(first.length ? [{ head: t("project.pinned") }, ...first] : []), ...(first.length && rest.length ? [{ head: t("project.others") }] : []), ...rest, ...(first.length || rest.length ? ["-"] : [])];
+  const named = (places.projects || []).map((item) => ({ icon: "layers", label: item.name, title: item.folders.map((part) => part.exists ? part.path : t("folders.gone", { path: part.path })).join("\n"), checked: item.id === id, off: !item.folders[0].exists && item.id !== id, run: () => use(item.folders[0].path, item.id) }));
+  return [...(named.length ? [{ head: t("folders.several") }, ...named] : []), ...(first.length ? [{ head: t("project.pinned") }, ...first] : []), ...((first.length || named.length) && rest.length ? [{ head: t("project.others") }] : []), ...rest, ...(named.length || first.length || rest.length ? ["-"] : [])];
 }
 const pin = (path, pinned) => run(async () => {
   places = await api("folders/pin", { path, pinned });
@@ -222,22 +231,49 @@ const pin = (path, pinned) => run(async () => {
 async function projectMenu() {
   await run(async () => {
     places = await api("folders");
-    const here = project(), now = places.folders.find((item) => item.path === here), lost = places.folders.filter((item) => item.pinned && !item.exists);
+    const here = project(), id = groupNow(), now = id ? null : places.folders.find((item) => item.path === here), lost = places.folders.filter((item) => item.pinned && !item.exists);
     openMenu(bar.project, [
-      ...folderItems(here, (path) => run(() => useFolder(path))),
+      { icon: "plus", label: t("folders.new"), run: () => newProject() },
+      ...(here ? [{ icon: "layers", label: t(id ? "folders.menu" : "folders.addTo", { project: nameOf(id, here) }), run: () => editFolders() }] : []),
+      "-",
+      ...folderItems(here, id, (path, other) => run(() => useFolder(path, other))),
       { icon: "folder-open", label: t("project.open"), run: pickFolder },
-      ...(here && now?.exists !== false ? [{ icon: now?.pinned ? "x" : "arrow-up", label: t(now?.pinned ? "project.unpin" : "project.pin", { project: leaf(here) }), run: () => pin(here, !now?.pinned) }] : []),
+      ...(here && !id && now?.exists !== false ? [{ icon: now?.pinned ? "x" : "arrow-up", label: t(now?.pinned ? "project.unpin" : "project.pin", { project: leaf(here) }), run: () => pin(here, !now?.pinned) }] : []),
       ...lost.map((item) => ({ icon: "x", label: t("project.unpinLost", { project: leaf(item.path) }), title: item.path, run: () => pin(item.path, false) })),
-    ], t("top.project", { project: leaf(here) || t("list.noProject") }));
+    ], t("top.project", { project: nameOf(id, here) }));
   });
 }
+const newProject = (button = bar.project) => run(async () => {
+  const saved = await foldersDialog({ id: "", name: "", folders: [] });
+  button.focus();
+  if (!saved) return;
+  await tick(true);   // the page has to know the project before it can show its name
+  await useFolder(saved.folders[0].path, saved.id);
+  loadPlaces();
+  toast(t("folders.ready", { project: saved.name }));
+});
+// The folders of a project, the one on screen unless another is given. Its chats come along when it becomes one with several.
+const editFolders = (here = project(), id = groupNow(), button = bar.project) => run(async () => {
+  places = await api("folders");
+  const before = nameOf(id, here), was = places.projects.find((item) => item.id === id);
+  const saved = await foldersDialog(was || { id: "", name: leaf(here), folders: [{ path: here, note: "", exists: places.folders.find((item) => item.path === here)?.exists !== false }] });
+  button.focus();
+  if (!saved) return;
+  if (saved.removed) {
+    if (await ask({ title: t("folders.forgetTitle", { project: before }), body: t("folders.forgetText", { folder: leaf(was.folders[0].path) }), yes: t("folders.forget"), bad: true }) === null) return;
+    await api(`projects/${id}`, {}, { method: "DELETE" });
+  }
+  await tick(true);
+  loadPlaces();
+  toast(saved.removed ? t("folders.forgotten", { project: before }) : t("folders.saved", { project: saved.name }));
+});
 // Moves an existing chat to another folder. Its agents start over there and read the chat first.
-async function moveChat(chat, path) {
-  const from = chat.project;
-  if (!path || path === from) return;
-  const moved = await run(async () => { await api(`chats/${chat.id}/folder`, { path }); await tick(true); });
+async function moveChat(chat, path, id = "") {
+  const from = chat.project, old = several(chat.group) ? chat.group : "";
+  if (!path || (path === from && id === old)) return;
+  const moved = await run(async () => { await api(`chats/${chat.id}/folder`, { path, group: id }); await tick(true); });
   if (!moved) return;
-  toast(t("project.moved", { chat: chat.title, project: leaf(path) }), from ? () => moveChat({ ...chat, project: path }, from) : undefined);
+  toast(t("project.moved", { chat: chat.title, project: nameOf(id, path) }), from ? () => moveChat({ ...chat, project: path, group: id }, from, old) : undefined);
   if (openId() === chat.id) dropGone(openChat());
 }
 const moveMenu = (chat, button, at) => run(async () => {
@@ -248,7 +284,7 @@ const moveMenu = (chat, button, at) => run(async () => {
     let path = null;
     if (await run(async () => { ({ path } = await api("folders/pick", {})); })) await moveChat(chat, path);
   };
-  openMenu(button, [...folderItems(chat.project, (path) => moveChat(chat, path)), { icon: "folder-open", label: t("project.open"), run: other }], t("project.move"), at);
+  openMenu(button, [...folderItems(chat.project, several(chat.group) ? chat.group : "", (path, id) => moveChat(chat, path, id)), { icon: "folder-open", label: t("project.open"), run: other }], t("project.move"), at);
 });
 
 function chatMenu(chat, button, at) {
@@ -279,7 +315,7 @@ async function send(text) {
   return run(async () => {
     if (chat) await api(`chats/${chat.id}/send`, { message: text });
     else {
-      const made = (await api("chats", { message: text, project: folder, models: newModels })).chat;
+      const made = (await api("chats", { message: text, project: folder, group: groupNow(), models: newModels })).chat;
       newModels = {};
       if (!openId()) { await tick(true); location.hash = `#/chat/${made.id}`; }
     }
@@ -387,8 +423,8 @@ function build() {
   const tools = el("div", { class: "row tooling", role: "group", "aria-label": t("app.tools") }, back, ...toolButtons);
   bar = { back, toolButtons, tools, chat: chatButton, fold, project: projectButton, projectName, chatName };
   $("top").append(fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, search, settings, tools);
-  list = chatList($("chats"), { onNew: newChat, manageButtons, onMenu: chatMenu });
-  const start = startView({ onChoose: pickFolder, onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
+  list = chatList($("chats"), { onNew: newChat, manageButtons, onMenu: chatMenu, onFolders: editFolders, onProject: newProject, onNewIn: (item) => run(() => useFolder(item.folders[0].path, item.id)) });
+  const start = startView({ onChoose: pickFolder, onProject: newProject, onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };
   down = downScreen({ onTry: () => tick(true) });
   log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage });
@@ -411,14 +447,15 @@ function build() {
 }
 function draw() {
   if (!loaded) return;
-  const chat = openChat(), where = project(), name = leaf(where) || t("list.noProject");
+  const chat = openChat(), where = project(), parts = several(groupNow())?.folders, name = nameOf(groupNow(), where);
   setText(bar.projectName, name);
+  bar.project.querySelector("use").setAttribute("href", `/static/app/icons.svg#i-${several(groupNow()) ? "layers" : "folder"}`);
   setAttr(bar.project, "aria-label", t("top.project", { project: name }));
-  setAttr(bar.project, "title", where || name);
+  setAttr(bar.project, "title", parts ? parts.map((item) => item.path).join("\n") : where || name);
   setText(bar.chatName, chat ? chat.title : t("list.new"));
   setAttr(bar.chat, "aria-label", t("top.chat", { chat: chat ? chat.title : t("list.new") }));
   bar.chat.disabled = !chat;
-  view.start.draw(!chat, where);
+  view.start.draw(!chat, where, name);
   const ready = talkReady();
   if (ready && work.use(chat.id, tabExists, chat.project)) dropGone(chat);
   const dockIt = isDocked();
@@ -442,7 +479,7 @@ function draw() {
   box.draw(!!chat && busy(chat));
   const unread = chats.reduce((sum, item) => sum + (item.archived ? 0 : item.unread), 0);
   document.title = `${unread ? `(${unread}) ` : ""}${chat ? chat.title : t("list.new")} – stationcrew`;
-  list.update(chats, chat?.id || "");
+  list.update(chats, chat?.id || "", projects);
   needs.draw(chats);
   if (chat && wantCard === chat.id && talk?.chat.id === chat.id) { wantCard = ""; if (!(dockIt ? docked : log).focusCard()) box.focus(); }
 }
@@ -513,7 +550,7 @@ async function check() {
     const data = await api("chats");
     await loadViews();
     chats = data.chats;
-    folder = data.folder;
+    ({ folder, group, projects } = data);
     loaded = true;
     failures = 0;
     lost = "";

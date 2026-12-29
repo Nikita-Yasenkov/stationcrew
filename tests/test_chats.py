@@ -482,6 +482,118 @@ class ChatTests(unittest.TestCase):
         with self.assertRaises(agents.AgentError):
             agents.known_folder(str(self.root))
 
+    def folders(self, *names: str) -> list[dict[str, str]]:
+        for name in names:
+            (self.root / name).mkdir(exist_ok=True)
+        return [{"path": str((self.root / name).resolve()), "note": f"the {name}"} for name in names]
+
+    def test_a_folder_becomes_a_project_with_several_and_back(self) -> None:
+        web, api, shared = self.folders("web", "api", "shared")
+        one = agents.send_chat(None, "One", web["path"])["id"]
+        self.reply(f"master-c{one}", "DONE: ok")
+        other = agents.send_chat(None, "Other", api["path"])["id"]
+        self.reply(f"master-c{other}", "DONE: ok")
+        agents.set_default_folder(web["path"])
+        agents.pin_folder(web["path"], True)
+        made = agents.save_project("", " My  shop ", [web, api], web["path"])
+        self.assertEqual((made["name"], len(made["folders"])), ("My shop", 2))
+        # Its chats come along without starting over, and new ones start there. Chats elsewhere stay.
+        chat = chats.get_chat(one)
+        self.assertEqual((chat["group"], chat["project"], chat.get("moved")), (made["id"], web["path"], None))
+        self.assertFalse(chats.get_chat(other).get("group"))
+        self.assertEqual((agents.default_folder(), agents.default_group()), (web["path"], made["id"]))
+        listed = {Path(item["path"]).name: item for item in agents.list_folders()["folders"]}
+        self.assertTrue(listed["web"]["part"])
+        self.assertFalse(listed["web"]["pinned"])
+        self.assertFalse(listed["api"]["part"])  # still used on its own
+        # Agents hear about every folder, and are given access to those that are there.
+        prompt = agents.role_prompt(agents.require_agent(f"master-c{one}"), "x")
+        for part in (f"web (the web): {web['path']}", f"api (the api): {api['path']}", "AGENTS.md"):
+            self.assertIn(part, prompt)
+        self.assertNotIn("several folders", agents.role_prompt(agents.require_agent(f"master-c{other}"), "x"))
+        # Another main folder: not while a chat works, and then its agents start over there.
+        agents.send_chat(one, "Again")
+        agents.save_project(made["id"], "Shop", [web, api, shared])
+        with self.assertRaisesRegex(agents.AgentError, "is working"):
+            agents.save_project(made["id"], "Shop", [api, web])
+        self.reply(f"master-c{one}", "DONE: ok")
+        agents.save_project(made["id"], "Shop", [api, web])
+        self.assertEqual(str(agents.require_agent(f"master-c{one}")["cwd"]), api["path"])
+        self.assertTrue(chats.get_chat(one)["moved"])
+        # Into a project, and out of it into the same folder on its own.
+        agents.move_chat(other, "", made["id"])
+        self.assertEqual(chats.get_chat(other)["group"], made["id"])
+        agents.move_chat(other, api["path"])
+        self.assertEqual(chats.get_chat(other)["group"], "")
+        # With one folder it stays a project. Removing it leaves its chats in the main folder.
+        self.assertEqual(agents.save_project(made["id"], "Shop", [web])["id"], made["id"])
+        self.assertIn("About this project's folder: the web.", agents.role_prompt(agents.require_agent(f"master-c{one}"), "x"))
+        agents.set_default_folder("", made["id"])
+        self.assertEqual(agents.remove_project(made["id"]), web["path"])
+        self.assertEqual((agents.list_projects(), agents.default_folder(), agents.default_group()), ([], web["path"], ""))
+        self.assertEqual((chats.get_chat(one)["group"], chats.get_chat(one)["project"]), ("", web["path"]))
+        with self.assertRaisesRegex(agents.AgentError, "no longer exists"):
+            agents.save_project(made["id"], "Shop", [web, api])
+        with self.assertRaisesRegex(agents.AgentError, "no longer exists"):
+            agents.remove_project(made["id"])
+
+    def test_a_new_project_from_nothing(self) -> None:
+        web, api = self.folders("web", "api")
+        old = agents.send_chat(None, "Old", web["path"])["id"]
+        made = agents.save_project("", "Shop", [web])
+        self.assertEqual((made["name"], [item["path"] for item in made["folders"]]), ("Shop", [web["path"]]))
+        self.assertFalse(chats.get_chat(old).get("group"))  # chats it already had stay on their own
+        agents.set_default_folder("", made["id"])
+        self.assertEqual((agents.default_folder(), agents.default_group()), (web["path"], made["id"]))
+        chat = agents.send_chat(None, "New", None, None, made["id"])["id"]
+        self.assertEqual((chats.get_chat(chat)["group"], chats.get_chat(chat)["project"]), (made["id"], web["path"]))
+        self.assertEqual(agents.save_project("", "", [api])["name"], "api")
+
+    def test_folders_that_can_not_be_in_a_project(self) -> None:
+        web, api = self.folders("web", "api")
+        (self.root / "web" / "inner").mkdir()
+        inner = {"path": str(self.root / "web" / "inner")}
+        for folders, says in (([web, web], "already in"), ([web, inner], "is inside web"), ([inner, web], "is inside web"), ([web, {"path": str(self.root / "nope")}], "does not exist"), ([], "at least one")):
+            with self.assertRaisesRegex(agents.AgentError, says):
+                agents.save_project("", "Shop", folders, web["path"])
+        # The same folder can be in two projects.
+        agents.save_project("", "A", [web, api], web["path"])
+        agents.save_project("", "B", [api, web], api["path"])
+        self.assertEqual([item["name"] for item in agents.list_projects()], ["A", "B"])
+
+    def test_a_missing_folder_does_not_stop_the_others(self) -> None:
+        web, api = self.folders("web", "api")
+        made = agents.save_project("", "Shop", [web, api], web["path"])
+        chat = agents.send_chat(None, "Hi", None, None, made["id"])
+        self.reply(f"master-c{chat['id']}", "DONE: ok")
+        (self.root / "api").rename(self.root / "api-new")
+        self.assertEqual([item["exists"] for item in agents.chat_folders(chats.get_chat(chat["id"]))], [True, False])
+        self.assertIn("Missing at the moment, so leave them alone: api", agents.role_prompt(agents.require_agent(f"master-c{chat['id']}"), "x"))
+        agents.save_project(made["id"], "Shop 2", [web, api])  # it can stay in the list
+        agents.send_chat(chat["id"], "Go on")
+        self.reply(f"master-c{chat['id']}", "DONE: ok")
+        # Without the main folder nothing can start. The message is not lost in the chat.
+        (self.root / "web").rename(self.root / "web-new")
+        count = chats.get_chat(chat["id"])["count"]
+        with self.assertRaisesRegex(agents.AgentError, "folder is missing"):
+            agents.send_chat(chat["id"], "And now?")
+        self.assertEqual(chats.get_chat(chat["id"])["count"], count)
+
+    def test_each_provider_is_given_the_further_folders(self) -> None:
+        with mock.patch.object(agents, "which_runtime", side_effect=lambda runtime: runtime):
+            for runtime in ("claude", "codex", "cursor"):
+                agent = {"runtime": runtime, "cwd": "main", "further": ["C:\\two words", "/three"]}
+                for session in (None, "s"):
+                    cmd = agents.build_command(agent, "the prompt", session)
+                    at = cmd.index("--add-dir")
+                    self.assertEqual(cmd[at : at + 4], ["--add-dir", "C:\\two words", "--add-dir", "/three"])
+                    # Claude reads words as folders up to the next option. Codex only knows the option before "resume".
+                    if runtime == "claude":
+                        self.assertTrue(cmd[at + 4].startswith("-"), cmd)
+                    if runtime == "codex" and session:
+                        self.assertLess(at, cmd.index("resume"))
+                self.assertNotIn("--add-dir", agents.build_command({**agent, "further": []}, "the prompt", None))
+
     def test_parse_chat_reply(self) -> None:
         parse = commands.parse_chat_reply
         self.assertIsNone(parse("Memory usage is fine.\nStop here if happy."))

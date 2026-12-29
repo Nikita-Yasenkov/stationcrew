@@ -73,6 +73,7 @@ ALL_AT_ONCE = (
 EDIT_RE = re.compile(r"(?m)^\[\d\d:\d\d:\d\d\] tool: (?:Edit|Write|MultiEdit|Delete): (.+)$")
 EFFORT_RE = re.compile(r"^[a-z]{1,20}$")
 PROMPT_LIMIT = 6000
+COMMAND_LIMIT = 7900  # cmd.exe cuts a command off at 8191 characters
 HUNG = "You gave no sign of life for a long time, so you were stopped and started again. If a command hung, run it differently, such as in the background or with a time limit."
 SIGNED_OUT = "Your last run ended early, because your provider was signed out. It works again."
 RETOLD = "You were told:\n"
@@ -256,6 +257,7 @@ def set_project(path: str | Path) -> Path:
         cfg = load_config()
         cfg["project"] = str(folder)
         cfg["new_chat_folder"] = str(folder)
+        cfg.pop("new_chat_group", None)
         save_config(cfg)
     return folder
 
@@ -709,12 +711,15 @@ def build_command(agent: dict[str, Any], prompt: str, session_id: str | None) ->
     cwd = str(agent["cwd"])
     model, effort = agent.get("model"), agent.get("effort")
     mcp_args = [*mcps.launch_args(runtime), *browser.launch_args(agent)]
+    # Claude takes every word up to the next option as a folder, so these never come last.
+    more = [part for path in agent.get("further") or [] for part in ("--add-dir", path)]
     if runtime == "claude":
         cmd = [
             binary,
             "--output-format",
             "stream-json",
             "--verbose",
+            *more,
             "--permission-mode",
             "bypassPermissions" if full_access() else "auto",
             *mcp_args,
@@ -738,6 +743,7 @@ def build_command(agent: dict[str, Any], prompt: str, session_id: str | None) ->
             "--approve-for-me",
             "-C",
             cwd,
+            *more,
             *mcp_args,
         ]
         if model:
@@ -759,6 +765,7 @@ def build_command(agent: dict[str, Any], prompt: str, session_id: str | None) ->
             "stream-json",
             "--workspace",
             cwd,
+            *more,
             *mcp_args,
         ]
         if model:
@@ -909,13 +916,23 @@ def run_turn(name: str, prompt: str) -> None:
     if not effort and session_id and state.get("effort"):
         effort = default_effort(agent["runtime"], model)
     agent = {**agent, "model": model, "effort": effort}
+    if agent.get("chat"):
+        folders = chat_folders(chats.get_chat(agent["chat"]))
+        agent["further"] = [item["path"] for item in folders[1:] if item["exists"]]
     wrapped = role_prompt(agent, prompt)
     # claude.cmd goes through cmd.exe, which cuts off at 8191 characters, so Claude reads stdin.
     piped = wrapped if agent["runtime"] == "claude" else None
-    if not piped and len(wrapped) > PROMPT_LIMIT:
+    too_long = lambda text: len(text) > PROMPT_LIMIT or len(subprocess.list2cmdline(build_command(agent, text, session_id))) > COMMAND_LIMIT  # noqa: E731
+    if not piped and too_long(wrapped):
         task_file = team.artifact_dir(name, "current", agent.get("project")) / "TASK.md"
         task_file.write_text(prompt, encoding="utf-8")
-        wrapped = role_prompt(agent, f"Your full message is in the file {task_file}. Read all of it first, then do what it says.")
+        told = "Read all of it first, then do what it says."
+        short = role_prompt(agent, f"Your full message is in the file {task_file}. {told}")
+        if agent.get("further") and too_long(short):
+            # The folders take room twice, in the options and in the text. So everything goes into the file.
+            task_file.write_text(wrapped, encoding="utf-8")
+            short = f"Your instructions and your message are in the file {task_file}. {told}"
+        wrapped = short
     mcps.prepare(agent["runtime"], agent["cwd"])
     cmd = build_command(agent, "" if piped else wrapped, session_id)
     append_log(name, f"[{now_iso()}] YOU: {prompt}")
@@ -1579,7 +1596,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
                     f"HANDOFF blocks in one reply, each with its own TASK:. Only these can: {', '.join(able)}. "
                     "An agent's name stands for a kind of worker, not for one worker: write a HANDOFF to the same name once for each independent task, "
                     "and every task gets its own copy. Use as many as there are independent tasks; there is no limit. "
-                    "Do this only when no task needs another's result. All agents share one folder, so never give two of them the same files to change. "
+                    "Do this only when no task needs another's result. All agents share the same files, so never give two of them the same ones to change. "
                     "You get all their results together."
                 )
             if commands.ask_name():
@@ -1610,6 +1627,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
             f"Read its history first: {chats._events_path(agent['chat'])}."
         )
     if agent.get("chat"):
+        protocol += folders_text(chat_folders(chats.get_chat(agent["chat"])))
         protocol += (
             " You have a web browser that the user watches live: the browser_ tools of the stationcrew-browser MCP server. "
             "Use it, and not another browser, to open pages and to check web apps you work on. "
@@ -2961,7 +2979,7 @@ def set_chat_models(chat_id: str | None, wanted: dict[str, str | dict[str, str]]
 
 
 def send_chat(
-    chat_id: str | None, message: str, project: str | None = None, models: dict[str, str | dict[str, str]] | None = None
+    chat_id: str | None, message: str, project: str | None = None, models: dict[str, str | dict[str, str]] | None = None, group: str = ""
 ) -> dict[str, Any]:
     """Send to a chat, or start a new one when chat_id is None."""
     message = message.strip()
@@ -2979,12 +2997,16 @@ def send_chat(
         preset = find_orchestrator()
         if chat_id:
             chat = chats.get_chat(chat_id)
+            if chat.get("project") and not Path(chat["project"]).is_dir():
+                raise AgentError(f"This chat's folder is missing: {chat['project']}. Put it back, or move the chat to another project.")
         else:
             if not preset:
                 raise AgentError("There is no master agent. Add one with the role orchestrator.")
+            if group:
+                project = main_folder(group)
             folder = str(check_folder(project)) if project else default_folder()
             chosen = set_chat_models(None, models or {})
-            chat = chats.create_chat(message, folder)
+            chat = chats.create_chat(message, folder, group)
             if chosen:
                 chats.update_chat(chat["id"], models=chosen)
         master = next((item["name"] for item in chat_members(chat["id"]).values() if is_orchestrator(item)), None)
@@ -3011,6 +3033,8 @@ def check_folder(path: str) -> Path:
 def default_folder() -> str | None:
     """New chats start in the folder the user chose last, wherever they chose it."""
     cfg = load_config()
+    if group := find_project(cfg, cfg.get("new_chat_group")):
+        return group["folders"][0]["path"]
     recent = sorted(chats.list_chats(), key=lambda chat: int(chat["id"]), reverse=True)
     used = [chat.get("project") for chat in recent if not chat.get("imported")]
     for path in [cfg.get("new_chat_folder"), cfg.get("project"), *used]:
@@ -3019,14 +3043,140 @@ def default_folder() -> str | None:
     return None
 
 
-def set_default_folder(path: str) -> str:
-    folder = str(check_folder(path))
+def default_group() -> str:
+    """The project with several folders that new chats start in, if it is one."""
+    cfg = load_config()
+    return cfg["new_chat_group"] if find_project(cfg, cfg.get("new_chat_group")) else ""
+
+
+def set_default_folder(path: str, group: str = "") -> str:
+    folder = main_folder(group) if group else str(check_folder(path))
     with CONFIG_LOCK:
         cfg = load_config()
-        if cfg.get("new_chat_folder") != folder:
-            cfg["new_chat_folder"] = folder
+        if (cfg.get("new_chat_folder"), cfg.get("new_chat_group") or "") != (folder, group):
+            cfg["new_chat_folder"], cfg["new_chat_group"] = folder, group
             save_config(cfg)
     return folder
+
+
+# --- named projects, with one or more folders --------------------------------
+#
+# A folder on its own is a project without a name. Named ones are saved in agents.json. Their first folder is
+# the main one: chats keep it as their "project", agents start there, and their sessions belong to it.
+
+
+def find_project(cfg: dict[str, Any], id: str | None) -> dict[str, Any] | None:
+    return next((item for item in cfg.get("projects") or [] if id and item["id"] == id), None)
+
+
+def main_folder(id: str) -> str:
+    found = find_project(load_config(), id)
+    if not found:
+        raise AgentError("This project no longer exists.")
+    return found["folders"][0]["path"]
+
+
+def folder_names(paths: list[str]) -> list[str]:
+    """Short names. Two folders with the same one also show the folder above."""
+    names = [Path(path).name or path for path in paths]
+    return ["/".join(Path(path).parts[-2:]) if [item.lower() for item in names].count(name.lower()) > 1 else name for name, path in zip(names, paths)]
+
+
+def list_projects() -> list[dict[str, Any]]:
+    return [{**item, "folders": [{**folder, "exists": Path(folder["path"]).is_dir()} for folder in item["folders"]]} for item in load_config().get("projects") or []]
+
+
+def chat_folders(chat: dict[str, Any], cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Every folder a chat works in, the main one first."""
+    if not chat.get("project"):
+        return []
+    found = find_project(cfg or load_config(), chat.get("group"))
+    items = found["folders"] if found else [{"path": chat["project"], "note": ""}]
+    names = folder_names([item["path"] for item in items])
+    return [{**item, "name": name, "exists": Path(item["path"]).is_dir()} for item, name in zip(items, names)]
+
+
+def folders_text(folders: list[dict[str, Any]]) -> str:
+    if len(folders) < 2:
+        return f" About this project's folder: {flatten_prompt(folders[0]['note'])}." if folders and folders[0]["note"] else ""
+    shown = "; ".join(f"{item['name']}{' (' + flatten_prompt(item['note']) + ')' if item['note'] else ''}: {item['path']}" for item in folders if item["exists"])
+    text = (
+        f" This project has several folders, and you can read and change files in all of them: {shown}. You start in the first one. "
+        "Before you work in another one, read its AGENTS.md or CLAUDE.md, if it has one, and follow it there. "
+        "Write the full path of files outside the first folder. Each folder can be its own git repository."
+    )
+    if gone := [item for item in folders if not item["exists"]]:
+        text += f" Missing at the moment, so leave them alone: {', '.join(item['name'] for item in gone)}."
+    return text
+
+
+def save_project(id: str, name: str, folders: list[dict[str, str]], start: str = "") -> dict[str, Any]:
+    """Change a project or make a new one. Given the folder start, that folder becomes the project and brings its chats."""
+    # Only this function changes projects, always under CHAT_LOCK. chat_loop() must not be asked under CONFIG_LOCK.
+    with CHAT_LOCK:
+        cfg = load_config()
+        old = find_project(cfg, id)
+        if id and not old:
+            raise AgentError("This project no longer exists.")
+        same = lambda a, b: os.path.normcase(a or "") == os.path.normcase(b or "")  # noqa: E731
+        had = [item["path"] for item in old["folders"]] if old else []
+        found: list[dict[str, str]] = []
+        for item in folders:
+            # One that is missing for now can stay, but a new one has to exist.
+            kept = next((path for path in had if same(path, item["path"])), None)
+            path = kept or str(check_folder(item["path"]))
+            for other in found:
+                if same(path, other["path"]):
+                    raise AgentError(f"{Path(path).name} is already in this project.")
+                inner, outer = (path, other["path"]) if Path(path).is_relative_to(other["path"]) else (other["path"], path)
+                if Path(inner).is_relative_to(outer):
+                    raise AgentError(f"{Path(inner).name} is inside {Path(outer).name}, so its files would appear twice. Agents can already work in it.")
+            found.append({"path": path, "note": flatten_prompt(item.get("note") or "")[:200]})
+        if not found:
+            raise AgentError("A project needs at least one folder.")
+        main, mine = found[0]["path"], [chat for chat in chats.list_chats() if (chat.get("group") == id if old else not chat.get("group") and start and same(chat.get("project"), start))]
+        moving = [chat for chat in mine if not same(chat.get("project"), main)]
+        if busy := next((chat for chat in moving if chat_loop(chat["id"])), None):
+            raise AgentError(f"“{busy['title']}” is working. Stop it or wait before changing the main folder.")
+        group = id or uuid.uuid4().hex[:12]
+        project = {"id": group, "name": " ".join(name.split())[:80] or Path(main).name, "folders": found}
+        others = [item for item in cfg.get("projects") or [] if not old or item["id"] != id]
+        at = next((n for n, item in enumerate(cfg.get("projects") or []) if old and item["id"] == id), len(others))
+        starts_here = cfg.get("new_chat_group") == id if old else not default_group() and same(default_folder(), start)
+        with CONFIG_LOCK:
+            cfg = load_config()
+            cfg["projects"] = [*others[:at], project, *others[at:]]
+            for item in cfg.get("agents", []):
+                if any(item.get("chat") == chat["id"] for chat in moving):
+                    item["project"] = main
+            if starts_here:
+                cfg["new_chat_folder"], cfg["new_chat_group"] = main, group
+            if start and not old and "folders" in cfg:
+                cfg["folders"] = [path for path in cfg["folders"] if not same(path, start)]  # the project takes its place
+            save_config(cfg)
+        for chat in mine:
+            chats.update_chat(chat["id"], group=group, project=main, **({"moved": True} if chat in moving else {}))
+        for chat in moving:
+            chats.append_event(chat["id"], "note", "controller", f"Now working in {main}")
+        return project
+
+
+def remove_project(id: str) -> str:
+    """Forget a project. Its chats stay in the folder their agents start in, and nothing on the disk changes."""
+    with CHAT_LOCK:
+        with CONFIG_LOCK:
+            cfg = load_config()
+            old = find_project(cfg, id)
+            if not old:
+                raise AgentError("This project no longer exists.")
+            cfg["projects"] = [item for item in cfg["projects"] if item["id"] != id]
+            if cfg.get("new_chat_group") == id:
+                cfg["new_chat_group"] = ""
+            save_config(cfg)
+        for chat in chats.list_chats():
+            if chat.get("group") == id:
+                chats.update_chat(chat["id"], group="")
+        return old["folders"][0]["path"]
 
 
 def pinned_folders(cfg: dict[str, Any]) -> list[str]:
@@ -3058,17 +3208,22 @@ def list_folders() -> dict[str, Any]:
     """Pinned folders first, then every other folder a chat has used, newest first, and the one for new chats."""
     pinned = pinned_folders(load_config())
     project, start = current_project(), default_folder()
-    used = [chat["project"] for chat in chats.list_chats() if chat.get("project")]
+    projects = list_projects()
+    used = [chat["project"] for chat in chats.list_chats() if chat.get("project") and not find_project({"projects": projects}, chat.get("group"))]
+    parts = [folder["path"] for item in projects for folder in item["folders"]]
+    alone = {os.path.normcase(path) for path in [*pinned, *used]}
     out: dict[str, dict[str, Any]] = {}
-    for path in [*pinned, *used, *([str(project)] if project else []), *([start] if start else [])]:
+    for path in [*pinned, *used, *([str(project)] if project else []), *([start] if start else []), *parts]:
         key = os.path.normcase(path)
         if key not in out:
-            out[key] = {"path": path, "pinned": path in pinned, "exists": Path(path).is_dir()}
+            # part: only used inside a project with several folders.
+            out[key] = {"path": path, "pinned": path in pinned, "exists": Path(path).is_dir(), "part": key not in alone and any(os.path.normcase(part) == key for part in parts)}
     known = [item for item in out.values() if item["pinned"] or item["exists"]]
     return {
         "folders": known,
         "nearby": [path for path in nearby_folders([item["path"] for item in known]) if os.path.normcase(path) not in out],
         "default": start,
+        "projects": projects,
     }
 
 
@@ -3088,12 +3243,12 @@ def known_folder(path: str | None) -> str | None:
     return path or None
 
 
-def move_chat(chat_id: str, path: str) -> dict[str, Any]:
-    """Switch a chat's folder. CLI sessions belong to a folder, so the next turn starts a new one."""
-    folder = str(check_folder(path))
+def move_chat(chat_id: str, path: str, group: str = "") -> dict[str, Any]:
+    """Switch a chat's folder or project. CLI sessions belong to a folder, so the next turn starts a new one."""
+    folder = str(check_folder(main_folder(group) if group else path))
     with CHAT_LOCK:
         chat = chats.get_chat(chat_id)
-        if chat.get("project") and os.path.normcase(chat["project"]) == os.path.normcase(folder):
+        if chat.get("project") and os.path.normcase(chat["project"]) == os.path.normcase(folder) and (chat.get("group") or "") == group:
             return chat
         if chat_loop(chat_id):
             raise AgentError("This chat is working. Stop it or wait before changing its folder.")
@@ -3102,10 +3257,10 @@ def move_chat(chat_id: str, path: str) -> dict[str, Any]:
             for item in cfg.get("agents", []):
                 if item.get("chat") == str(chat_id):
                     item["project"] = folder
-            cfg["new_chat_folder"] = folder
+            cfg["new_chat_folder"], cfg["new_chat_group"] = folder, group
             save_config(cfg)
-        chats.update_chat(chat_id, project=folder, moved=True)
-        chats.append_event(chat_id, "note", "controller", f"Now working in {folder}")
+        chats.update_chat(chat_id, project=folder, group=group, moved=True)
+        chats.append_event(chat_id, "note", "controller", f"Now working in {find_project(cfg, group)['name'] if group else folder}")
         return chats.get_chat(chat_id)
 
 

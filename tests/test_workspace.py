@@ -141,7 +141,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agents, "list_skills", return_value=[{"name": name, "description": f"About {name}"} for name in ("review", "release", "test")]),
             mock.patch.object(agents, "sync_skills"),
             mock.patch.object(agents, "default_folder", side_effect=lambda: self.default),
-            mock.patch.object(agents, "list_folders", return_value={"folders": folders, "nearby": [], "default": None}),
+            mock.patch.object(agents, "list_folders", side_effect=lambda: {"folders": folders, "nearby": [], "default": None, "projects": agents.list_projects()}),
             mock.patch.object(agents, "set_default_folder", side_effect=self.set_default),
             mock.patch.object(agents, "pin_folder", side_effect=self.pin),
         ):
@@ -194,7 +194,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             chats.update_chat(number, count=len(rows), read=len(rows), last_kind=events[-1][0], last_text=events[-1][2])
 
-    def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None) -> dict[str, Any]:
+    def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "") -> dict[str, Any]:
         if self.send_error:
             raise agents.AgentError(self.send_error)
         self.sent.append((number, message))
@@ -235,8 +235,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.querySelector('[role=menu]')")
         await self.js(f"[...document.querySelectorAll('[role=menu] button')].find(e => e.innerText.trim() === {json.dumps(label)}).click()")
 
-    def set_default(self, path: str) -> str:
+    def set_default(self, path: str, group: str = "") -> str:
         self.default = path
+        agents.save_config({**agents.load_config(), "new_chat_folder": path, "new_chat_group": group})
         return path
 
     def pin(self, path: str, pinned: bool) -> None:
@@ -323,15 +324,14 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
     async def test_menus_projects_and_themes(self) -> None:
         await self.js("document.querySelector('.pick').click()")
         await self.until("document.querySelector('[role=menu]')")
-        self.assertEqual(await self.js("[...document.querySelectorAll('[role=menu] button')].map(e => e.innerText.trim())"), ["shop", "docs", "Open another folder", "Pin shop"])
+        self.assertEqual(await self.js("[...document.querySelectorAll('[role=menu] button')].map(e => e.innerText.trim())"), ["New project", "Add a folder to shop", "shop", "docs", "Open another folder", "Pin shop"])
         self.assertEqual(await self.js("document.activeElement.innerText.trim()"), "shop")
         await self.browser.press(self.tab, "ArrowDown")
         self.assertEqual(await self.js("document.activeElement.innerText.trim()"), "docs")
         await self.browser.press(self.tab, "Escape")
         await self.until("!document.querySelector('[role=menu]') && document.activeElement.classList.contains('project')")
         await self.js("document.querySelector('.pick').click()")
-        await self.until("document.querySelector('[role=menu]')")
-        await self.js("document.querySelectorAll('[role=menu] button')[1].click()")
+        await self.menu("docs")
         await self.until("document.querySelector('h1:not([hidden] *, [hidden])').textContent === 'What should the team build in docs?'")
         self.assertEqual(self.default, "/home/me/docs")
         await self.manage("Settings")
@@ -542,13 +542,13 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.querySelector('.toast')?.innerText.includes('Pinned shop')")
         await self.js("document.querySelector('.pick').click()")
         await self.until("document.querySelector('[role=menu]')")
-        self.assertEqual(await self.js(items), ["Pinned", "shop", "Other projects", "docs", "", "Open another folder", "Unpin shop", "Unpin gone (folder is missing)"])
+        self.assertEqual(await self.js(items), ["New project", "Add a folder to shop", "", "Pinned", "shop", "Other folders", "docs", "", "Open another folder", "Unpin shop", "Unpin gone (folder is missing)"])
         await self.menu("Unpin gone (folder is missing)")
         await self.until("[...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Unpinned gone') && !e.innerText.includes('Undo'))")
         # A working chat can't move. Another can, and back.
         moved = []
 
-        def move(number: str, path: str) -> dict[str, Any]:
+        def move(number: str, path: str, group: str = "") -> dict[str, Any]:
             moved.append((number, path))
             return chats.update_chat(number, project=path)
 
@@ -566,6 +566,118 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await self.js("[...document.querySelectorAll('.toast')].find(e => e.innerText.includes('Docs now')).querySelector('.tb').click()")
             await self.until("[...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Docs now works in docs'))")
         self.assertEqual(moved, [("3", "C:\\work\\shop"), ("3", "/home/me/docs")])
+
+    async def test_a_project_with_several_folders(self) -> None:
+        names = ("web", "api", "shared")
+        for name in names:
+            (self.home / name).mkdir()
+        web, api, shared = (str(self.home / name) for name in names)
+        self.chats = [chat(1, "CSV export", web), chat(3, "Docs", "/home/me/docs")]
+        self.folders[:] = [{"path": path, "pinned": False, "exists": True} for path in (web, api)]
+        self.default = web
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, self.address)
+        await self.open("1")
+        row = "[...document.querySelectorAll('.parts li')].find(e => e.querySelector('b').innerText === '%s')"
+        # Any project in the list has the button, also one that is not on screen. The menu has it for the one on screen.
+        await self.js("document.querySelector('[aria-label=\"Add a folder to docs\"]').click()")
+        await self.until("document.querySelector('.parts')?.innerText.includes('/home/me/docs')")
+        await self.js("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Cancel').click()")
+        await self.until("document.activeElement.getAttribute('aria-label') === 'Add a folder to docs'")
+        await self.js("document.querySelector('.pick').click()")
+        await self.menu("Add a folder to web")
+        await self.until("document.querySelector('dialog')?.innerText.includes('Agents work in this folder')")
+        self.assertTrue(await self.js("document.querySelector('dialog h2').innerText === 'Make this folder a project' && document.activeElement.innerText === 'Add a folder'"))
+
+        async def add(path: str) -> None:
+            with mock.patch.object(agents, "choose_folder", return_value=path):
+                await self.js("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Add a folder').click()")
+                await self.until("!document.querySelector('dialog [role=status]').innerText && !document.querySelector('dialog .tb').disabled")
+
+        await add(api)
+        await self.until("document.activeElement.getAttribute('aria-label') === 'What api is for'")
+        await self.type("the server")
+        # The same folder twice, and a cancelled choice, change nothing.
+        await add(api)
+        await self.until("document.querySelector('dialog [role=alert]').innerText === 'api is already in this project.'")
+        await add("")
+        self.assertEqual(await self.js("document.querySelectorAll('.parts li').length"), 2)
+        self.assertIn("Every agent in this project can change files in all of these folders", await self.js("document.querySelector('dialog').innerText"))
+        # What the server refuses is said in the window, and what was typed stays.
+        (self.home / "web" / "inner").mkdir()
+        await add(str(self.home / "web" / "inner"))
+        await self.js("(e => { e.focus(); e.select(); })(document.querySelector('#project-name'))")
+        await self.type("Shop <b>")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('dialog [role=alert]').innerText.includes('inner is inside web')")
+        await self.js(f"{row % 'inner'}.querySelector('[aria-label^=Take]').click()")
+        self.assertEqual(await self.js(f"{row % 'api'}.querySelector('input').value"), "the server")
+        await self.js("document.querySelector('dialog [type=submit]').click()")
+        await self.until("!document.querySelector('dialog') && [...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Saved Shop <b>'))")
+        saved = agents.list_projects()[0]
+        self.assertEqual([(item["path"], item["note"]) for item in saved["folders"]], [(web, ""), (api, "the server")])
+        groups = "[...document.querySelectorAll('.fold:not(.old)')].map(e => e.innerText.trim())"
+        await self.until(f"{groups}.includes('Shop <b>') && document.querySelector('.pick').innerText.trim() === 'Shop <b>' && document.querySelector('.pick use').getAttribute('href').endsWith('layers')")
+        self.assertEqual(sorted(await self.js(groups)), ["Shop <b>", "docs"])
+        # A new chat starts in the project, and says its name.
+        await self.js("document.querySelector('.pick').click()")
+        await self.menu("Shop <b>")
+        await self.until("document.querySelector('h1:not([hidden] *, [hidden])')?.textContent.includes('Shop <b>')")
+        # Another folder first, with a missing one in the list.
+        await self.open("1")
+        (self.home / "api").rename(self.home / "gone")
+        agents.save_project(saved["id"], "Shop", [*({"path": item["path"], "note": item["note"]} for item in saved["folders"]), {"path": shared}])
+        await self.until("document.querySelector('.pick').innerText.trim() === 'Shop'")
+        await self.js("document.querySelector('.pick').click()")
+        await self.menu("Add or change folders in Shop")
+        await self.until(f"{row % 'api'}?.innerText.includes('Missing: ')")
+        self.assertTrue(await self.js(f"[...{row % 'api'}.querySelectorAll('button')].find(e => e.innerText === 'Start here').hidden"))
+        await self.js(f"[...{row % 'shared'}.querySelectorAll('button')].find(e => e.innerText === 'Start here').click()")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.parts b')].map(e => e.innerText)"), ["shared", "web", "api"])
+        for width in (1440, 390):
+            await self.size(width)
+            await self.until("document.documentElement.scrollWidth <= innerWidth && document.querySelector('dialog').scrollWidth <= document.querySelector('dialog').clientWidth")
+        # Down to one folder.
+        for name in ("web", "api"):
+            await self.js(f"{row % name}.querySelector('[aria-label^=Take]').click()")
+        await self.js("document.querySelector('dialog [type=submit]').click()")
+        await self.until("!document.querySelector('dialog') && document.querySelector('.has').innerText.trim() === 'shared'")
+        self.assertEqual((len(agents.list_projects()[0]["folders"]), chats.get_chat("1")["project"]), (1, shared))
+        # Removing the project asks first, and keeps the chat.
+        for sure in ("Cancel", "Remove project"):
+            await self.js("document.querySelector('.has').click()")
+            await self.until("document.querySelector('dialog .parts')")
+            await self.js("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Remove project').click()")
+            await self.until("document.querySelector('dialog')?.innerText.includes('No files are deleted')")
+            await self.js(f"[...document.querySelectorAll('dialog button')].find(e => e.innerText === '{sure}').click()")
+            await self.until("!document.querySelector('dialog')")
+            if sure == "Cancel":
+                self.assertEqual(len(agents.list_projects()), 1)
+        await self.until("[...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Removed the project Shop'))")
+        self.assertEqual((agents.list_projects(), chats.get_chat("1")["project"], chats.get_chat("1")["group"]), ([], shared, ""))
+
+    async def test_a_new_project(self) -> None:
+        for name in ("web", "api"):
+            (self.home / name).mkdir()
+        await self.js("document.querySelector('.newp').click()")
+        await self.until("document.activeElement.id === 'project-name' && document.querySelector('dialog [type=submit]').disabled")
+        await self.type("Shop")
+        press = "[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Add a folder').click()"
+        for path in ("", str(self.home / "web"), str(self.home / "api")):
+            with mock.patch.object(agents, "choose_folder", return_value=path):
+                await self.js(press)
+                await self.until("!document.querySelector('dialog [role=status]').innerText && !document.querySelector('dialog .tb').disabled")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.parts b')].map(e => e.innerText)"), ["web", "api"])
+        await self.js("document.querySelector('dialog [type=submit]').click()")
+        # It opens a new chat there, and is in the list with its folders although it has no chat yet.
+        await self.until("!document.querySelector('dialog') && document.querySelector('.pick').innerText.trim() === 'Shop' && document.querySelector('h1:not([hidden] *, [hidden])')?.textContent.includes('Shop')")
+        await self.until("document.querySelector('.has')?.innerText.replace(/\\s+/g, ' ').trim() === 'web api'")
+        await self.open("1")
+        await self.js("[...document.querySelectorAll('button.ch')].find(e => e.innerText.includes('New chat in Shop')).click()")
+        await self.until("document.querySelector('.pick').innerText.trim() === 'Shop'")
+        for width in (1440, 390):
+            await self.size(width)
+            await self.until("document.documentElement.scrollWidth <= innerWidth")
 
     async def test_a_model_for_each_agent(self) -> None:
         pick = "(() => { const s = document.querySelector('#model-%s'); s.value = '%s'; s.dispatchEvent(new Event('change')); })()"

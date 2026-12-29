@@ -44,11 +44,25 @@ function makeRow(id, onMenu) {
 }
 
 // A project that can be folded. Folded, it still shows when a chat inside needs you, failed or works.
-function makeGroup(onFold) {
-  const name = el("span", { class: "el grow" }), list = el("ul"), status = el("span", { class: "st", role: "img" }), news = el("span", { class: "news" });
-  const head = el("button", { type: "button", class: "fold", onclick: onFold }, icon("chevron-down"), icon("folder"), name, news, status);
-  const box = el("section", {}, el("h2", { class: "grp" }, head), list);
-  return Object.assign(box, { draw(label, path, chats, open, rowFor) {
+function makeGroup(onFold, sign, onFolders, onNew) {
+  const name = el("span", { class: "el grow" }), list = el("ul"), first = el("span"), empty = el("li", {}, el("button", { type: "button", class: "ch", onclick: onNew }, icon("plus"), first)), status = el("span", { class: "st", role: "img" }), news = el("span", { class: "news" });
+  const head = el("button", { type: "button", class: "fold", onclick: onFold }, icon("chevron-down"), icon(sign), name, news, status);
+  // A plus and a folder, because a plus alone means a new chat here.
+  const add = onFolders && iconButton("plus", "", () => onFolders(add), { class: "ib addf" });
+  add?.append(icon("folder"));
+  // The folders of a named project, always in sight. Pressing them opens the window where they can be changed.
+  const has = el("button", { type: "button", class: "has", onclick: () => onFolders(has) });
+  let had = "";
+  const box = el("section", {}, el("div", { class: "row grp" }, el("h2", { class: "grow" }, head), add || ""), has, list);
+  return Object.assign(box, { draw(label, path, chats, open, rowFor, folders) {
+    if (add) for (const name of ["aria-label", "title"]) setAttr(add, name, t(sign === "layers" ? "folders.menu" : "folders.addTo", { project: label }));
+    const key = JSON.stringify([label, folders]);
+    has.hidden = !folders || !open;
+    if (folders && key !== had) {
+      had = key;
+      setAttr(has, "aria-label", t("folders.has", { project: label, folders: folders.map((item) => leaf(item.path)).join(", ") }));
+      has.replaceChildren(...folders.map((item) => el("span", { class: item.exists ? null : "bad", title: item.exists ? item.path : t("folders.gone", { path: item.path }) }, icon("folder"), leaf(item.path))));
+    }
     setText(name, label);
     setAttr(head, "title", path || label);
     setAttr(head, "aria-expanded", open);
@@ -58,23 +72,26 @@ function makeGroup(onFold) {
     setText(news, open ? "" : newsText(chats.reduce((sum, chat) => sum + chat.unread, 0)));
     if (urgent) showStatus(status, urgent);
     list.hidden = !open;
-    arrange(list, open ? chats.map(rowFor) : []);
+    setText(first, t("folders.newChat", { project: label }));
+    arrange(list, !open ? [] : chats.length ? chats.map(rowFor) : [empty]);
   } });
 }
 
-export function chatList(nav, { onNew, manageButtons, onMenu }) {
+export function chatList(nav, { onNew, manageButtons, onMenu, onFolders, onProject, onNewIn }) {
   const rows = new Map(), groups = new Map();
   const folded = new Set(load("folded") || []);
-  let chats = [], current = "", showOld = false;
+  let projects = [], chats = [], current = "", showOld = false;
   const find = el("input", { class: "in", type: "search", "aria-label": t("list.find"), placeholder: t("list.find"), oninput: draw });
   const none = el("p", { class: "mute none", role: "status" });
   const live = el("div");
   const oldText = el("span"), oldList = el("ul");
   const oldButton = el("button", { type: "button", class: "fold old", "aria-expanded": "false", onclick: () => { showOld = !showOld; draw(); } }, icon("chevron-down"), oldText);
   const old = el("section", {}, oldButton, oldList);
+  const project = el("button", { type: "button", class: "newp", onclick: () => onProject(project) }, icon("layers"), t("folders.new"));
   nav.setAttribute("aria-label", t("app.chats"));
   nav.append(
     el("div", { class: "row find" }, find, iconButton("plus", t("list.new"), onNew)),
+    project,
     el("div", { class: "scroll" }, live, none, old),
     el("div", { class: "row foot" }, ...manageButtons()),
   );
@@ -87,21 +104,24 @@ export function chatList(nav, { onNew, manageButtons, onMenu }) {
   }
   function draw() {
     const words = find.value.trim().toLowerCase();
-    const hit = (chat) => !words || `${chat.title} ${leaf(chat.project)} ${chat.last_text}`.toLowerCase().includes(words);
+    const projectOf = (chat) => projects.find((item) => item.id === chat.group);
+    const hit = (chat) => !words || `${chat.title} ${projectOf(chat)?.name || leaf(chat.project)} ${chat.last_text}`.toLowerCase().includes(words);
     const shown = chats.filter(hit), byProject = new Map();
+    // A project without chats is listed too, or a new one could not be found again.
+    for (const item of projects) if (!chats.some((chat) => chat.group === item.id && !chat.archived) && item.name.toLowerCase().includes(words)) byProject.set(`project ${item.id}`, { several: item, path: item.folders[0].path, chats: [] });
     for (const chat of shown.filter((c) => !c.archived)) {
-      const key = chat.project ? pathKey(chat.project) : "";
-      if (!byProject.has(key)) byProject.set(key, { path: chat.project, chats: [] });
+      const several = projectOf(chat), key = several ? `project ${several.id}` : chat.project ? pathKey(chat.project) : "";
+      if (!byProject.has(key)) byProject.set(key, { several, path: chat.project, chats: [] });
       byProject.get(key).chats.push(chat);
     }
     // Two projects can have the same folder name. Then the folder above tells them apart.
     const names = new Map();
-    for (const key of new Set(chats.map((c) => c.project ? pathKey(c.project) : ""))) { const n = leaf(key).toLowerCase(); names.set(n, (names.get(n) || 0) + 1); }
+    for (const key of new Set(chats.filter((c) => !projectOf(c)).map((c) => c.project ? pathKey(c.project) : ""))) { const n = leaf(key).toLowerCase(); names.set(n, (names.get(n) || 0) + 1); }
     arrange(live, [...byProject].map(([key, group]) => {
-      if (!groups.has(key)) groups.set(key, makeGroup(() => { if (!folded.delete(key)) folded.add(key); save("folded", [...folded]); draw(); }));
+      if (!groups.has(key)) groups.set(key, makeGroup(() => { if (!folded.delete(key)) folded.add(key); save("folded", [...folded]); draw(); }, group.several ? "layers" : "folder", group.path && ((button) => onFolders(group.path, group.several?.id || "", button)), () => onNewIn(projects.find((item) => item.id === group.several.id))));
       const twin = names.get(leaf(key).toLowerCase()) > 1;
-      const label = !group.path ? t("list.noProject") : twin ? parts(group.path).slice(-2).join("/") : leaf(group.path);
-      groups.get(key).draw(label, group.path, group.chats, !!words || !folded.has(key), rowFor);
+      const label = group.several ? group.several.name : !group.path ? t("list.noProject") : twin ? parts(group.path).slice(-2).join("/") : leaf(group.path);
+      groups.get(key).draw(label, group.several ? group.several.folders.map((item) => item.path).join("\n") : group.path, group.chats, !!words || !folded.has(key), rowFor, group.several?.folders);
       return groups.get(key);
     }));
     const archived = shown.filter((c) => c.archived), open = showOld || !!words;
@@ -110,13 +130,14 @@ export function chatList(nav, { onNew, manageButtons, onMenu }) {
     setAttr(oldButton, "aria-expanded", open);
     oldList.hidden = !open;
     arrange(oldList, open ? archived.map(rowFor) : []);
-    setText(none, words && !shown.length ? t("list.none") : "");
+    setText(none, words && !shown.length && !byProject.size ? t("list.none") : "");
   }
   setInterval(() => { for (const row of rows.values()) if (row.since) row.tick(); }, 1000);
   return {
     find,
-    update(next, id) {
+    update(next, id, all) {
       chats = next;
+      projects = all;
       current = id;
       const ids = new Set(chats.map((c) => c.id));
       for (const id of rows.keys()) if (!ids.has(id)) rows.delete(id);

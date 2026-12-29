@@ -84,6 +84,7 @@ class MemoryBody(BaseModel):
 
 class NewChatBody(SendBody):
     project: str | None = None
+    group: str = ""
     models: dict[str, str | dict[str, str]] = {}
 
 
@@ -107,6 +108,19 @@ class NameBody(BaseModel):
 class FolderBody(BaseModel):
     path: str = Field(min_length=1, max_length=1000)
     pinned: bool = True
+    group: str = ""
+
+
+class PartBody(BaseModel):
+    path: str = Field(min_length=1, max_length=1000)
+    note: str = Field("", max_length=500)
+
+
+class ProjectBody(BaseModel):
+    id: str = ""
+    name: str = Field("", max_length=200)
+    folders: list[PartBody]
+    start: str = ""  # The folder that becomes a project.
 
 
 class CommandItem(BaseModel):
@@ -235,7 +249,7 @@ def get_chats() -> dict:
     project = agents.current_project()
     shared = getattr(app.state, "browser", None)
     browsing = sorted({space.chat for space in list(shared.spaces.values()) if space.pages}) if shared else []
-    return {"chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder()}
+    return {"chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
 
 
 @app.get("/api/settings")
@@ -256,7 +270,7 @@ def get_start() -> dict:
 
 @app.post("/api/chats")
 def post_chat(body: NewChatBody) -> dict:
-    return {"chat": agents.send_chat(None, body.message, body.project, body.models)}
+    return {"chat": agents.send_chat(None, body.message, body.project, body.models, body.group)}
 
 
 @app.get("/api/folders")
@@ -272,7 +286,17 @@ def post_folder_pin(body: FolderBody) -> dict:
 
 @app.post("/api/folders/default")
 def post_folder_default(body: FolderBody) -> dict:
-    return {"folder": agents.set_default_folder(body.path)}
+    return {"folder": agents.set_default_folder(body.path, body.group), "group": body.group}
+
+
+@app.post("/api/projects")
+def post_project(body: ProjectBody) -> dict:
+    return {"project": agents.save_project(body.id, body.name, [item.model_dump() for item in body.folders], body.start)}
+
+
+@app.delete("/api/projects/{project_id}")
+def delete_project(project_id: str) -> dict:
+    return {"folder": agents.remove_project(project_id)}
 
 
 @app.post("/api/folders/pick")
@@ -284,7 +308,7 @@ def post_folder_pick() -> dict:
 
 @app.post("/api/chats/{chat_id}/folder")
 def post_chat_folder(chat_id: str, body: FolderBody) -> dict:
-    return {"chat": agents.move_chat(chat_id, body.path)}
+    return {"chat": agents.move_chat(chat_id, body.path, body.group)}
 
 
 @app.post("/api/chats/{chat_id}/model")

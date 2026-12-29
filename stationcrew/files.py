@@ -210,9 +210,9 @@ def _encode(text: str, raw: bytes) -> bytes:
 
 def _who(root: Path) -> dict[str, Any]:
     """Who may have just changed a file here. who is empty when it could be several, agent is False when no agent worked."""
-    names, now = set(), datetime.now(timezone.utc)
+    names, now, cfg = set(), datetime.now(timezone.utc), agents.load_config()
     for chat in agents.list_chats():
-        if not chat.get("project") or os.path.normcase(chat["project"]) != os.path.normcase(str(root)):
+        if os.path.normcase(str(root)) not in {os.path.normcase(folder["path"]) for folder in agents.chat_folders(chat, cfg)}:
             continue
         if chat.get("working"):
             names |= {(chat["id"], item["who"]) for item in chat["working"].get("all") or [chat["working"]]}
