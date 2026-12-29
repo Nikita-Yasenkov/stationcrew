@@ -14,6 +14,8 @@ export function dock({ onAnswer, onOpen }) {
     draw(chat, shown) {
       node.hidden = !shown;
       if (!shown) return;
+      line.hidden = !chat;   // a new chat has nothing to say yet
+      if (!chat) { key = ""; card = null; node.replaceChildren(line); return; }
       const next = asking(chat) ? `${chat.id} ${chat.count}` : "";
       if (next !== key) {
         key = next;

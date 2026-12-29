@@ -9,6 +9,17 @@ export function sheet(title, body) {
   document.body.append(box);
   box.showModal();
 }
+// A window with a form of its own. Resolves to true when it is accepted.
+export function form({ title, body, yes, off }) {
+  return new Promise((resolve) => {
+    let done = false;
+    const box = el("dialog", { class: "dlg", "aria-labelledby": "dialog-title", onclose: () => { box.remove(); resolve(done); } },
+      el("form", { onsubmit: (e) => { e.preventDefault(); done = true; box.close(); } }, el("h2", { id: "dialog-title" }, title), ...body,
+        el("div", { class: "row end" }, el("button", { type: "button", class: "tb", autofocus: true, onclick: () => box.close() }, t("app.cancel")), el("button", { type: "submit", class: "tb pri", disabled: off }, yes))));
+    document.body.append(box);
+    box.showModal();
+  });
+}
 export function ask({ title, body, yes, bad, label, value }) {
   return new Promise((resolve) => {
     let answer = null;

@@ -20,6 +20,7 @@ from . import chats
 from . import files
 from . import security
 from . import mcps
+from . import providers
 from . import runs
 from . import skills
 from . import views
@@ -72,6 +73,7 @@ class SendBody(BaseModel):
 
 class MemoryBody(BaseModel):
     text: str = ""
+    before: str | None = None  # What the page was editing.
     project: str | None = None
 
 
@@ -411,6 +413,21 @@ def post_mcp_sign_in(body: McpBody) -> dict:
     return {"ok": True}
 
 
+@app.get("/api/providers")
+def get_providers() -> dict:
+    return {"providers": providers.check_all()}
+
+
+@app.get("/api/providers/{provider}")
+def get_provider(provider: str) -> dict:
+    return {"provider": providers.check(provider)}
+
+
+@app.post("/api/providers/{provider}/sign-in")
+def post_provider_sign_in(provider: str) -> dict:
+    return providers.sign_in(provider)
+
+
 @app.get("/api/presets")
 def get_presets() -> dict:
     return {
@@ -529,12 +546,14 @@ def reset_commands() -> dict:
 @app.get("/api/memory")
 def get_memory(project: str | None = None) -> dict:
     folder = agents.known_folder(project)
-    return {"text": agents.team.read_memory(folder), "path": str(agents.team.memory_path(folder))}
+    return {"text": agents.team.whole_memory(folder), "path": str(agents.team.memory_path(folder))}
 
 
 @app.post("/api/memory")
 def post_memory(body: MemoryBody) -> dict:
     folder = agents.known_folder(body.project)
+    if body.before is not None and body.before != agents.team.whole_memory(folder):
+        raise HTTPException(409, "An agent changed the memory while you were editing. Copy your text, then open this page again.")
     return {"text": agents.team.write_memory(body.text, folder), "path": str(agents.team.memory_path(folder))}
 
 

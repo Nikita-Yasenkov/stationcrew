@@ -56,7 +56,7 @@ function makeGroup(onFold) {
   } });
 }
 
-export function chatList(nav, { onNew, onSettings, onMenu }) {
+export function chatList(nav, { onNew, manageButtons, onMenu }) {
   const rows = new Map(), groups = new Map();
   const folded = new Set(load("folded") || []);
   let chats = [], current = "", showOld = false;
@@ -70,7 +70,7 @@ export function chatList(nav, { onNew, onSettings, onMenu }) {
   nav.append(
     el("div", { class: "row find" }, find, iconButton("plus", t("list.new"), onNew)),
     el("div", { class: "scroll" }, live, none, old),
-    el("div", { class: "row foot" }, iconButton("settings", t("top.settings"), (e) => onSettings(e.currentTarget), { "aria-haspopup": "menu", "aria-expanded": "false" })),
+    el("div", { class: "row foot" }, ...manageButtons()),
   );
 
   function rowFor(chat) {

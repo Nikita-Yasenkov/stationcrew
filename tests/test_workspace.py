@@ -26,9 +26,12 @@ if str(ROOT) not in sys.path:
 from stationcrew import agents  # noqa: E402
 from stationcrew import browser  # noqa: E402
 from stationcrew import chats  # noqa: E402
+from stationcrew import mcps  # noqa: E402
 from stationcrew import paths  # noqa: E402
+from stationcrew import providers  # noqa: E402
 from stationcrew import security  # noqa: E402
 from stationcrew import server  # noqa: E402
+from stationcrew import team as crew  # noqa: E402
 from stationcrew import views  # noqa: E402
 from tests.test_browser import has_browser  # noqa: E402
 
@@ -98,6 +101,10 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.started_with: dict[str, Any] = {}
         self.send_error = ""
         self.available = True
+        self.signed: list[str] = []
+        self.checked: list[str] = []
+        self.states = {"claude": "ready", "codex": "sign", "cursor": "none"}
+        self.window = True
         since = (datetime.now(timezone.utc) - timedelta(seconds=75)).isoformat()
         team = [{"who": who, "since": since, "note": ""} for who in ("tester", "researcher")]
         self.chats = [
@@ -117,8 +124,15 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agents, "send_chat", side_effect=self.send),
             mock.patch.object(agents, "stop_chat", side_effect=lambda number: self.working.pop(number, None)),
             mock.patch.object(agents, "chat_status", side_effect=lambda item, loops: {**item, "working": self.working.get(item["id"])}),
+            # Skills, servers and agent files are read from the user's folder, and servers are saved there.
+            mock.patch.object(Path, "home", return_value=Path(tmp.name).resolve() / "user"),
+            mock.patch.object(mcps, "_cli", side_effect=self.cli),
+            mock.patch.object(mcps, "sign_in", side_effect=self.signed.append),
+            mock.patch.object(providers, "check", side_effect=self.provider),
+            mock.patch.object(providers, "sign_in", side_effect=self.sign_in),
             mock.patch.object(agents, "list_models", side_effect=self.models),
             mock.patch.object(agents, "list_skills", return_value=[{"name": name, "description": f"About {name}"} for name in ("review", "release", "test")]),
+            mock.patch.object(agents, "sync_skills"),
             mock.patch.object(agents, "default_folder", side_effect=lambda: self.default),
             mock.patch.object(agents, "list_folders", return_value={"folders": folders, "nearby": [], "default": None}),
             mock.patch.object(agents, "set_default_folder", side_effect=self.set_default),
@@ -188,6 +202,18 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             "models": [{"id": name, "label": name.capitalize(), "efforts": ["low", "high"] if name != "haiku" else []} for name in names],
             "default": names[0] if names else "", "efforts": ["low", "high"] if names else [], "available": self.available and runtime != "cursor",
         }
+
+    def cli(self, runtime: str, args: list[str], *_: Any, **__: Any) -> str:
+        return "docs: https://docs.dev - ! Needs authentication\n" if args == ["list"] else ""
+
+    def provider(self, name: str) -> dict[str, Any]:
+        self.checked.append(name)
+        full = {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor"}[name]
+        return {"id": name, "name": full, "install": "" if name == "cursor" else f"install {name}", "link": f"https://{name}.example/", "state": self.states[name], "known": True}
+
+    def sign_in(self, name: str) -> dict[str, Any]:
+        self.signed.append(name)
+        return {"opened": self.window, "command": f"{name} login"}
 
     async def open(self, number: str) -> None:
         await self.js(f"location.hash = '#/chat/{number}'")
@@ -291,9 +317,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelectorAll('[role=menu] button')[1].click()")
         await self.until("document.querySelector('h1:not([hidden] *, [hidden])').textContent === 'What should the team build in docs?'")
         self.assertEqual(self.default, "/home/me/docs")
+        await self.manage("Settings")
         for index, color in ((2, "rgb(28, 28, 27)"), (1, "rgb(255, 255, 255)")):
-            await self.js("document.querySelector('.foot button').click()")
-            await self.js(f"document.querySelectorAll('[role=menu] button')[{index}].click()")
+            await self.js(f"document.querySelectorAll('.seg button')[{index}].click()")
             self.assertEqual(await self.js("getComputedStyle(document.body).backgroundColor"), color)
         await self.browser.navigate(self.tab, self.address)
         self.assertEqual(await self.js("document.documentElement.dataset.theme"), "light")
@@ -620,7 +646,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.js(f"0 <= {top % 0} && {top % 0} < 40"))
         await self.js("[...document.querySelectorAll('.job')].at(-1).click()")
         await self.until("(e => e.scrollHeight - e.scrollTop - e.clientHeight < 5)(document.querySelector('.steps'))")
-        self.assertEqual(await self.js("document.querySelectorAll('.work [role=tab]').length"), 2, "the same run opened twice")
+        self.assertEqual(await self.js("document.querySelectorAll('.work:not(.manage) [role=tab]').length"), 2, "the same run opened twice")
         self.assertEqual(await self.js("document.querySelectorAll('.steps strong').length"), 1)
         # New steps are added below, and the old ones stay the same elements.
         await self.js("window.kept = document.querySelector('.steps .told')")
@@ -670,7 +696,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.browser.navigate(self.tab, "about:blank")
         await self.browser.cdp.send("Storage.clearDataForOrigin", {"origin": self.address.rsplit("/", 1)[0], "storageTypes": "local_storage"}, self.tab.page.session)
         await self.browser.navigate(self.tab, f"{self.address}#/chat/1")
-        await self.until("document.querySelectorAll('.work [role=tab]').length === 3")
+        await self.until("document.querySelectorAll('.work:not(.manage) [role=tab]').length === 3")
         self.assertEqual(await self.js(tabs), [["Crew", "Tester*"], ["Implementer*"]])
         self.assertEqual(await self.js("document.querySelector('textarea').value"), "Not sent")
         # Closing a pane can be undone. Closing the last tab gives the chat the full width again.
@@ -727,7 +753,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.chats = [{**item, "project": str(root)} if item["id"] == "1" else item for item in self.chats]
         return root
 
-    TABS = "[...document.querySelectorAll('.work [role=tab]')].map(b => b.innerText + (b.getAttribute('aria-selected') === 'true' ? '*' : ''))"
+    TABS = "[...document.querySelectorAll('.work:not(.manage) [role=tab]')].map(b => b.innerText + (b.getAttribute('aria-selected') === 'true' ? '*' : ''))"
     FILE = "[...document.querySelectorAll('.file')].find(e => e.offsetParent)"
 
     async def row(self, name: str) -> None:
@@ -764,7 +790,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js(f"{links}[4].click()")
         await self.until("document.querySelector('.toast')?.innerText.includes('gone.ts was not found')")
         # The page follows the disk, and does not move.
-        await self.js("[...document.querySelectorAll('.work [role=tab]')][0].click()")
+        await self.js("[...document.querySelectorAll('.work:not(.manage) [role=tab]')][0].click()")
         await self.js(f"{self.FILE}.scrollTop = 1000")
         (root / "src" / "export.ts").write_text("".join(f"new {n}\n" for n in range(1, 201)), encoding="utf-8")
         await self.until(f"{self.FILE}.innerText.includes('new 60')")
@@ -896,6 +922,259 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             # The page rearranges itself just after the window changes.
             await self.until(f"document.documentElement.dataset.docked === '{str(width < 1000).lower()}' && document.documentElement.scrollWidth <= innerWidth")
 
+
+    LINES = "[...document.querySelectorAll('.manage .li .open b')].map(e => e.innerText)"
+    ALERT = "document.querySelector('.manage .bad').innerText"
+
+    async def manage(self, area: str, tab: str = "") -> None:
+        """Open Team, Connections or Settings from the chat list."""
+        await self.js(f"[...document.querySelectorAll('.mg')].find(e => e.offsetParent && e.title.startsWith({json.dumps(area)}) && e.ariaPressed !== 'true')?.click()")
+        await self.until("!document.querySelector('.manage').hidden")
+        if tab:
+            await self.js(f"[...document.querySelectorAll('.sub button')].find(e => e.innerText.trim() === {json.dumps(tab)}).click()")
+            await self.until(f"document.querySelector('.sub [aria-selected=true]').innerText.trim() === {json.dumps(tab)}")
+
+    async def press(self, text: str, where: str = ".manage") -> None:
+        """Press a button by its text or its label."""
+        find = f"[...document.querySelectorAll('{where} button')].find(e => e.offsetParent && !e.disabled && [e.innerText.trim(), e.getAttribute('aria-label')].includes({json.dumps(text)}))"
+        await self.until(find)
+        await self.js(f"{find}.click()")
+
+    async def item(self, name: str) -> None:
+        find = f"[...document.querySelectorAll('.manage .li button.open')].find(e => e.querySelector('b').innerText === {json.dumps(name)})"
+        await self.until(find)
+        await self.js(f"{find}.click()")
+
+    async def fill(self, label: str, text: str) -> None:
+        find = f"[...document.querySelectorAll('.manage .f')].find(e => !e.hidden && e.querySelector('label')?.innerText === {json.dumps(label)}).querySelector('input, textarea, select')"
+        await self.js(f"(() => {{ const e = {find}; e.focus(); e.value = {json.dumps(text)}; e.dispatchEvent(new Event('input', {{ bubbles: true }})); e.dispatchEvent(new Event('change', {{ bubbles: true }})); }})()")
+
+    async def test_managing_agents(self) -> None:
+        await self.manage("Team")
+        await self.until(f"{self.LINES}.length > 3")
+        self.assertEqual((await self.js(self.LINES))[0], "Orchestrator")
+        # Edit, then undo.
+        await self.item("Tester")
+        self.assertEqual(await self.js("document.querySelector('.manage h1').innerText"), "Tester")
+        await self.fill("Role", "Breaks things")
+        await self.press("Save")
+        await self.until("document.querySelector('.manage .page')?.innerText.includes('Breaks things')")
+        self.assertEqual(agents.agent_configs()["tester"]["role"], "Breaks things")
+        self.assertTrue(await self.js("document.querySelector('.manage').contains(document.activeElement)"))
+        await self.press("Undo", "body")
+        await self.until("!document.querySelector('.manage .page')?.innerText.includes('Breaks things')")
+        # A copy is a new agent.
+        await self.press("More for Tester")
+        await self.menu("Duplicate")
+        await self.until("document.querySelector('.manage form')")
+        await self.press("Save")
+        await self.until(f"{self.LINES}.includes('Tester 2') || {self.LINES}.includes('Tester-2')")
+        self.assertIn("tester-2", agents.agent_configs())
+        # Delete and restore.
+        await self.press("More for Tester")
+        await self.menu("Delete agent")
+        await self.press("Restore")
+        await self.until("![...document.querySelectorAll('.manage button')].some(e => e.innerText.trim() === 'Restore')")
+        self.assertIn("tester", agents.agent_configs())
+        # A name that is taken says so and keeps the form.
+        await self.press("New agent")
+        await self.fill("Name", "tester")
+        await self.fill("Role", "Again")
+        await self.fill("Instructions", "Test.")
+        await self.press("Save")
+        await self.until(self.ALERT)
+        # Leaving asks first, everywhere.
+        await self.js("document.querySelector('.manage [aria-label^=Close]').click()")
+        await self.press("Cancel", "dialog")
+        self.assertFalse(await self.js("document.querySelector('.manage').hidden"))
+        await self.js("location.hash = '#/chat/3'")
+        await self.until("document.querySelector('[aria-current]')?.href.endsWith('/3')")
+        self.assertFalse(await self.js("document.querySelector('.manage').hidden"))
+        await self.js("document.querySelector('.manage [aria-label^=Close]').click()")
+        await self.until("document.querySelector('dialog')")
+        await self.js("[...document.querySelectorAll('dialog button')].at(-1).click()")
+        await self.until("document.querySelector('.manage').hidden")
+
+    async def test_importing_agents(self) -> None:
+        folder = self.home / "user" / ".claude" / "agents"
+        folder.mkdir(parents=True)
+        (folder / "helper.md").write_text("---\nname: helper\ndescription: Helps <b>out</b>.\ntools: Read\n---\nHelp.", encoding="utf-8")
+        (folder / "tester.md").write_text("---\nname: tester\ndescription: Tests.\n---\nTest.", encoding="utf-8")
+        await self.manage("Team")
+        await self.press("Import")
+        await self.until("document.querySelectorAll('dialog input').length === 2")
+        self.assertEqual(await self.js("[...document.querySelectorAll('dialog input')].map(e => [e.checked, e.disabled])"), [[True, False], [False, True]])
+        await self.press("Import", "dialog")
+        await self.until(f"{self.LINES}.includes('Helper')")
+        self.assertIn("Use only these tools: Read.", agents.agent_configs()["helper"]["instructions"])
+
+    async def test_reading_and_editing_skills(self) -> None:
+        root = self.home / "user" / ".claude" / "skills"
+        text = "---\nname: tidy\ndescription: Tidies up.\n---\n# Tidy\n\nRead [the notes](notes.md), not `src/app.ts:3`. <img src=x onerror=alert(1)>\n"
+        for name, data in {"tidy/SKILL.md": text, "tidy/notes.md": "Some **notes**\n", "synced/far/SKILL.md": text.replace("tidy", "far")}.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(data, encoding="utf-8")
+        await self.manage("Team", "Skills")
+        await self.until(f"{self.LINES}.join() === 'tidy,far'")
+        await self.js("(() => { const e = document.querySelector('.manage .filt select'); e.value = 'mine'; e.dispatchEvent(new Event('change')); })()")
+        self.assertEqual(await self.js(self.LINES), ["tidy"])
+        await self.item("tidy")
+        await self.until("document.querySelector('.manage .doc h1')")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.manage .doc a')].map(e => e.innerText)"), ["the notes"])
+        self.assertFalse(await self.js("!!document.querySelector('.manage .doc img[onerror]')"))
+        self.assertNotIn("description:", await self.js("document.querySelector('.manage .doc').textContent"))
+        await self.js("document.querySelector('.manage .doc a').click()")
+        await self.until("document.querySelector('.manage h1').innerText === 'notes.md'")
+        await self.press("Back")
+        await self.until("document.querySelector('.manage h1').innerText === 'tidy'")
+        await self.press("Edit")
+        await self.js("(() => { const e = document.querySelector('.manage textarea'); e.value = 'broken'; e.dispatchEvent(new Event('input', { bubbles: true })); })()")
+        await self.press("Save")
+        await self.until(self.ALERT)
+        await self.js(f"(() => {{ const e = document.querySelector('.manage textarea'); e.value = {json.dumps(text)} + 'More'; e.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()")
+        await self.press("Save")
+        await self.until("document.querySelector('.manage .doc')?.textContent.includes('More')")
+        self.assertTrue((root / "tidy/SKILL.md").read_text(encoding="utf-8").rstrip().endswith("More"))
+        await self.press("Undo", "body")
+        await self.until("!document.querySelector('.manage .doc').textContent.includes('More')")
+        # Synced skills can only be read.
+        await self.press("Back")
+        await self.js("(() => { const e = document.querySelector('.manage .filt select'); e.value = 'all'; e.dispatchEvent(new Event('change')); })()")
+        await self.item("far")
+        await self.until("document.querySelector('.manage .doc')?.textContent.includes('Read-only')")
+        self.assertFalse(await self.js("[...document.querySelectorAll('.manage button')].some(e => e.offsetParent && e.innerText.trim() === 'Edit')"))
+
+    async def test_commands(self) -> None:
+        saved = lambda: {item["name"]: item for item in json.loads(paths.CONFIG_PATH.read_text(encoding="utf-8")).get("commands", [])}  # noqa: E731
+        await self.manage("Team", "Commands")
+        await self.until(f"{self.LINES}.includes('HANDOFF')")
+        count = len(await self.js(self.LINES))
+        await self.js("document.querySelector('.manage [role=switch][aria-label=KILL]').click()")
+        await self.until("document.querySelector('.manage [role=switch][aria-label=KILL]').getAttribute('aria-checked') === 'false'")
+        end = time.monotonic() + 5
+        while saved().get("KILL", {}).get("enabled") is not False and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        self.assertFalse(saved()["KILL"]["enabled"])
+        await self.press("New command")
+        await self.fill("Name", "question")
+        await self.press("Save")
+        await self.until(f"{self.LINES}.includes('QUESTION')")
+        await self.press("More for QUESTION")
+        await self.menu("Delete command")
+        await self.until(f"{self.LINES}.length === {count}")
+        await self.press("Reset commands")
+        await self.press("Reset commands", "dialog")
+        await self.until("document.querySelector('.manage [role=switch][aria-label=KILL]').getAttribute('aria-checked') === 'true'")
+
+    async def test_project_memory(self) -> None:
+        root = self.shop()
+        long = "a" * 5000
+        crew.write_memory(long, root)
+        await self.open("1")
+        await self.manage("Team", "Memory")
+        await self.until("document.querySelector('.manage textarea')?.value.length === 5000")
+        self.assertIn("4,000", await self.js("document.querySelector('.manage .asked').innerText"))
+        await self.fill("Memory", long + " mine")
+        await self.press("Save")
+        await self.until("document.querySelector('.manage .tb.pri').disabled")
+        self.assertEqual(crew.whole_memory(root), long + " mine")
+        # An agent writes while the user types: nobody's text is lost.
+        await self.fill("Memory", "from the user")
+        crew.write_memory("from an agent", root)
+        await self.press("Save")
+        await self.until(self.ALERT)
+        self.assertEqual(crew.whole_memory(root), "from an agent")
+        self.assertEqual(await self.js("document.querySelector('.manage textarea').value"), "from the user")
+
+    async def test_providers(self) -> None:
+        await self.manage("Connections")
+        groups = "[...document.querySelectorAll('.manage .part')].map(e => e.innerText.replace(/\\s+/g, ' ').trim())"
+        await self.until(f"{groups}.length === 3 && !document.querySelector('.manage .page').innerText.includes('Checking')")
+        self.assertEqual(await self.js(self.LINES), ["Codex", "Claude Code", "Cursor"])
+        # Installing: a command where there is one, a link always.
+        await self.press("Install")
+        await self.until("document.querySelector('dialog a')")
+        self.assertEqual(await self.js("[document.querySelector('dialog a').href, !!document.querySelector('dialog code')]"), ["https://cursor.example/", False])
+        await self.browser.press(self.tab, "Escape")
+        await self.until("!document.querySelector('dialog')")
+        # The checks start each provider, so they don't repeat until a sign-in is under way.
+        before = len(self.checked)
+        await asyncio.sleep(6)
+        self.assertEqual(len(self.checked), before)
+        await self.press("Sign in")
+        await self.until("document.querySelector('.manage .st.run')")
+        self.assertEqual(self.signed, ["codex"])
+        self.states["codex"] = "ready"
+        await self.until(f"{groups}.length === 2", 12)
+        # Where no window can open, the command is shown.
+        self.states["codex"], self.window = "sign", False
+        await self.press("Check all again")
+        await self.press("Sign in")
+        await self.until("document.querySelector('dialog code')?.innerText === 'codex login'")
+
+    async def test_mcp_servers(self) -> None:
+        user = self.home / "user"
+        user.mkdir(exist_ok=True)
+        (user / ".claude.json").write_text(json.dumps({"mcpServers": {"docs": {"url": "https://u:secret1@docs.dev/mcp?key=secret2"}}}), encoding="utf-8")
+        await self.manage("Connections", "MCP servers")
+        await self.until(f"{self.LINES}.join() === 'docs'")
+        self.assertNotIn("secret", await self.js("document.body.innerHTML"))
+        await self.js("document.querySelector('.manage [role=switch]').click()")
+        end = time.monotonic() + 5
+        while mcps.catalog()[0]["on"] and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        self.assertFalse(mcps.catalog()[0]["on"])
+        await self.press("Check connections")
+        await self.press("Sign in")
+        end = time.monotonic() + 5
+        while not self.signed and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        self.assertEqual(self.signed, ["claude:docs"])
+        # Add one to Cursor, with a key.
+        await self.press("Add server")
+        await self.fill("Name", "board")
+        await self.fill("Web address", "https://board.dev/mcp")
+        await self.fill("Headers, one per line (optional)", "no colon")
+        await self.js("[...document.querySelectorAll('.manage [type=checkbox]')].forEach(e => { if (e.checked !== (e.value === 'cursor')) e.click(); })")
+        await self.press("Save")
+        await self.until(self.ALERT)
+        await self.fill("Headers, one per line (optional)", "Authorization: Bearer top:secret")
+        await self.press("Save")
+        await self.until(f"{self.LINES}.includes('board')")
+        config = json.loads((user / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["mcpServers"]["board"]["headers"], {"Authorization": "Bearer top:secret"})
+        self.assertNotIn("top:secret", await self.js("document.body.innerHTML"))
+        await self.press("More for board")
+        await self.menu("Remove")
+        await self.press("Remove", "dialog")
+        await self.until(f"{self.LINES}.join() === 'docs'")
+        self.assertEqual(json.loads((user / ".cursor" / "mcp.json").read_text(encoding="utf-8"))["mcpServers"], {})
+
+    async def test_managing_covers_the_panes_and_gives_them_back(self) -> None:
+        self.member("1", "tester", "Working on it")
+        await self.open("1")
+        await self.js("document.querySelector('.tooling [aria-label=Crew]').click()")
+        await self.until("document.querySelector('.work:not(.manage)').offsetParent")
+        panes = await self.js(self.TABS)
+        await self.manage("Settings", "Shortcuts")
+        self.assertFalse(await self.js("!!document.querySelector('.work:not(.manage)').offsetParent"))
+        await self.browser.press(self.tab, "ArrowLeft")
+        await self.until("document.querySelector('.sub [aria-selected=true]') === document.activeElement && document.activeElement.innerText.trim() !== 'Shortcuts'")
+        await self.js("document.querySelector('.manage [aria-label^=Close]').click()")
+        await self.until("document.querySelector('.work:not(.manage)').offsetParent")
+        self.assertEqual(await self.js(self.TABS), panes)
+        self.assertEqual(await self.js("[document.querySelector('.manage').hidden, document.activeElement.tagName]"), [True, "TEXTAREA"])
+        # On a phone it takes the whole width, with a way back, and nothing sticks out sideways.
+        await self.size(390)
+        await self.js("document.querySelector('[aria-controls=chats]').click()")
+        await self.manage("Team")
+        await self.until(f"{self.LINES}.length > 3")
+        self.assertEqual(await self.js("[document.documentElement.scrollWidth, Math.round(document.querySelector('.manage').getBoundingClientRect().width)]"), [390, 390])
+        await self.item("Tester")
+        self.assertEqual(await self.js("document.documentElement.scrollWidth"), 390)
+        await self.js("document.querySelector('.manage [aria-label^=Close]').click()")
+        await self.until("document.querySelector('.manage').hidden")
+        self.assertEqual(await self.js("document.querySelectorAll('.mg').length"), 6)
 
 if __name__ == "__main__":
     unittest.main()

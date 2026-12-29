@@ -2,25 +2,27 @@
 import { t, el, icon, api, setText, setAttr } from "./util.js";
 import { openPanel } from "./menu.js";
 
-const NAMES = { claude: "Claude Code", codex: "Codex", cursor: "Cursor" };
+export const NAMES = { claude: "Claude Code", codex: "Codex", cursor: "Cursor" };
 const EFFORTS = { low: "agent.low", medium: "agent.medium", high: "agent.high", xhigh: "effort.xhigh", max: "effort.max" };
-const effortName = (level) => EFFORTS[level] ? t(EFFORTS[level]) : level[0].toUpperCase() + level.slice(1);
+export const effortName = (level) => EFFORTS[level] ? t(EFFORTS[level]) : level[0].toUpperCase() + level.slice(1);
 const offers = {};   // provider -> what the server says it offers
 let agents = [], master = null;
 export const presets = () => agents;
+export const offerOf = (id) => offers[id];
+export function setPresets(data) { agents = data.presets; master = agents.find((agent) => agent.master) || null; }
 
 // null until every provider has answered. A provider that couldn't be checked may still work.
 export const anyReady = () => Object.keys(NAMES).every((id) => offers[id]) ? Object.values(offers).some((offer) => offer.available) : null;
 export async function loadModels(changed) {
   await Promise.all([
-    api("presets").then((data) => { agents = data.presets; master = data.presets.find((agent) => agent.master) || null; }).catch(() => {}),
+    api("presets").then(setPresets).catch(() => {}),
     ...Object.keys(NAMES).map((id) => api(`models/${id}`).then((offer) => { offers[id] = offer; changed(); }).catch(() => {})),
   ]);
   changed();
 }
 
-const labelOf = (runtime, id) => offers[runtime]?.models.find((model) => model.id === id)?.label || id;
-const effortsOf = (runtime, model) => offers[runtime]?.models.find((item) => item.id === model)?.efforts || offers[runtime]?.efforts || [];
+export const labelOf = (runtime, id) => offers[runtime]?.models.find((model) => model.id === id)?.label || id;
+export const effortsOf = (runtime, model) => offers[runtime]?.models.find((item) => item.id === model)?.efforts || offers[runtime]?.efforts || [];
 // choice: what this chat picked. own: the master's usual settings, which only fit its own provider.
 function resolve(choice, own) {
   const runtime = choice?.runtime || own?.runtime || "claude", usual = own && runtime === own.runtime ? own : {};

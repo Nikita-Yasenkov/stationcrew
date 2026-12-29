@@ -88,6 +88,12 @@ def read_memory(project: str | Path | None = None) -> str:
     return path.read_text(encoding="utf-8")[:MEMORY_LIMIT].strip()
 
 
+def whole_memory(project: str | Path | None = None) -> str:
+    """All of it, for editing. Agents only get the start, but saving must not lose the rest."""
+    path = memory_path(project)
+    return path.read_text(encoding="utf-8").strip() if path.exists() else ""
+
+
 def write_memory(text: str, project: str | Path | None = None) -> str:
     cleaned = (text or "").strip()
     path = memory_path(project)

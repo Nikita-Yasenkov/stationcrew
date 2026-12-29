@@ -3,7 +3,7 @@ import { t, icon, setAttr } from "./util.js";
 
 const ICONS = {
   run: "loader-circle", ask: "message-circle-question-mark", fail: "triangle-alert",
-  stop: "circle-stop", ok: "circle-check", idle: "moon",
+  stop: "circle-stop", ok: "circle-check", idle: "moon", sign: "log-in",
 };
 export function showStatus(node, kind) {
   if (node.kind === kind) return;

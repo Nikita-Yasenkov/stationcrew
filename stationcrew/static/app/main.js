@@ -9,6 +9,7 @@ import { crewOf } from "./crew.js";
 import { dock } from "./dock.js";
 import { loadViews, sendViews, forgetView } from "./views.js";
 import { workArea, grip } from "./work.js";
+import { manageArea, PAGES } from "./manage.js";
 import { ask, sheet, dialogOpen } from "./dialog.js";
 import { needsButton } from "./needs.js";
 import { openPalette } from "./palette.js";
@@ -19,7 +20,7 @@ import { asking, needsYou, endOf } from "./status.js";
 const $ = (id) => document.getElementById(id), root = document.documentElement;
 const wide = matchMedia("(min-width: 1000px)");
 let chats = [], folder = null, loaded = false, floating = false;
-let bar, list, view, log, box, needs, work, docked, chatSize, wantCard = "", side = "chat";   // side: what a narrow window shows
+let bar, list, view, log, box, needs, work, manage, docked, chatSize, wantCard = "", side = "chat";   // side: what a narrow window shows
 let talk = null, newModel = null;   // the open chat with its events; the model picked for the next new chat
 
 const openId = () => decodeURIComponent(location.hash.match(/^#\/chat\/([^/]+)$/)?.[1] || "");
@@ -64,8 +65,10 @@ function foldList(show, focus = true) {
 
 /* ---------- chat and work, side by side or one at a time ---------- */
 const talkReady = () => !!talk && talk.chat.id === openChat()?.id;
-const workShown = () => talkReady() && work.has() && (wide.matches || side === "work");
-const isDocked = () => workShown() && (!wide.matches || work.wide());
+// Team, Connections and Settings take the place of the work, with or without an open chat.
+const hasWork = () => !!manage.area() || (talkReady() && work.has());
+const workShown = () => hasWork() && (wide.matches || side === "work");
+const isDocked = () => workShown() && (!wide.matches || (!manage.area() && work.wide()));
 function place() {
   const shown = workShown(), float = String(!wide.matches || (shown && innerWidth < 1161));
   if (root.dataset.float !== float) { root.dataset.float = float; floating = false; }
@@ -75,16 +78,16 @@ function place() {
   if (!chatSize.node.hidden) chatSize.place();
   drawList();
 }
-function openRun(who, back) { side = "work"; work.openRun(who, back); }
+async function openRun(who, back) { if (await manage.close()) { side = "work"; work.openRun(who, back); } }
 const TOOLS = { file: ["files", "top.files"], web: ["globe", "top.browser"], crew: ["activity", "top.crew"] };
-function openTool(kind) {
-  if (!talkReady()) return;
+async function openTool(kind) {
+  if (!talkReady() || !await manage.close()) return;
   side = "work";
   work.bring(kind);
   dropGone(openChat());
 }
 function toggleTool(kind) {
-  if (!workShown() || !work.showing(kind)) { openTool(kind); return; }
+  if (!workShown() || manage.area() || !work.showing(kind)) { openTool(kind); return; }
   work.putAway(kind);
   if (work.has()) box.focus();
 }
@@ -107,6 +110,7 @@ async function openPath(text, near = "") {
   } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); return; }
   if (openId() !== chat.id) return;
   if (got.kind === "dir" && !got.inside) { toast(t("file.outside")); return; }
+  if (!await manage.close()) return;
   side = "work";
   if (got.kind === "dir") work.openFolder(got.path); else work.openFile(got.inside ? got.path : got.full, Number(line || 0));
 }
@@ -118,28 +122,36 @@ async function findFiles(text) {
 }
 function toChat() {
   side = "chat";
-  if (wide.matches && work.wide()) work.toggleWide(); else draw();
+  if (wide.matches && !manage.area() && work.wide()) work.toggleWide(); else draw();
   box.focus(true);
 }
 const tabExists = (tab) => ["crew", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
 
 /* ---------- menus ---------- */
-function themeMenu(button) {
-  openMenu(button, [...themes(), "-", { icon: "keyboard", label: t("set.keys"), run: showKeys }], t("top.settings"));
+let sideBefore = "chat";   // where a narrow window goes back to
+async function openManage(area, tab) {
+  if (!manage.area()) sideBefore = side;
+  if (!await manage.open(area, tab)) return;
+  if (floating) foldList(false, false);
+  side = "work";
+  draw();
+  manage.focus();
 }
+async function toggleManage(area) { if (manage.area() === area && workShown()) { if (await manage.close()) box.focus(); } else openManage(area); }
+const manageButtons = () => Object.entries(PAGES).map(([area, page]) => Object.assign(iconButton(page.icon, t(page.label), () => toggleManage(area), { "aria-pressed": "false", class: "ib mg" }), { area }));
 function themes() {
-  const now = root.dataset.theme || "";
-  const pick = (value) => () => { if (value) root.dataset.theme = value; else delete root.dataset.theme; save("theme", value); };
-  return [["", "sun-moon", "set.system"], ["light", "sun", "set.light"], ["dark", "moon", "set.dark"]]
-    .map(([value, name, label]) => ({ icon: name, label: t("app.theme", { theme: t(label) }), checked: now === value, run: pick(value) }));
+  const pick = (value) => { if (value) root.dataset.theme = value; else delete root.dataset.theme; save("theme", value); };
+  return { now: root.dataset.theme || "", pick, options: [["", "sun-moon", t("set.system")], ["light", "sun", t("set.light")], ["dark", "moon", t("set.dark")]] };
 }
-function showKeys() {
-  const rows = [
+function keyRows() {
+  return [
     ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["top.files", keys("E", true)], ["chat.stop", keys(".", true)], ["set.keys", keys("/")],
     ["key.areas", "F6"], ["key.areasBack", MAC ? "⇧F6" : "Shift+F6"], ["chat.send", MAC ? "Return" : "Enter"], ["key.line", MAC ? "⇧Return" : "Shift+Enter"],
     ["chat.commands", "/"], ["key.menu", MAC ? t("key.more") : "Shift+F10"], ["key.close", "Esc"], ["key.leave", MAC ? "⇧Esc" : "Shift+Esc"],
-  ];
-  sheet(t("set.keys"), el("dl", { class: "keys" }, ...rows.flatMap(([label, combo]) => [el("dt", {}, t(label)), el("dd", {}, el("kbd", {}, combo))])));
+  ].map(([label, combo]) => [t(label), combo]);
+}
+function showKeys() {
+  sheet(t("set.keys"), el("dl", { class: "keys" }, ...keyRows().flatMap(([label, combo]) => [el("dt", {}, label), el("dd", {}, el("kbd", {}, combo))])));
 }
 function palette() {
   if (!loaded) return;
@@ -151,11 +163,12 @@ function palette() {
     ...(chat?.working ? [{ icon: "circle-stop", label: t("chat.stop"), keys: keys(".", true), run: () => stop(chat) }] : []),
     { icon: "panel-left", label: t("pal.list"), keys: keys("B"), run: () => foldList(!listShown()) },
     ...(chat ? Object.entries(TOOLS).map(([kind, [name, label]]) => ({ icon: name, label: t(label), keys: kind === "file" ? keys("E", true) : "", run: () => openTool(kind) })) : []),
-    ...(chat && work.has() && wide.matches ? [{ icon: "maximize-2", label: t("pal.wide"), run: () => work.toggleWide() }] : []),
+    ...(chat && work.has() && wide.matches && !manage.area() ? [{ icon: "maximize-2", label: t("pal.wide"), run: () => work.toggleWide() }] : []),
     ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? leaf(item.project) : "", run: go(item.id) })),
     ...folders.map((path) => ({ icon: "folder", label: t("app.newIn", { project: leaf(path) }), hint: path, run: () => run(() => useFolder(path)) })),
     { icon: "folder-open", label: t("project.open"), run: pickFolder },
-    ...themes(),
+    ...Object.entries(PAGES).flatMap(([area, page]) => Object.entries(page.tabs).map(([tab, [name, label]]) => ({ icon: name, label: t(label), hint: t(page.label), run: () => openManage(area, tab) }))),
+    ...themes().options.map(([value, name, label]) => ({ icon: name, label: t("app.theme", { theme: label }), run: () => themes().pick(value) })),
     { icon: "keyboard", label: t("set.keys"), keys: keys("/"), run: showKeys },
   ], findFiles);
 }
@@ -260,7 +273,7 @@ function build() {
   const fold = iconButton("panel-left", `${t("top.list")} (${keys("B")})`, () => foldList(!listShown()), { "aria-controls": "chats" });
   const projectName = el("span", { class: "el" }), chatName = el("span", { class: "el" });
   const projectButton = el("button", { type: "button", class: "pick project", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => menuOpen() ? closeMenu() : projectMenu() }, icon("folder"), projectName, icon("chevron-down"));
-  const settings = iconButton("settings", t("top.settings"), (e) => themeMenu(e.currentTarget), { class: "ib settings", "aria-haspopup": "menu", "aria-expanded": "false" });
+  const settings = el("span", { class: "row settings", role: "group", "aria-label": t("app.manage") }, ...manageButtons());
   const chatButton = el("button", { type: "button", class: "pick", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => chatMenu(openChat(), chatButton) }, icon("message-square"), chatName, icon("chevron-down"));
   needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true) });
   const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette);
@@ -270,7 +283,7 @@ function build() {
   const tools = el("div", { class: "row tooling", role: "group", "aria-label": t("app.tools") }, back, ...toolButtons);
   bar = { back, toolButtons, tools, chat: chatButton, fold, project: projectButton, projectName, chatName };
   $("top").append(fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, search, settings, tools);
-  list = chatList($("chats"), { onNew: newChat, onSettings: themeMenu, onMenu: chatMenu });
+  list = chatList($("chats"), { onNew: newChat, manageButtons, onMenu: chatMenu });
   const title = el("h1");
   const choose = el("button", { type: "button", class: "tb pri", onclick: pickFolder }, icon("folder-open"), t("first.choose"));
   const ideas = el("div", { class: "row" }, ...["chat.start1", "chat.start2", "chat.start3"].map((key) => el("button", { type: "button", class: "tb", onclick: () => box.seed(t(key)) }, t(key))));
@@ -279,13 +292,19 @@ function build() {
   log = conversation({ onAnswer: answerHere, onOpenRun: openRun });
   docked = dock({ onAnswer: answerHere, onOpen: toChat });
   work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onFile: (path) => work.openFile(path) });
+  manage = manageArea({ onChange: () => {
+    const left = !manage.area() && manage.node.contains(document.activeElement);
+    if (!manage.area()) side = work.has() ? sideBefore : "chat";
+    draw();
+    if (left) box.focus();
+  }, tools: { project, themes, keyRows } });
   const body = $("body"), chatPart = el("section", { class: "chat", "aria-label": t("top.back") });
   // The work side keeps at least 500 pixels.
   chatSize = grip({ vertical: true, label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
   toastFocus(() => box.focus(true));
   box = composer({ onSend: send, onStop: () => stop(openChat()), getModel, setModel });
   chatPart.append(start, name, log.node, docked.node, box.node);
-  body.append(chatPart, chatSize.node, work.node);
+  body.append(chatPart, chatSize.node, work.node, manage.node);
   $("veil").addEventListener("click", () => foldList(false));
 }
 function draw() {
@@ -301,11 +320,14 @@ function draw() {
   const ready = talkReady();
   if (ready && work.use(chat.id, tabExists)) dropGone(chat);
   const dockIt = isDocked();
-  work.node.hidden = !workShown();
-  bar.tools.hidden = !chat;
-  bar.back.hidden = !ready || wide.matches || !work.has();
+  work.node.hidden = !workShown() || !!manage.area();
+  manage.node.hidden = !workShown() || !manage.area();
+  for (const button of document.querySelectorAll(".mg")) setAttr(button, "aria-pressed", workShown() && manage.area() === button.area);
+  bar.tools.hidden = !chat && !(manage.area() && !wide.matches);
+  for (const button of bar.toolButtons) button.hidden = !chat;
+  bar.back.hidden = wide.matches || !hasWork();
   setAttr(bar.back, "aria-pressed", side === "chat");
-  for (const button of bar.toolButtons) setAttr(button, "aria-pressed", workShown() && work.showing(button.kind));
+  for (const button of bar.toolButtons) setAttr(button, "aria-pressed", workShown() && !manage.area() && work.showing(button.kind));
   view.name.hidden = !chat;
   log.node.hidden = !chat || dockIt;
   setText(view.name, chat ? chat.title : "");
@@ -316,7 +338,7 @@ function draw() {
   if (chat) log.draw(chat, ready ? talk.events : null);
   docked.draw(chat, dockIt);
   place();
-  if (workShown()) work.draw({ chat, talk, crew: crewOf(chat, talk, presets()) }); else work.rest();
+  if (workShown() && !manage.area()) work.draw({ chat, talk, crew: crewOf(chat, talk, presets()) }); else work.rest();
   box.open(chat ? chat.id : "new");
   box.draw(!!chat?.working);
   document.title = `${chat ? chat.title : t("list.new")} – stationcrew`;
@@ -353,6 +375,7 @@ function newChat() {
 function opened() {
   closeMenu(false);
   if (floating) foldList(false, false);
+  if (manage.area() && !manage.dirty()) manage.close(true);   // unsaved changes stay open beside the chat
   side = "chat";
   if (wantCard !== openId()) wantCard = "";
   if (!wantCard) box.focus();
@@ -402,7 +425,7 @@ async function check() {
 
 // F6 walks through the areas that are on screen.
 function moveArea(step) {
-  const areas = floating ? [] : [[$("body").querySelector(".chat"), () => box.focus(true)], ...work.areas().map((pane) => [pane.node, pane.focus])];
+  const areas = floating ? [] : [[$("body").querySelector(".chat"), () => box.focus(true)], ...(manage.area() ? (workShown() ? [[manage.node, manage.focus]] : []) : work.areas().map((pane) => [pane.node, pane.focus]))];
   if (listShown()) areas.push([$("chats"), () => ($("chats").querySelector("[aria-current]") || list.find).focus()]);
   const now = areas.findIndex(([node]) => node.contains(document.activeElement));
   areas[now < 0 ? 0 : (now + step + areas.length) % areas.length][1]();
@@ -452,5 +475,5 @@ addEventListener("keydown", (e) => {
 await tick();
 box.focus();
 loadModels(draw);
-setInterval(tick, 1500);
+setInterval(() => { tick(); if (!document.hidden) manage.tick(); }, 1500);
 setInterval(() => { for (const node of document.querySelectorAll("[data-since]")) setText(node, clock(node.dataset.since)); }, 1000);
