@@ -77,7 +77,7 @@ class RunTests(unittest.TestCase):
         client = TestClient(server.app, base_url="http://127.0.0.1:8765")
         client.get("/workspace", params={"token": security.token()})
         send = lambda number, body: client.post(f"/api/views/{number}", json=body, headers={"Origin": "http://127.0.0.1:8765"}).status_code
-        layout = {"wide": True, "panes": [{"tabs": ["crew", "run:tester"], "on": 1}]}
+        layout = {"wide": True, "panes": [{"tabs": ["crew", "run:tester"], "on": 1}], "root": "/work/shop"}
         self.assertEqual(send(self.chat, {"layout": layout}), 200)
         self.assertEqual(send(self.chat, {"draft": "Half"}), 200)
         self.assertEqual(send("new", {"draft": "Other"}), 200)

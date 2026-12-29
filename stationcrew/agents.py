@@ -928,10 +928,16 @@ def run_turn(name: str, prompt: str) -> None:
         task_file.write_text(prompt, encoding="utf-8")
         told = "Read all of it first, then do what it says."
         short = role_prompt(agent, f"Your full message is in the file {task_file}. {told}")
-        if agent.get("further") and too_long(short):
-            # The folders take room twice, in the options and in the text. So everything goes into the file.
+        if too_long(short):
+            # Memories and folders can fill a command on their own. So everything goes into the file.
             task_file.write_text(wrapped, encoding="utf-8")
-            short = f"Your instructions and your message are in the file {task_file}. {told}"
+            short = f"You are agent '{agent['alias']}' with role '{agent['role']}' in a stationcrew team. Your instructions and your message are in the file {task_file}. {told}"
+            if is_orchestrator(agent):
+                # Read as a mere task, some would do it all themselves, with helpers the user can't see.
+                short += (
+                    " Your reply must be a controller command described there, such as HANDOFF or DONE:. "
+                    "HANDOFF is the only way to give work to others: never start subagents of your own, because the user can't see them."
+                )
         wrapped = short
     mcps.prepare(agent["runtime"], agent["cwd"])
     cmd = build_command(agent, "" if piped else wrapped, session_id)
@@ -1612,6 +1618,8 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
                     " With every HANDOFF, write a line with FOLDER: and the name of the folder the task is about, right before TASK:. "
                     "Leave it out only if the task covers several folders. The agent then also gets that folder's memory."
                 )
+                if noted := [item["name"] for item in folders if item["exists"] and team.peek_memory(item["path"])]:
+                    protocol += f" Folders with a memory: {', '.join(noted)}. Read it with MEMORY before you set limits that could go against it."
             if group:
                 protocol += (
                     " MEMORY is about the whole project. Each of its folders also has a memory of its own, for what is true whichever project uses it: "
@@ -3128,7 +3136,11 @@ def folder_names(paths: list[str]) -> list[str]:
 
 
 def list_projects() -> list[dict[str, Any]]:
-    return [{**item, "folders": [{**folder, "exists": Path(folder["path"]).is_dir()} for folder in item["folders"]]} for item in load_config().get("projects") or []]
+    out = []
+    for item in load_config().get("projects") or []:
+        names = folder_names([folder["path"] for folder in item["folders"]])
+        out.append({**item, "folders": [{**folder, "name": name, "exists": Path(folder["path"]).is_dir()} for folder, name in zip(item["folders"], names)]})
+    return out
 
 
 def chat_folders(chat: dict[str, Any], cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:

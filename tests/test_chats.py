@@ -6,6 +6,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,8 @@ from stationcrew import commands  # noqa: E402
 from stationcrew import import_goals  # noqa: E402
 from stationcrew import team  # noqa: E402
 import test_loops  # noqa: E402
+
+RUN_TURN = agents.run_turn  # The real one: most tests replace it.
 
 
 class ChatTests(unittest.TestCase):
@@ -656,6 +659,32 @@ class ChatTests(unittest.TestCase):
                     if runtime == "codex" and session:
                         self.assertLess(at, cmd.index("resume"))
                 self.assertNotIn("--add-dir", agents.build_command({**agent, "further": []}, "the prompt", None))
+
+    def test_a_master_with_everything_in_a_file_still_knows_its_job(self) -> None:
+        web, api = self.folders("web", "api")
+        made = agents.save_project("", "Shop", [web, api], web["path"])
+        chat = agents.send_chat(None, "Change both", None, None, made["id"])["id"]
+        name = f"master-c{chat}"
+        self.assertNotIn("Folders with a memory", agents.role_prompt(agents.require_agent(name), "x"))
+        team.write_memory("Prices without a currency.", api["path"])
+        self.assertIn("Folders with a memory: api.", agents.role_prompt(agents.require_agent(name), "x"))
+        # Even its instructions alone don't fit in a command.
+        team.write_memory("Long. " * 2000, group=made["id"])
+        cfg = agents.load_config()
+        next(item for item in cfg["agents"] if item["name"] == name)["runtime"] = "cursor"
+        agents.save_config(cfg)
+        started = []
+
+        def popen(cmd: list[str], **_: Any) -> Any:
+            started.append(" ".join(cmd))
+            raise OSError("not started")
+
+        with mock.patch.object(agents, "which_runtime", side_effect=lambda runtime: runtime), mock.patch.object(agents.subprocess, "Popen", side_effect=popen), self.assertRaisesRegex(OSError, "not started"):
+            RUN_TURN(name, "Change both")
+        self.assertEqual(len(started), 1)
+        self.assertLess(len(started[0]), agents.COMMAND_LIMIT)
+        for part in ("TASK.md", "HANDOFF", "DONE:", "never start subagents"):
+            self.assertIn(part, started[0])
 
     def test_parse_chat_reply(self) -> None:
         parse = commands.parse_chat_reply

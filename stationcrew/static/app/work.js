@@ -10,13 +10,14 @@ import { terminalView, terminalName, terminalsOf, loadTerminals, newTerminal, cl
 import { toast } from "./toast.js";
 import { ask } from "./dialog.js";
 import { docOf, readDoc, saveDoc, discard, unsaved, fileMarks } from "./docs.js";
+import { apart, fileKey, join, placeIn, same, tabPath } from "./paths.js";
 
 const kindOf = (tab) => tab.split(":")[0], restOf = (tab) => tab.slice(kindOf(tab).length + 1);
-// A tab is its kind and what it shows: "crew", "web", "run:tester", "file:src/export.ts", or "file:" for the folder tree.
+// A tab is its kind and what it shows: "crew", "web", "run:tester", "file:src/export.ts", "file:/work/api/main.go" for a file outside the main folder, or "file:" for the folder tree.
 function infoOf(tab) {
   const rest = restOf(tab), chat = t("app.thisChat");
   if (kindOf(tab) === "run") return { icon: "scroll-text", label: agentName(rest), scope: chat };
-  if (kindOf(tab) === "file") return { icon: rest ? "file-code" : "files", label: rest ? leaf(rest) : t("top.files"), title: rest, scope: t("app.project") };
+  if (kindOf(tab) === "file") return { icon: rest ? "file-code" : "files", label: rest ? leaf(rest) : t("top.files"), scope: t("app.project") };
   if (kindOf(tab) === "term") return { icon: "terminal", label: terminalName(rest), scope: t("app.project") };
   return kindOf(tab) === "web" ? { icon: "globe", label: t("top.browser"), scope: chat } : { icon: "activity", label: t("top.crew"), scope: chat };
 }
@@ -56,7 +57,7 @@ export function grip({ vertical, label, key, normal, limits, apply }) {
 }
 
 export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onGive, onQuestion }) {
-  let id = "", project = "", layout = { wide: false, panes: [] }, context = null, views = new Map();
+  let id = "", project = "", folders = [], labels = new Map(), layout = { wide: false, panes: [] }, context = null, views = new Map();
   const away = new Map();   // the tabs a tool button put away, for each chat and tool
   const node = el("section", { class: "work", "aria-label": t("app.work") });
   const panes = [makePane(0), makePane(1)];
@@ -66,7 +67,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
   /* changing the arrangement */
   function change(next, focus) {
     const kept = next.panes.filter((pane) => pane.tabs.length).map((pane) => ({ tabs: pane.tabs, on: Math.max(0, Math.min(pane.on, pane.tabs.length - 1)) }));
-    layout = { wide: kept.length > 0 && next.wide, panes: kept };
+    layout = { wide: kept.length > 0 && next.wide, panes: kept, root: project };
     setLayout(id, layout);
     onChange();
     if (!kept.length) onEmpty(); else if (focus) panes[Math.min(focus.pane, kept.length - 1)].focus();
@@ -90,6 +91,17 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
     change(next, { pane: i });
   }
   const root = () => project;
+  const isFile = (tab) => kindOf(tab) === "file" && !!restOf(tab);
+  // The project's main folder can change. Tabs name their files from it, so they are written anew.
+  const movable = (from) => from && !same(from, project) && folders.some((folder) => same(folder.path, from));
+  const moveTab = (tab, from) => isFile(tab) ? `file:${tabPath(folders, join(from, restOf(tab)))}` : tab;
+  function followMain() {
+    if (!project || layout.root === project || !layout.panes.length) return;
+    const from = layout.root;
+    if (movable(from)) for (const tab of [...views.keys()]) if (isFile(tab)) drop(tab);   // the same name now means another file
+    layout = { ...layout, root: project, panes: movable(from) ? layout.panes.map((pane) => ({ ...pane, tabs: pane.tabs.map((tab) => moveTab(tab, from)) })) : layout.panes };
+    setLayout(id, layout);
+  }
   // A file with unsaved text asks first. Resolves to false when it stays open.
   async function mayClose(tab) {
     const path = restOf(tab);
@@ -139,7 +151,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
     next.panes.push({ tabs: [tab], on: 0 });
     change(next, { pane: 1 });
   }
-  function join() {
+  function joinPanes() {
     const next = edit(), tab = next.panes[1].tabs[next.panes[1].on];
     next.panes[0].tabs.push(...next.panes.pop().tabs);
     next.panes[0].on = next.panes[0].tabs.indexOf(tab);
@@ -153,7 +165,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
       pane.tabs = pane.tabs.filter((tab) => kindOf(tab) !== kind);
       pane.on = pane.tabs.includes(shown[i]) ? pane.tabs.indexOf(shown[i]) : 0;
     }
-    away.set(key, { tabs: [...tabs], on: shown.find((tab) => tab && kindOf(tab) === kind) });
+    away.set(key, { root: project, tabs: [...tabs], on: shown.find((tab) => tab && kindOf(tab) === kind) });
     change(next);
   }
   function bring(kind) {
@@ -161,6 +173,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
     const key = `${id} ${kind}`, old = away.get(key), here = layout.panes.flatMap((pane) => pane.tabs).filter((tab) => kindOf(tab) === kind);
     if (here.length || !old) { open(here.at(-1) || FIRST[kind]); return; }
     away.delete(key);
+    if (movable(old.root)) Object.assign(old, { tabs: old.tabs.map((tab) => moveTab(tab, old.root)), on: old.on && moveTab(old.on, old.root) });
     const next = edit();
     const i = paneFor(next, old.tabs[0]);
     next.panes[i].tabs.push(...old.tabs);
@@ -187,7 +200,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
       ...own, ...(own.length ? ["-"] : []),
       { icon: "x", label: t("pane.closeTab"), run: () => close(i, tab) },
       ...(layout.panes.length < 2 && pane.tabs.length > 1 ? [{ icon: "rows-2", label: t("pane.split"), run: () => split(i) }] : []),
-      ...(layout.panes.length > 1 ? [{ icon: "square", label: t("pane.join"), run: join }] : []),
+      ...(layout.panes.length > 1 ? [{ icon: "square", label: t("pane.join"), run: joinPanes }] : []),
       "-",
       { icon: "x", label: t("pane.closePane"), run: () => closePane(i) },
     ], t("pane.more"), at);
@@ -209,14 +222,20 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
     const pane = el("div", { class: `pane ${i ? "two" : ""}` }, el("div", { class: "tabs" }, list, el("div", { class: "acts" }, own, splitButton, wideButton, more)), panel);
     const select = (tab) => { const next = edit(); next.panes[i].on = next.panes[i].tabs.indexOf(tab); change(next, { pane: i }); };
     function makeTab(tab) {
-      const info = infoOf(tab), marks = el("span", { class: "marks" }), button = el("button", { type: "button", class: "tab", role: "tab", id: `tab-${++tabCount}`, title: `${info.title || info.label} · ${info.scope}`, onclick: () => select(tab) }, icon(info.icon), info.label, marks);
+      const info = infoOf(tab), marks = el("span", { class: "marks" }), where = el("span", { class: "where" }), button = el("button", { type: "button", class: "tab", role: "tab", id: `tab-${++tabCount}`, title: `${info.label} · ${info.scope}`, onclick: () => select(tab) }, icon(info.icon), info.label, where, marks);
       // Delete does the same from the keyboard, so Tab goes straight to the content.
       const shut = iconButton("x", `${t("pane.close")} ${info.label}`, () => close(i, tab), { class: "ib tx", tabindex: -1 });
       return Object.assign(el("span", { class: "tw", role: "presentation", oncontextmenu: (e) => {
         e.preventDefault();
         select(tab);
         paneMenu(i, more, e.pointerType || e.clientX || e.clientY ? [e.clientX, e.clientY] : undefined);
-      }, onauxclick: (e) => { if (e.button === 1) close(i, tab); } }, button, shut), { button, marks });
+      }, onauxclick: (e) => { if (e.button === 1) close(i, tab); } }, button, shut), { button, marks, nameFile() {
+        const { folder, inner, full } = placeIn(folders, restOf(tab)), apartBy = labels.get(restOf(tab)) || "";
+        setText(where, apartBy);
+        setAttr(button, "title", `${!folder ? full : folders.length > 1 ? `${folder.name}/${inner}` : inner} · ${info.scope}`);
+        for (const name of ["aria-label", "title"]) setAttr(shut, name, `${t("pane.close")} ${info.label}${apartBy && ` ${apartBy}`}`);
+        fileMarks(marks, root(), restOf(tab));
+      } });
     }
     list.addEventListener("keydown", (e) => {
       const { tabs: all, on } = layout.panes[i], step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
@@ -236,7 +255,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
         arrange(list, state.tabs.map((tab, j) => {
           if (!tabs.has(tab)) tabs.set(tab, makeTab(tab));
           const part = tabs.get(tab), on = j === state.on;
-          if (kindOf(tab) === "file" && restOf(tab)) fileMarks(part.marks, root(), restOf(tab));
+          if (isFile(tab)) part.nameFile();
           part.classList.toggle("on", on);
           if (part.button.getAttribute("aria-selected") !== String(on)) { setAttr(part.button, "aria-selected", on); if (on) requestAnimationFrame(() => part.scrollIntoView({ block: "nearest", inline: "nearest" })); }
           setAttr(part.button, "tabindex", on ? 0 : -1);
@@ -260,7 +279,12 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
 
   return {
     node, open, putAway, bring,
-    openFile(path, line = 0) { open(`file:${path}`); if (path) viewOf(`file:${path}`).goTo(line); },
+    openFile(path, line = 0) {
+      const key = fileKey(project, path), had = layout.panes.flatMap((pane) => pane.tabs).find((tab) => isFile(tab) && fileKey(project, restOf(tab)) === key);
+      const tab = had || `file:${tabPath(folders, path)}`;
+      open(tab);
+      viewOf(tab).goTo(line);
+    },
     // Shows a folder in the tree.
     openFolder(path) { open("file:"); viewOf("file:").reveal(path); },
     openRun(who, back = 1) { open(`run:${who}`); viewOf(`run:${who}`).show(back); },
@@ -272,14 +296,16 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
     },
     toggleWide() { if (layout.panes.length) change({ ...edit(), wide: !layout.wide }, { pane: 0 }); },
     // Loads the arrangement of a chat, without the tabs of things that no longer exist.
-    use(next, exists, folder) {
-      project = folder || "";
+    use(next, exists, all) {
+      folders = all;
+      project = folders[0]?.path || "";
       const other = next !== id;
       if (other) { for (const tab of [...views.keys()]) drop(tab); id = next; layout = layoutOf(id); }
+      followMain();
       keepOnly(exists);
       return other;
     },
-    files: () => layout.panes.flatMap((pane) => pane.tabs).filter((tab) => kindOf(tab) === "file" && restOf(tab)).map(restOf),
+    files: () => layout.panes.flatMap((pane) => pane.tabs).filter(isFile).map(restOf),
     dropFiles(chat, gone) { if (chat === id && keepOnly((tab) => kindOf(tab) !== "file" || !gone.includes(restOf(tab)))) onChange(); },
     // While the work side is hidden, nothing needs to keep up.
     rest() { for (const view of views.values()) view.rest?.(); },
@@ -291,6 +317,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
     draw(next) {
       context = next;
       for (const tab of [...views.keys()]) if (!placeOf(tab)) drop(tab);
+      labels = apart(folders, layout.panes.flatMap((pane) => pane.tabs).filter(isFile).map(restOf));
       for (const pane of panes) pane.draw();
       lower.node.hidden = layout.panes.length < 2;
       if (layout.panes.length > 1) lower.place();

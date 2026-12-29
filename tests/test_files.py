@@ -139,6 +139,9 @@ class FileTests(unittest.TestCase):
         self.assertEqual(by(one, {"updated": now, "last_who": "writer"}), ("", True))
         self.assertEqual(by({"working": {"who": "a", "all": [{"who": "a"}, {"who": "b"}]}}), ("", True))
         self.assertEqual(by({**one, "project": str(self.two)}), ("", False))
+        # For a file in another folder, only the agents who work there count.
+        self.chats[0]["project"] = str(self.two)
+        self.assertEqual(files.open_path(str(self.one), str(self.two / "notes.md"))["by"], {"who": "tester", "agent": True})
 
     def test_follows_paths_the_way_agents_write_them(self) -> None:
         root = str(self.one)
@@ -149,6 +152,31 @@ class FileTests(unittest.TestCase):
         self.assertEqual(files.open_path(root, f"content{os.sep}")["kind"], "dir")
         with self.assertRaisesRegex(files.FileError, "2 files match"):
             files.open_path(root, "admin.py")
+
+    def test_a_link_can_mean_a_file_in_any_folder_of_the_project(self) -> None:
+        root = str(self.one)
+        (self.two / "content").mkdir()
+        (self.two / "content" / "admin.py").write_bytes(b"z")
+        (self.two / "only.py").write_bytes(b"only")
+        config = {"projects": [{"id": "p", "name": "Shop", "folders": [{"path": root, "note": ""}, {"path": str(self.two), "note": ""}]}]}
+        with mock.patch.object(agents, "load_config", return_value=config):
+            found = lambda path, group="p": [(item["folder"], item["path"]) for item in files.open_path(root, path, group=group)["files"]]  # noqa: E731
+            self.assertEqual(found("content/admin.py"), [("one", "content/admin.py"), ("two", "content/admin.py")])
+            self.assertEqual(sorted(found("admin.py")), [("one", "catalog/admin.py"), ("one", "content/admin.py"), ("two", "content/admin.py")])
+            self.assertEqual([item["dir"] for item in files.open_path(root, "content", group="p")["files"]], [True, True])
+            # With the folder's name, or with only one such file, nothing has to be asked.
+            for path, text in (("two/content/admin.py", "z"), ("only.py", "only"), ("views.py", "a\nb\n"), (str(self.two / "only.py"), "only")):
+                self.assertEqual(files.open_path(root, path, group="p")["text"], text)
+            self.assertFalse(files.open_path(root, "only.py", group="p")["inside"])
+            with self.assertRaisesRegex(files.FileError, "nope.py was not found in Shop"):
+                files.open_path(root, "nope.py", group="p")
+            for path in ("../secret.txt", "..\\secret.txt"):
+                with self.assertRaises(files.FileError):
+                    files.open_path(root, path, group="p")
+            # A folder on its own also asks, and never looks elsewhere.
+            self.assertEqual(sorted(found("admin.py", "")), [("one", "catalog/admin.py"), ("one", "content/admin.py")])
+            with self.assertRaises(files.FileError):
+                files.open_path(root, "only.py", group="")
 
     def test_links_with_the_old_team_folder_name_still_open(self) -> None:
         note = self.one / ".stationcrew" / "plan.md"

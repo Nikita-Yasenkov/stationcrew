@@ -154,6 +154,7 @@ class PaneBody(BaseModel):
 class LayoutBody(BaseModel):
     wide: bool = False
     panes: list[PaneBody] = Field([], max_length=2)
+    root: str | None = None  # The folder that the paths in the tabs start from.
 
 
 class ViewBody(BaseModel):
@@ -419,8 +420,8 @@ def get_files(root: str, path: str = "") -> dict:
 
 
 @app.get("/api/files/open")
-def get_file(root: str, path: str, seen: float = 0, exact: bool = False) -> dict:
-    return files.open_path(root, path, seen, exact)
+def get_file(root: str, path: str, seen: float = 0, exact: bool = False, group: str | None = None) -> dict:
+    return files.open_path(root, path, seen, exact, group)
 
 
 class SaveBody(BaseModel):

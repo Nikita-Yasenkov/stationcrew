@@ -134,6 +134,36 @@ def locate(root: str, path: str) -> tuple[Path, Path]:
     raise FileError(f"{path} was not found in {base.name}.")
 
 
+def find(root: str, path: str, group: str) -> list[tuple[Path, Path]]:
+    """Like locate, but in every folder of a named project, and with all files the path could mean."""
+    main, wanted = _root(root), Path(path)
+    if wanted.is_absolute() or path.replace("\\", "/").startswith("//") or team.OLD_TEAM_FOLDER in wanted.parts:
+        return [locate(root, path)]
+    project = agents.find_project(agents.load_config(), group)
+    bases = [main]
+    if project and any(os.path.normcase(item["path"]) == os.path.normcase(root) for item in project["folders"]):
+        bases += [found for item in project["folders"] if (found := Path(item["path"]).resolve()) != main and found.is_dir()]
+    found: list[tuple[Path, Path]] = []
+    tail = "/" + wanted.as_posix().strip("/").lower()
+    for base, name in zip(bases, agents.folder_names([str(base) for base in bases])):
+        inner = [path]
+        if len(bases) > 1 and tail.startswith(f"/{name.lower()}/"):
+            inner.append(wanted.as_posix().strip("/")[len(name) + 1 :])  # shop-api/src/main.go
+        for part in inner:
+            full = (base / part).resolve()
+            if full.is_relative_to(base) and full.exists() and (base, full) not in found:
+                found.append((base, full))
+    if found:
+        return found
+    if len(bases) == 1:
+        _inside(main, path)  # says so when it leads outside
+    deadline = time.monotonic() + SEARCH_SECONDS
+    found = [(base, base / item) for base in bases for item in _walk(base, deadline) if ("/" + item.lower()).endswith(tail)]
+    if not found:
+        raise FileError(f"{path} was not found in {project['name'] if len(bases) > 1 else main.name}.")
+    return found
+
+
 def missing(root: str, paths: list[str]) -> list[str]:
     """Which of these files are gone. The paths are the ones open_path returned."""
     base = _root(root)
@@ -208,11 +238,11 @@ def _encode(text: str, raw: bytes) -> bytes:
     return mark + text.encode(name)
 
 
-def _who(root: Path) -> dict[str, Any]:
-    """Who may have just changed a file here. who is empty when it could be several, agent is False when no agent worked."""
+def _who(file: Path) -> dict[str, Any]:
+    """Who may have just changed this file. who is empty when it could be several, agent is False when no agent worked."""
     names, now, cfg = set(), datetime.now(timezone.utc), agents.load_config()
     for chat in agents.list_chats():
-        if os.path.normcase(str(root)) not in {os.path.normcase(folder["path"]) for folder in agents.chat_folders(chat, cfg)}:
+        if not any(file.is_relative_to(folder["path"]) for folder in agents.chat_folders(chat, cfg)):
             continue
         if chat.get("working"):
             names |= {(chat["id"], item["who"]) for item in chat["working"].get("all") or [chat["working"]]}
@@ -281,8 +311,17 @@ def keep_edit(root: str, path: str, text: str | None, base: str = "", version: s
         edits.save(full, root, path, text, base, version)
 
 
-def open_path(root: str, path: str, seen: float = 0, exact: bool = False) -> dict[str, Any]:
-    """Read a file. With seen, the time it was changed when last read, an unchanged file is not read again."""
+def open_path(root: str, path: str, seen: float = 0, exact: bool = False, group: str | None = None) -> dict[str, Any]:
+    """Read a file. With seen, the time it was changed when last read, an unchanged file is not read again.
+
+    With group, a project's id or "" for a plain folder, a path that fits several files returns them all to choose from.
+    """
+    if group is not None and not exact:
+        found = find(root, path, group)
+        if len(found) > 1:
+            names = dict(zip(bases := list(dict.fromkeys(base for base, _ in found)), agents.folder_names([str(base) for base in bases])))
+            return {"kind": "choose", "more": len(found) > SEARCH_LIMIT, "files": [{"folder": names[base], "path": full.relative_to(base).as_posix(), "full": str(full), "dir": full.is_dir()} for base, full in found[:SEARCH_LIMIT]]}
+        path = str(found[0][1])
     base, full = _exact(root, path) if exact else locate(root, path)
     if exact and not full.exists():
         return {"kind": "gone", "name": full.name, "full": str(full), "edit": edits.load(full)}
@@ -306,7 +345,7 @@ def open_path(root: str, path: str, seen: float = 0, exact: bool = False) -> dic
     text, written = _decode(raw)
     cut = stat.st_size > TEXT_LIMIT
     out.update(kind="text", text=text.replace("\r\n", "\n"), cut=cut, version=_version(raw), locked=cut or not written)
-    return {**out, "edit": edits.load(full), "by": _who(_root(root))}
+    return {**out, "edit": edits.load(full), "by": _who(full)}
 
 
 def image(root: str, path: str) -> tuple[Path, str]:

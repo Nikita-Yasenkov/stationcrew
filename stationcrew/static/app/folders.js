@@ -1,9 +1,6 @@
 // The window for a project: its name and its folders. A folder that has no project yet becomes one, with its chats.
 import { t, el, icon, iconButton, setText, api, leaf } from "./util.js";
-
-// Only Windows paths are compared without case here: on Linux, Web and web are two folders. The server checks again.
-const plain = (path) => (/^([a-z]:|\\\\)/i.test(path) ? path.replaceAll("\\", "/").toLowerCase() : path);
-const same = (a, b) => plain(a) === plain(b);
+import { same } from "./paths.js";
 
 // project: {id, name, folders: [{path, note, exists}]}, with an empty id for a new project or a single folder. Resolves to the saved one, to {removed: true}, or to null.
 export function foldersDialog(project) {

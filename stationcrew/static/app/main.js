@@ -13,11 +13,13 @@ import { loadViews, sendViews, forgetView } from "./views.js";
 import { loadTerminals, terminalsOf, watchTerminals, appKey } from "./terminal.js";
 import { workArea, grip } from "./work.js";
 import { manageArea, PAGES } from "./manage.js";
-import { ask, sheet, dialogOpen } from "./dialog.js";
+import { ask, choose, sheet, dialogOpen } from "./dialog.js";
 import { needsButton } from "./needs.js";
 import { openPalette } from "./palette.js";
 import { toast, toastFocus } from "./toast.js";
 import { loadEdits, sendEdits, watchDocs, unsaved } from "./docs.js";
+import { searchAll } from "./files.js";
+import { isFull, placeIn, same } from "./paths.js";
 import { say, sayNow } from "./say.js";
 import { poll as pollSignIns } from "./providers.js";
 import { lookFor } from "./web.js";
@@ -39,6 +41,12 @@ const project = () => { const chat = openChat(); return chat ? chat.project : fo
 const several = (id) => projects.find((item) => item.id === id);
 const nameOf = (id, path) => several(id)?.name || leaf(path) || t("list.noProject");
 const groupNow = () => { const chat = openChat(), id = chat ? chat.group : group; return several(id) ? id : ""; };
+
+// The folders of a chat, the main one first.
+function foldersOf(chat) {
+  const all = several(chat.group)?.folders || [];
+  return !chat.project ? [] : all.length && same(all[0].path, chat.project) ? all : [{ path: chat.project, name: leaf(chat.project), exists: true }];
+}
 
 /* ---------- notices: one line under the top bar ---------- */
 let lost = "", problem = "", version = "", updated = false;
@@ -120,23 +128,31 @@ async function openPath(text, near = "") {
   const chat = openChat(), [, path, line] = text.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/s);
   if (!talkReady()) return;
   if (!chat.project) { toast(t("file.noProject")); return; }
-  const read = (wanted) => api(`files/open?${new URLSearchParams({ root: chat.project, path: wanted })}`);
+  const read = (wanted) => api(`files/open?${new URLSearchParams({ root: chat.project, path: wanted, group: several(chat.group) ? chat.group : "" })}`);
   let got = null;
   try {
-    if (near && !/^(?:[A-Za-z]:)?[\\/]/.test(path)) got = await read(near + path).catch(() => null);
+    if (near && !isFull(path)) got = await read(near + path).catch(() => null);
     got ||= await read(path);
+    if (got.kind === "choose") {
+      const { files, more } = got;
+      if (openId() !== chat.id || dialogOpen()) return;
+      const picked = await choose({ title: t("file.which", { file: leaf(path) }), body: more ? t("file.whichMore", { n: files.length }) : "", items: files.map((file) => ({ icon: file.dir ? "folder" : "file-code", label: foldersOf(chat).length > 1 ? `${file.folder}/${file.path}` : file.path, title: file.full, full: file.full })) });
+      if (!picked) return;
+      got = await read(picked.full);
+    }
   } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); return; }
   if (openId() !== chat.id) return;
-  if (got.kind === "dir" && !got.inside) { toast(t("file.outside")); return; }
+  const place = got.inside ? got.path : got.full;
+  if (got.kind === "dir" && !placeIn(foldersOf(chat), place).folder) { toast(t("file.outside")); return; }
   if (!await manage.close()) return;
   side = "work";
-  if (got.kind === "dir") work.openFolder(got.path); else work.openFile(got.inside ? got.path : got.full, Number(line || 0));
+  if (got.kind === "dir") work.openFolder(place); else work.openFile(place, Number(line || 0));
 }
 async function findFiles(text) {
   const chat = openChat();
   if (!chat?.project) return [];
-  const { files } = await api(`files/search?${new URLSearchParams({ root: chat.project, q: text })}`);
-  return files.slice(0, 20).map((path) => ({ icon: "file-code", label: leaf(path), hint: path, run: () => openPath(path) }));
+  const { files } = await searchAll(foldersOf(chat), text);
+  return files.slice(0, 20).map((file) => ({ icon: "file-code", label: leaf(file.inner), hint: file.label, run: () => openPath(file.full) }));
 }
 function toChat() {
   side = "chat";
@@ -459,7 +475,7 @@ function draw() {
   bar.chat.disabled = !chat;
   view.start.draw(!chat, where, name);
   const ready = talkReady();
-  if (ready && work.use(chat.id, tabExists, chat.project)) dropGone(chat);
+  if (ready && work.use(chat.id, tabExists, foldersOf(chat))) dropGone(chat);
   const dockIt = isDocked();
   work.node.hidden = !workShown() || !!manage.area();
   manage.node.hidden = !workShown() || !manage.area();
@@ -476,7 +492,7 @@ function draw() {
   if (chat) log.draw(chat, ready ? talk.events : null);
   docked.draw(chat, dockIt);
   place();
-  if (workShown() && !manage.area()) work.draw({ chat, talk, crew: crewOf(chat, talk, presets()) }); else work.rest();
+  if (workShown() && !manage.area()) work.draw({ chat, talk, folders: foldersOf(chat), crew: crewOf(chat, talk, presets()) }); else work.rest();
   box.open(chat ? chat.id : "new");
   box.draw(!!chat && busy(chat));
   const unread = chats.reduce((sum, item) => sum + (item.archived ? 0 : item.unread), 0);

@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 from stationcrew import agents  # noqa: E402
 from stationcrew import browser  # noqa: E402
 from stationcrew import chats  # noqa: E402
+from stationcrew import files  # noqa: E402
 from stationcrew import mcps  # noqa: E402
 from stationcrew import paths  # noqa: E402
 from stationcrew import providers  # noqa: E402
@@ -1267,7 +1268,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         # A browser that knows nothing gets all of it from the server, without the tab of an agent that is gone.
         saved = views.load()["1"]
-        self.assertEqual(saved["layout"], {"wide": False, "panes": [{"tabs": ["crew", "run:tester"], "on": 1}, {"tabs": ["run:implementer"], "on": 0}]})
+        self.assertEqual({key: saved["layout"][key] for key in ("wide", "panes")}, {"wide": False, "panes": [{"tabs": ["crew", "run:tester"], "on": 1}, {"tabs": ["run:implementer"], "on": 0}]})
         saved["layout"]["panes"][0]["tabs"].append("run:gone")
         views.save("1", **saved)
         await self.browser.navigate(self.tab, "about:blank")
@@ -1430,6 +1431,121 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.open("5")
         await self.browser.press(self.tab, "Control+Shift+E")
         await self.until("document.querySelector('.tree')?.innerText.includes('no project folder')")
+
+    ROWS = "[...document.querySelectorAll('[role=treeitem]')].filter(e => e.offsetParent).map(e => e.textContent.trim())"
+
+    async def shops(self) -> tuple[Path, Path]:
+        """Chat 1 in a project with two folders that both have a README.md. Chat 2 only in the second."""
+        web, api = self.home / "web", self.home / "api"
+        for root in (web, api):
+            (root / "src").mkdir(parents=True)
+            (root / "README.md").write_text(f"About {root.name}\n", encoding="utf-8")
+            (root / "src" / "same.ts").write_text(f"{root.name} code\n", encoding="utf-8")
+        (api / "main.go").write_text("go\n", encoding="utf-8")
+        self.folders += [{"path": str(root), "pinned": False, "exists": True} for root in (web, api)]
+        agents.save_config({**agents.load_config(), "projects": [{"id": "p1", "name": "Shop", "folders": [{"path": str(web), "note": ""}, {"path": str(api), "note": ""}]}]})
+        self.chats = [{**item, "project": str(web), "group": "p1"} if item["id"] == "1" else {**item, "project": str(api)} if item["id"] == "2" else item for item in self.chats]
+        await self.size(1440)
+        return web, api
+
+    async def reload(self) -> None:
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, f"{self.address}#/chat/1")
+
+    async def test_unsaved_text_from_earlier_versions_is_found_again(self) -> None:
+        web, api = await self.shops()
+        key = lambda root, path: json.dumps(f"stationcrew.edit:{root}\n{path}")  # noqa: E731
+        edit = lambda text, base: json.dumps(json.dumps({"text": text, "base": base, "version": files._version(base.encode())}))  # noqa: E731
+        # One only in this browser, one only on the server, and two for the same file from two projects.
+        await self.js(f"localStorage.setItem({key(web, 'README.md')}, {edit('Mine web', 'About web' + chr(10))})")
+        await self.js(f"localStorage.setItem({key(web, str(api / 'main.go'))}, {edit('Mine go', 'go' + chr(10))})")
+        await self.js(f"localStorage.setItem({key(api, 'main.go')}, {edit('Other go', 'go' + chr(10))})")
+        files.keep_edit(str(api), "README.md", "Mine api", "About api\n", files._version(b"About api\n"))
+        views.save("1", layout={"wide": False, "panes": [{"tabs": ["file:README.md", f"file:{api / 'main.go'}", f"file:{api / 'README.md'}"], "on": 1}]})
+        await self.reload()
+        await self.until(f"{self.CODE}?.innerText.includes('go')")
+        self.assertIn(await self.js(f"{self.CODE}.innerText.trim().split(String.fromCharCode(10)).at(-1)"), ["Mine go", "Other go"])
+        self.assertEqual(await self.js("document.querySelectorAll('.work:not(.manage) .unsaved').length"), 3)
+        self.assertEqual(await self.js("Object.keys(localStorage).filter(k => k.startsWith('stationcrew.edit:') && k.includes(String.fromCharCode(10))).length"), 1, "the second text for the same file waits")
+        for n, text in ((0, "Mine web"), (2, "Mine api")):
+            await self.js(f"document.querySelectorAll('.work:not(.manage) [role=tab]')[{n}].click()")
+            await self.until("[...document.querySelectorAll('[aria-label=Edit]')].some(e => e.offsetParent)")
+            await self.js("[...document.querySelectorAll('[aria-label=Edit]')].find(e => e.offsetParent).click()")
+            await self.until(f"{self.CODE}?.innerText.includes('{text}')")
+
+    async def test_files_of_a_project_with_several_folders(self) -> None:
+        web, api = await self.shops()
+        self.write("1", [("user", "you", "Go"), ("reply", "master", "See `README.md`, `api/README.md`, `main.go:1` and `same.ts`.")])
+        await self.reload()
+        await self.until("document.querySelectorAll('.log a[data-path]').length === 4")
+        # Each folder is a row, and its files are below it.
+        await self.browser.press(self.tab, "Control+Shift+E")
+        await self.until(f"{self.ROWS}.join() === 'web,api'")
+        await self.row("api")
+        await self.until(f"{self.ROWS}.join() === 'web,api,src,main.go,README.md'")
+        await self.js("[...document.querySelectorAll('[role=treeitem]')].find(e => e.textContent === 'main.go').focus()")
+        await self.browser.press(self.tab, "ArrowLeft")
+        self.assertEqual(await self.js("document.activeElement.textContent"), "api")
+        # Search looks in both and names the folder.
+        await self.js("(e => { e.value = 'readme'; e.dispatchEvent(new Event('input')); })([...document.querySelectorAll('.tree input')].find(e => e.offsetParent))")
+        await self.until(f"{self.ROWS}.sort().join() === 'api/README.md,web/README.md'")
+        await self.row("api/README.md")
+        await self.until(f"{self.FILE}?.innerText.includes('About api')")
+        tabs = "[...document.querySelectorAll('.work:not(.manage) [role=tab]')].map(e => e.innerText.replace(/\\s+/g, ' ').trim() + (e.ariaSelected === 'true' ? '*' : ''))"
+        self.assertEqual(await self.js(tabs), ["README.md*"])
+        # A name that fits several files asks. Cancel opens nothing.
+        links = "[...document.querySelectorAll('.log a[data-path]')]"
+        await self.js(f"{links}[0].click()")
+        await self.until("document.querySelector('dialog h2')?.innerText === 'Which README.md?'")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.choice button')].map(e => e.innerText.trim())"), ["web/README.md", "api/README.md"])
+        await self.js("[...document.querySelectorAll('dialog button')].at(-1).click()")
+        await self.until("!document.querySelector('dialog')")
+        self.assertEqual(await self.js(tabs), ["README.md*"])
+        await self.js(f"{links}[0].click()")
+        await self.until("document.querySelector('.choice button')")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.FILE}?.innerText.includes('About web')")
+        self.assertEqual(await self.js(tabs), ["README.md api", "README.md web*"])
+        self.assertIn("api/README.md", await self.js("document.querySelector('.work:not(.manage) [role=tab]').title"))
+        # The folder's name in the link is enough, and the file does not open twice.
+        await self.js(f"{links}[1].click()")
+        await self.until(f"{tabs}.join() === 'README.md api*,README.md web'")
+        await self.js(f"{links}[2].click()")
+        await self.until(f"{tabs}.join() === 'README.md api,README.md web,main.go*'")
+        # The palette names the folder too.
+        await self.browser.press(self.tab, "Control+k")
+        await self.type("same")
+        await self.until("[...document.querySelectorAll('.pal li')].filter(e => /(web|api).src.same.ts/.test(e.innerText)).length === 2")
+        await self.browser.press(self.tab, "Escape")
+        # Text typed here is there in the other project as well, and saving it there is enough.
+        await self.write_here("My ")
+        await self.eventually(lambda: self.kept() == ["My go\n"], "the server has the unsaved text")
+        await self.open("2")
+        await self.browser.press(self.tab, "Control+Shift+E")
+        await self.until(f"{self.ROWS}.length === 3")
+        await self.row("main.go Unsaved")
+        await self.until(f"{self.CODE}?.innerText.includes('My go')")
+        await self.browser.press(self.tab, "Control+s")
+        await self.eventually(lambda: (api / "main.go").read_text(encoding="utf-8") == "My go\n", "saved")
+        await self.open("1")
+        await self.until(f"{self.CODE}?.innerText.includes('My go') && !document.querySelector('.work:not(.manage) .unsaved')")
+        # A folder that is gone stays in the list, in red.
+        shutil.rmtree(web / "src")
+        web.rename(self.home / "moved")
+        await self.js("[...document.querySelectorAll('[aria-label=\"Show files\"]')].find(e => e.offsetParent).click()")
+        await self.until("[...document.querySelectorAll('[role=treeitem].bad')].some(e => e.offsetParent && e.title.startsWith('Missing'))")
+
+    async def test_tabs_keep_their_files_when_the_main_folder_changes(self) -> None:
+        web, api = await self.shops()
+        views.save("1", layout={"wide": False, "root": str(web), "panes": [{"tabs": ["file:README.md", f"file:{api / 'README.md'}"], "on": 0}]})
+        await self.reload()
+        await self.until(f"{self.FILE}?.innerText.includes('About web')")
+        cfg = agents.load_config()
+        cfg["projects"][0]["folders"].reverse()
+        agents.save_config(cfg)
+        self.chats = [{**item, "project": str(api)} if item["id"] == "1" else item for item in self.chats]
+        await self.eventually(lambda: views.load()["1"]["layout"]["panes"][0]["tabs"] == [f"file:{web / 'README.md'}", "file:README.md"], "the tabs name the same files")
+        await self.until(f"{self.FILE}?.innerText.includes('About web')")
 
     async def bar(self, label: str) -> None:
         """Press a button in the lines above the file."""

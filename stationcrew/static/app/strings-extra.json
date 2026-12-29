@@ -73,6 +73,8 @@
   "file.other": "Use the other version",
   "file.outside": "That folder is outside this project.",
   "file.since": "This file changed since you last looked",
+  "file.which": "Which {file}?",
+  "file.whichMore": "Only the first {n} are shown.",
   "folders.access": "Every agent in this project can change files in all of these folders. Taking a folder out deletes nothing.",
   "folders.add": "Add a folder",
   "folders.addTo": "Add a folder to {project}",

@@ -1,5 +1,6 @@
 // The project's files: the folder tree, and one file in the editor, as formatted Markdown or as a picture.
-import { t, el, icon, iconButton, setText, setAttr, arrange, api, size, copy, keys } from "./util.js";
+import { t, el, icon, iconButton, setText, setAttr, arrange, api, size, copy, keys, leaf } from "./util.js";
+import { fileKey, join, placeIn, tabPath } from "./paths.js";
 import { markdown } from "./markdown.js";
 import { toast } from "./toast.js";
 import { say } from "./say.js";
@@ -9,76 +10,92 @@ import { docOf, readDoc, openDoc, scrollBack, closeDoc, saveDoc, discard, accept
 const AGAIN = 3000;   // milliseconds between looks at the disk
 const query = (values) => new URLSearchParams(values).toString();
 const isMarkdown = (name) => /\.(md|mdc|markdown)$/i.test(name);
-const unfolded = new Map();   // project -> its open folders, the same in every tree
+const unfolded = new Map();   // folder of a project -> its open folders, the same in every tree. "" is the folder itself.
+
+// Finds files in every folder of a project. Matches in the file name come first.
+export async function searchAll(folders, text) {
+  const words = text.toLowerCase().replaceAll("\\", "/").split(/\s+/).filter(Boolean), named = (path) => words.every((word) => leaf(path).toLowerCase().includes(word));
+  const here = folders.filter((folder) => folder.exists), got = await Promise.allSettled(here.map((folder) => api(`files/search?${query({ root: folder.path, q: text })}`)));
+  if (got.length && got.every((one) => one.status === "rejected")) throw got[0].reason;
+  const files = got.flatMap((one, i) => (one.value?.files || []).map((inner) => ({ folder: here[i], inner, full: join(here[i].path, inner), label: folders.length > 1 ? `${here[i].name}/${inner}` : inner, named: named(inner) })));
+  return { files: files.sort((a, b) => b.named - a.named || a.inner.length - b.inner.length), more: got.some((one) => one.value?.more) };
+}
 
 export function fileTree({ onOpen }) {
   const find = el("input", { class: "in", type: "search", "aria-label": t("file.find"), placeholder: t("file.find"), autocomplete: "off", spellcheck: "false" });
   const list = el("div", { class: "rows", role: "tree", "aria-label": t("top.files") }), none = el("p", { class: "mute pad", role: "status" });
   const node = el("div", { class: "tree" }, find, list, none), rows = new Map();
-  let root = "", folders = new Map(), hits = null, error = "", readAt = 0, at = "", timer = 0, showing = "";
+  // bases are the project's folders. With several, each is a row on top. Rows and entries go by their full path.
+  let bases = [], known = "", entries = new Map(), hits = null, error = "", readAt = 0, at = "", timer = 0, showing = "";
 
-  const open = () => { if (!unfolded.has(root)) unfolded.set(root, new Set()); return unfolded.get(root); };
+  const several = () => bases.length > 1;
+  const open = (base) => { const key = fileKey(base); if (!unfolded.has(key)) unfolded.set(key, new Set()); return unfolded.get(key); };
   async function load() {
-    const asked = root, dirs = ["", ...open()];
+    const asked = known, dirs = bases.flatMap(({ path: base, exists }) => (several() && !(exists && open(base).has("")) ? [] : ["", ...[...open(base)].filter(Boolean)].map((inner) => ({ base, inner, full: join(base, inner) }))));
     readAt = Date.now();
     let failed = "";
-    const got = await Promise.all(dirs.map((path) => api(`files?${query({ root, path })}`).then((data) => data.entries, (problem) => { if (!path) failed = problem instanceof TypeError ? "" : problem.message; return null; })));
-    if (asked !== root) return;
+    const got = await Promise.all(dirs.map(({ base, inner }) => api(`files?${query({ root: base, path: inner })}`).then((data) => data.entries, (problem) => { if (problem instanceof TypeError) return undefined; if (!inner) failed ||= problem.message; return null; })));
+    if (asked !== known) return;
     error = failed;
-    dirs.forEach((path, i) => { if (got[i]) folders.set(path, got[i]); else if (path) { folders.delete(path); } else if (failed) folders.clear(); });
+    dirs.forEach(({ full }, i) => { if (got[i]) entries.set(full, got[i]); else if (got[i] === null) entries.delete(full); });
     show();
   }
-  function fold(path, wanted) {
-    if (wanted) open().add(path); else open().delete(path);
+  function fold({ base, inner }, wanted) {
+    if (wanted) open(base).add(inner); else open(base).delete(inner);
     show();
     if (wanted) load();
   }
-  function makeRow(path, dir) {
+  function makeRow(base, inner, full, dir) {
     const name = el("span", { class: "el grow" }), marks = el("span", { class: "marks" });
-    const row = el("button", { type: "button", role: "treeitem", title: path, onclick: () => { at = path; if (dir) fold(path, !open().has(path)); else onOpen(path); } }, ...(dir ? [icon("chevron-down"), icon("folder")] : [icon("file-code")]), name, marks);
-    return Object.assign(row, { path, folder: dir, draw(label, depth) {
+    const row = el("button", { type: "button", role: "treeitem", onclick: () => { at = full; if (dir) fold(row, !open(base).has(inner)); else onOpen(tabPath(bases, full)); } }, ...(dir ? [icon("chevron-down"), icon("folder")] : [icon("file-code")]), name, marks);
+    return Object.assign(row, { base, inner, full, folder: dir, draw(label, depth, lost) {
       setText(name, label);
-      if (!dir) fileMarks(marks, root, path);
+      setAttr(row, "title", lost ? t("folders.gone", { path: full }) : several() ? full : inner);
+      row.classList.toggle("bad", !!lost);
+      if (!dir) fileMarks(marks, base, inner);
       setAttr(row, "aria-level", depth + 1);
       row.style.paddingLeft = `${(dir ? 6 : 27) + depth * 16}px`;
-      if (dir) setAttr(row, "aria-expanded", open().has(path));
+      if (dir) setAttr(row, "aria-expanded", !lost && open(base).has(inner));
     } });
   }
   function show() {
-    const wanted = [], add = (path, dir, label, depth) => {
-      const key = (dir ? "d:" : "f:") + path;
-      if (!rows.has(key)) rows.set(key, makeRow(path, dir));
-      rows.get(key).draw(label, depth);
+    const wanted = [], add = (base, inner, dir, label, depth, lost) => {
+      const full = join(base, inner), key = (dir ? "d:" : "f:") + full;
+      if (!rows.has(key)) rows.set(key, makeRow(base, inner, full, dir));
+      rows.get(key).draw(label, depth, lost);
       wanted.push(rows.get(key));
     };
-    const branch = (folder, depth) => {
-      for (const entry of folders.get(folder) || []) {
-        const path = folder ? `${folder}/${entry.name}` : entry.name;
-        add(path, entry.dir, entry.name, depth);
-        if (entry.dir && open().has(path)) branch(path, depth + 1);
+    const branch = (base, folder, depth) => {
+      for (const entry of entries.get(join(base, folder)) || []) {
+        const inner = folder ? `${folder}/${entry.name}` : entry.name;
+        add(base, inner, entry.dir, entry.name, depth);
+        if (entry.dir && open(base).has(inner)) branch(base, inner, depth + 1);
       }
     };
-    if (hits) for (const path of hits.files) add(path, false, path, 0); else branch("", 0);
+    if (hits) for (const { folder, inner, label } of hits.files) add(folder.path, inner, false, label, 0);
+    else if (!several()) { if (bases.length) branch(bases[0].path, "", 0); }
+    else for (const { path, name, exists } of bases) { add(path, "", true, name, 0, !exists); if (exists && open(path).has("")) branch(path, "", 1); }
     arrange(list, wanted);
-    if (!wanted.some((row) => row.path === at)) at = wanted[0]?.path || "";
-    for (const row of wanted) setAttr(row, "tabindex", row.path === at ? 0 : -1);
-    setText(none, !root ? t("file.noProject") : hits ? (hits.more ? t("file.more") : hits.files.length ? "" : t("file.none")) : error || (folders.has("") && !folders.get("").length ? t("file.empty") : ""));
-    find.hidden = !root;
-    if (showing) { const row = rows.get("d:" + showing); if (row?.isConnected) { showing = ""; at = row.path; row.scrollIntoView({ block: "center" }); row.focus({ preventScroll: true }); } }
+    if (!wanted.some((row) => row.full === at)) at = wanted[0]?.full || "";
+    for (const row of wanted) setAttr(row, "tabindex", row.full === at ? 0 : -1);
+    const only = bases.length === 1 && entries.get(bases[0].path);
+    setText(none, !bases.length ? t("file.noProject") : hits ? (hits.more ? t("file.more") : hits.files.length ? "" : t("file.none")) : error || (only && !only.length ? t("file.empty") : ""));
+    find.hidden = !bases.length;
+    if (showing) { const row = rows.get("d:" + showing); if (row?.isConnected) { showing = ""; at = row.full; row.scrollIntoView({ block: "center" }); row.focus({ preventScroll: true }); } }
   }
   find.addEventListener("input", () => {
     clearTimeout(timer);
     const text = find.value.trim();
     if (!text) { hits = null; show(); return; }
     timer = setTimeout(async () => {
-      const got = await api(`files/search?${query({ root, q: text })}`).catch(() => null);
-      if (got && find.value.trim() === text) { hits = got; show(); }
+      const asked = known, got = await searchAll(bases, text).catch(() => null);
+      if (got && asked === known && find.value.trim() === text) { hits = got; show(); }
     }, 150);
   });
-  const go = (row) => { if (row) { at = row.path; for (const other of list.children) setAttr(other, "tabindex", other === row ? 0 : -1); row.focus(); } };
+  const go = (row) => { if (row) { at = row.full; for (const other of list.children) setAttr(other, "tabindex", other === row ? 0 : -1); row.focus(); } };
   find.addEventListener("keydown", (e) => {
     if (e.key === "ArrowDown") { e.preventDefault(); go(list.firstElementChild); }
-    else if (e.key === "Enter" && hits?.files.length) onOpen(hits.files[0]);
+    else if (e.key === "Enter" && hits?.files.length) onOpen(tabPath(bases, hits.files[0].full));
     else if (e.key === "Escape" && find.value) { e.stopPropagation(); e.preventDefault(); find.value = ""; hits = null; show(); }
   });
   list.addEventListener("keydown", (e) => {
@@ -89,8 +106,8 @@ export function fileTree({ onOpen }) {
     else if (e.key === "ArrowUp") { if (row.previousElementSibling) go(row.previousElementSibling); else find.focus(); }
     else if (e.key === "Home") go(list.firstElementChild);
     else if (e.key === "End") go(list.lastElementChild);
-    else if (e.key === "ArrowRight" && row.folder) { if (unfoldedNow) go(row.nextElementSibling); else fold(row.path, true); }
-    else if (e.key === "ArrowLeft") { if (row.folder && unfoldedNow) fold(row.path, false); else if (!hits) go(rows.get("d:" + row.path.split("/").slice(0, -1).join("/"))); }
+    else if (e.key === "ArrowRight" && row.folder) { if (unfoldedNow) go(row.nextElementSibling); else fold(row, true); }
+    else if (e.key === "ArrowLeft") { if (row.folder && unfoldedNow) fold(row, false); else if (!hits && row.inner) { const up = rows.get("d:" + join(row.base, row.inner.split("/").slice(0, -1).join("/"))); if (up?.isConnected) go(up); } }
     else return;
     e.preventDefault();
   });
@@ -99,15 +116,19 @@ export function fileTree({ onOpen }) {
     focus: () => (list.querySelector("[tabindex='0']") || find).focus(),
     // Opens the folders on the way to this one and goes to it.
     reveal(path) {
-      path.split("/").filter(Boolean).forEach((_, i, all) => open().add(all.slice(0, i + 1).join("/")));
+      const { folder, inner } = placeIn(bases, path);
+      if (!folder) return;
+      open(folder.path).add("");
+      inner.split("/").filter(Boolean).forEach((_, i, all) => open(folder.path).add(all.slice(0, i + 1).join("/")));
       hits = null;
       find.value = "";
-      showing = path;
+      showing = inner || several() ? join(folder.path, inner) : "";
       load();
     },
-    draw(project) {
-      if ((project || "") !== root || !readAt) { root = project || ""; folders = new Map(); hits = null; error = ""; readAt = 1; show(); }
-      if (root && Date.now() - readAt > AGAIN) load();
+    draw(folders) {
+      const next = folders.map((item) => `${item.path} ${item.exists} ${item.name}`).join("\n");
+      if (next !== known || !readAt) { bases = folders; known = next; entries = new Map(); hits = null; find.value = ""; error = ""; readAt = 1; show(); }
+      if (bases.length && Date.now() - readAt > AGAIN) load();
     },
   };
 }
@@ -115,13 +136,13 @@ export function fileTree({ onOpen }) {
 // The Files tab before a file is picked.
 export function filesView({ onOpen }) {
   const tree = fileTree({ onOpen });
-  let root = null, wanted = "";
+  let drawn = false, wanted = "";
   return {
     node: el("div", { class: "fill" }, tree.node),
-    reveal(path) { wanted = path; if (root !== null) { tree.reveal(wanted); wanted = ""; } },
-    draw({ chat }) {
-      root = chat.project;
-      tree.draw(root);
+    reveal(path) { wanted = path; if (drawn) { tree.reveal(wanted); wanted = ""; } },
+    draw({ folders }) {
+      drawn = true;
+      tree.draw(folders);
       if (wanted) { tree.reveal(wanted); wanted = ""; }
     },
   };
@@ -134,14 +155,14 @@ export function fileView(path, { onOpen }) {
   const treeButton = iconButton("folder-tree", t("file.show"), () => showTree(tree.node.hidden), { "aria-expanded": "false" });
   const editButton = iconButton("pencil", t("file.edit"), () => setSource(!source));
   const main = el("div", { class: "fill" }, bars, body, code, compared), node = el("div", { class: "fill over" }, main, tree.node);
-  let root = "", doc = null, source = false, line = 0, readAt = 0, error = "", drawn = "", drawnBars = "", comparing = null, wanted = false, told = "", place = null;
+  let root = "", folders = [], doc = null, source = false, line = 0, readAt = 0, error = "", drawn = "", drawnBars = "", comparing = null, wanted = false, told = "", place = null;
   tree.node.classList.add("beside");
   tree.node.hidden = true;
 
   function showTree(open) {
     tree.node.hidden = !open;
     setAttr(treeButton, "aria-expanded", open);
-    if (open) { tree.draw(root); tree.focus(); }
+    if (open) { tree.draw(folders); tree.focus(); }
   }
   tree.node.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); showTree(false); treeButton.focus(); } });
   main.addEventListener("pointerdown", () => showTree(false));
@@ -269,9 +290,10 @@ export function fileView(path, { onOpen }) {
       if (line) { source = true; show(); }
     },
     end: leave,
-    draw({ chat }) {
+    draw({ chat, folders: now }) {
+      folders = now;
       if (!doc || root !== (chat.project || "")) { leave(); root = chat.project || ""; doc = docOf(root, path); readAt = 0; error = drawn = ""; }
-      if (!tree.node.hidden) tree.draw(root);
+      if (!tree.node.hidden) tree.draw(folders);
       show();
       if (Date.now() - readAt > AGAIN) read();
     },

@@ -3,10 +3,10 @@
 import { t, el, icon, api, agentName, leaf } from "./util.js";
 import { loadEditor, newState, newView, changeTo, quiet, showMarks, changedLines, lock } from "./editor.js";
 import { say } from "./say.js";
+import { fileKey } from "./paths.js";
 
 const docs = new Map(), listed = new Set(), LOCAL = "stationcrew.edit:";
 const FRESH = 15000;   // milliseconds; after a longer pause nobody can tell who changed a file
-const keyOf = (root, path) => `${root}\n${path}`;
 let changed = () => {};
 export const watchDocs = (run) => { changed = run; };
 
@@ -16,19 +16,28 @@ const local = {
   drop(doc) { try { localStorage.removeItem(LOCAL + doc.key); } catch { /* storage is off */ } },
 };
 export async function loadEdits() {
+  // Earlier versions kept a text under the project and the path in it. Two for one file: the second waits until the first is done.
+  try {
+    for (const old of Object.keys(localStorage).filter((key) => key.startsWith(LOCAL) && key.includes("\n"))) {
+      const [root, path] = old.slice(LOCAL.length).split("\n"), key = LOCAL + fileKey(root, path);
+      if (localStorage.getItem(key) !== null) continue;
+      localStorage.setItem(key, localStorage.getItem(old));
+      localStorage.removeItem(old);
+    }
+  } catch { /* storage is off or full: the old one stays */ }
   try { for (const key of Object.keys(localStorage)) if (key.startsWith(LOCAL)) listed.add(key.slice(LOCAL.length)); } catch { /* storage is off */ }
-  try { for (const { root, path } of (await api("files/edits")).edits) listed.add(keyOf(root, path)); changed(); } catch { /* files show it when they open */ }
+  try { for (const { root, path } of (await api("files/edits")).edits) listed.add(fileKey(root, path)); changed(); } catch { /* files show it when they open */ }
 }
 
 export function docOf(root, path) {
-  const key = keyOf(root, path);
+  const key = fileKey(root, path);   // one text for each file, whichever project it is opened from
   if (!docs.has(key)) docs.set(key, { key, root, path, name: leaf(path), kind: "", base: "", version: "", modified: 0, state: null, view: null, dirty: false, gone: false, locked: false, theirs: null, before: null, by: null, readAt: 0, turn: 0 });
-  return docs.get(key);
+  return Object.assign(docs.get(key), { root, path });   // the project it was opened from before may be gone
 }
-export const unsaved = (root, path) => { const doc = docs.get(keyOf(root, path)); return doc?.state ? doc.dirty : listed.has(keyOf(root, path)); };
+export const unsaved = (root, path) => { const key = fileKey(root, path), doc = docs.get(key); return doc?.state ? doc.dirty : listed.has(key); };
 // Shows both in a tab or a row of the tree, in words for screen readers.
 export function fileMarks(node, root, path) {
-  const doc = docs.get(keyOf(root, path)), dirty = unsaved(root, path), by = doc?.before && (doc.by?.who ? t("file.changedBy", { agent: agentName(doc.by.who) }) : t(doc.by?.agent ? "file.byAgent" : "file.byOther"));
+  const doc = docs.get(fileKey(root, path)), dirty = unsaved(root, path), by = doc?.before && (doc.by?.who ? t("file.changedBy", { agent: agentName(doc.by.who) }) : t(doc.by?.agent ? "file.byAgent" : "file.byOther"));
   const key = `${by || ""} ${dirty}`;
   if (node.key === key) return;
   node.key = key;
