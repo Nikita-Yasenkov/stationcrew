@@ -1,0 +1,35 @@
+<!-- bmad:context -->
+<!-- Verified 2026-12-28 against 67f1d75. Managed by bmad-project-context; edits inside this block are replaced on refresh. Keep anything you want preserved outside the markers. -->
+
+## stationcrew
+
+Runs a team of coding agents (Claude Code, Codex, Cursor) on the user's own computer, from the browser. Python/FastAPI server with a plain HTML/JS page and no front-end build step; `npm/` only launches the Python package. Planning documents go in `_bmad-output/`, which git ignores.
+
+## Policy
+
+- Never commit or push unless asked.
+- Do not extend the classic UI (`stationcrew/static/index.html`, `/classic`); it is being removed. Build UI in `stationcrew/static/next.html`.
+- When several agents edit this repo at once, give each its own git worktree and branch; never share one working folder.
+- Build new features for Windows, macOS and Linux where possible. Where a feature can't work on one, show a clear message there instead of failing.
+
+## Where things are
+
+- `/` serves `stationcrew/static/next.html`; `/classic` serves `index.html`.
+- Adding a provider? `RUNTIMES` in `stationcrew/agents.py` is only the start: also update the runtime branches there and in `mcps.py`, `skills.py` and `browser.py`, plus `RUNTIME` and the runtime pickers in `next.html`.
+
+## Running and verifying
+
+- Use `uv run ...`, never bare `python`, which may be older than the required 3.11.
+- Run one test file: `uv run python -m unittest discover -s tests -p "test_chats.py"`. Run the full suite before finishing.
+- Browser tests are skipped without Chrome or Edge; check for skips before calling them passed.
+- After changing dependencies, run `uv lock`; CI uses `--locked`.
+- To try the app, set `STATIONCREW_HOME` to an empty temporary folder and pass a free `--port`. The default home holds the user's real chats, and starting up resumes unfinished work.
+
+## Conventions that differ from defaults
+
+- In tests, replace `CONFIG_PATH`, `ROOT` and `STATE_DIR` in every module that imports them; patching only `paths.py` still reaches the user's real data.
+- Escape text with `esc()` before inserting it as HTML in `next.html`.
+- Pass keys through stdin or the environment, never command-line arguments, which show up in the process list.
+- Send long Claude prompts through stdin; `cmd.exe` cuts commands off at 8191 characters.
+
+<!-- /bmad:context -->
