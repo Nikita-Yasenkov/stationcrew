@@ -211,6 +211,11 @@ MODIFIERS = {"alt": 1, "control": 2, "ctrl": 2, "meta": 4, "shift": 8}
 EDITING = {"a": "selectAll", "c": "copy", "v": "paste", "x": "cut", "z": "undo", "y": "redo"}
 
 
+def clean_user_agent(agent: str) -> str:
+    """The browser's user agent as a normal window sends it: HeadlessChrome/131 becomes Chrome/131."""
+    return agent.replace("HeadlessChrome/", "Chrome/")
+
+
 def web_address(text: str) -> str:
     """Accept what people type, such as localhost:3000, and only ever open web pages."""
     text = text.strip()
@@ -239,6 +244,7 @@ class Browser:
         self.starting = asyncio.Lock()
         self.tasks: set[asyncio.Task[Any]] = set()
         self.reaper: asyncio.Task[Any] | None = None
+        self.user_agent = ""  # The browser's own, without "Headless". Found at the first start.
 
     # starting and stopping
 
@@ -254,40 +260,59 @@ class Browser:
             if left:
                 await self._quit(left)
                 await asyncio.sleep(0.5)
-            port_file.unlink(missing_ok=True)
-            self.proc = subprocess.Popen(
-                [
-                    find_browser(),
-                    "--headless=new",
-                    "--remote-debugging-port=0",
-                    f"--user-data-dir={profile}",
-                    f"--window-size={WIDTH},{HEIGHT}",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-background-timer-throttling",
-                    "--disable-backgrounding-occluded-windows",
-                    "--disable-renderer-backgrounding",
-                    "--mute-audio",
-                    "about:blank",
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            for _ in range(100):
-                cdp = await self._attach(port_file)
-                if cdp:
-                    break
-                await asyncio.sleep(0.15)
-            else:
-                self.proc.kill()
-                raise BrowserError("The browser did not start. Try again; if it keeps failing, restart the controller.")
+            cdp = await self._launch(profile, port_file)
+            # Headless Chrome calls itself HeadlessChrome, and bot filters such as Akamai refuse it. Popups
+            # load before they can be set up one by one, so start again with the cleaned name for all pages.
+            if not self.user_agent:
+                own = (await cdp.send("Browser.getVersion"))["userAgent"]
+                self.user_agent = clean_user_agent(own)
+                if self.user_agent != own:
+                    await self._quit(cdp)
+                    await asyncio.to_thread(self._wait_for_exit)
+                    cdp = await self._launch(profile, port_file)
             self.cdp = cdp
             await cdp.send("Target.setDiscoverTargets", {"discover": True})
             await cdp.send("Browser.setDownloadBehavior", {"behavior": "deny"})
             if not self.reaper:
                 self.reaper = asyncio.create_task(self._close_unused())
             return cdp
+
+    async def _launch(self, profile: Path, port_file: Path) -> Cdp:
+        port_file.unlink(missing_ok=True)
+        self.proc = subprocess.Popen(
+            [
+                find_browser(),
+                "--headless=new",
+                "--remote-debugging-port=0",
+                f"--user-data-dir={profile}",
+                f"--window-size={WIDTH},{HEIGHT}",
+                *([f"--user-agent={self.user_agent}"] if self.user_agent else []),
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--mute-audio",
+                "about:blank",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for _ in range(100):
+            cdp = await self._attach(port_file)
+            if cdp:
+                return cdp
+            await asyncio.sleep(0.15)
+        self.proc.kill()
+        raise BrowserError("The browser did not start. Try again; if it keeps failing, restart the controller.")
+
+    def _wait_for_exit(self) -> None:
+        try:
+            self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(5)
 
     async def _attach(self, port_file: Path) -> Cdp | None:
         try:

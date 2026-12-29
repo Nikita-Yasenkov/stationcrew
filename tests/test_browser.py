@@ -126,6 +126,15 @@ class LaunchTests(StateCase):
     def test_agents_outside_chats_have_none(self) -> None:
         self.assertEqual(browser.launch_args({**AGENT, "chat": None}), [])
 
+    def test_user_agent_does_not_say_headless(self) -> None:
+        base = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+        for own, sent in (
+            (base + "HeadlessChrome/131.0.6778.86 Safari/537.36", base + "Chrome/131.0.6778.86 Safari/537.36"),
+            (base + "HeadlessChrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0", base + "Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0"),
+            (base + "Chrome/131.0.0.0 Safari/537.36", base + "Chrome/131.0.0.0 Safari/537.36"),
+        ):
+            self.assertEqual(browser.clean_user_agent(own), sent)
+
     def test_addresses(self) -> None:
         for typed, opened in (("localhost:3000/a", "http://localhost:3000/a"), ("example.com", "https://example.com"), ("127.0.0.1:80", "http://127.0.0.1:80"), (" http://x.dev ", "http://x.dev")):
             self.assertEqual(browser.web_address(typed), opened)
@@ -152,7 +161,10 @@ PAGES = {
 
 
 class Site(BaseHTTPRequestHandler):
+    agents: list[str] = []
+
     def do_GET(self) -> None:  # noqa: N802
+        self.agents.append(self.headers.get("User-Agent", ""))
         page = PAGES.get(self.path.split("?")[0])
         self.send_response(200 if page else 404)
         self.send_header("Content-Type", "text/html")
@@ -283,6 +295,19 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         await self.browser.user_action(viewer, {"do": "dialog", "accept": True})
         await release
         self.assertIn('button "yes"', await self.use("snapshot"))
+
+    async def test_pages_and_popups_do_not_say_headless(self) -> None:
+        Site.agents.clear()
+        page = await self.use("open", url=self.site)
+        await self.use("click", ref=self.ref(page, "New window"))
+        await self.use("wait", seconds=1)
+        self.assertGreaterEqual(len(Site.agents), 3, Site.agents)  # the page, its frame and the popup
+        for sent in Site.agents:
+            self.assertIn("Chrome/", sent)
+            self.assertNotIn("Headless", sent)
+        for page in self.browser.tabs[("1", "tester")].pages:
+            seen = await self.browser.cdp.send("Runtime.evaluate", {"expression": "navigator.userAgent", "returnByValue": True}, page.session)
+            self.assertNotIn("Headless", seen["result"]["value"])
 
     async def test_starts_again_after_chrome_closes(self) -> None:
         await self.use("open", url=self.site)
