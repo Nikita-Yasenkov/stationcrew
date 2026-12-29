@@ -521,6 +521,24 @@ def _task_text(body: str) -> str:
     return re.sub(r"^[*_`]*TASK[*_`]*\s*:?[*_`]*\s*", "", body.strip()).strip()
 
 
+FOLDER_LINE = re.compile(r"^[\s*_`]*FOLDER[*_`]*\s*:[*_`\s]*(.*?)[*_`\s]*$")
+
+
+def _take_folder(body: str) -> tuple[str, str]:
+    """The folder named in the first line, or in the last one, where it is put by mistake. Then the text without it."""
+    lines = body.strip().splitlines()
+    for at in (0, -1):
+        if lines and (match := FOLDER_LINE.match(lines[at])):
+            del lines[at]
+            return match[1], "\n".join(lines).strip()
+    return "", body
+
+
+def _handoff(agent: str, body: str) -> dict[str, str]:
+    folder, task = _take_folder(body)
+    return {"agent": agent, "folder": folder, "task": _task_text(task)}
+
+
 def _split_handoffs(name: str, text: str) -> list[tuple[str, str]]:
     """Cut a reply at each later line that is only a handoff, ignoring code blocks."""
     start = re.compile(rf"^[\s*_#]*{re.escape(name)}\b[*_]*\s*:?\s*[*_`<]*([A-Za-z][\w-]*)[*_`>]*\s*(?::[*_]*\s*(.*))?$")
@@ -569,17 +587,18 @@ def parse_chat_reply(text: str) -> dict[str, str] | None:
             if not target:
                 continue
             blocks = _split_handoffs(name, rest_text[target.end() :])
-            task = _task_text(blocks[0][1])
+            first = _handoff(target.group(1).lower(), blocks[0][1])
             return {
                 "kind": "handoff",
-                "agent": target.group(1).lower(),
-                "task": task,
+                **first,
                 "command": name,
-                "text": task,
+                "text": first["task"],
                 # Further handoffs in the same reply: these agents work at the same time.
-                "more": [{"agent": agent, "task": _task_text(body)} for agent, body in blocks[1:]],
+                "more": [_handoff(agent, body) for agent, body in blocks[1:]],
             }
         parsed = parse_reply("\n".join(lines[index:]))
         if parsed and parsed.get("command") == name:
+            if parsed["kind"] == "memory":
+                parsed["folder"], parsed["text"] = _take_folder(parsed["text"])
             return parsed
     return None

@@ -1569,6 +1569,12 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
     if skills:
         names = ", ".join(skill["name"] for skill in skills)
         skill_text = f" Available skills: {names}. Use a skill when the task matches it."
+    chat = chats.get_chat(agent["chat"]) if agent.get("chat") else {}
+    folders = chat_folders(chat) if chat else []
+    group = chat.get("group") if chat and find_project(load_config(), chat.get("group")) else ""
+    # The folder of the agent's task. One taken out of the project meanwhile no longer counts.
+    named = next(((loop["jobs"].get(agent["name"]) or {}).get("folder") for loop in active_loops() if loop.get("jobs") and agent["name"] in loop["jobs"]), None)
+    here = next((item for item in folders if named and item["path"] == named["path"] and item["exists"]), None)
     protocol = ""
     if is_orchestrator(agent):
         roster = chat_roster(agent["chat"]) if agent.get("chat") else team_agents()
@@ -1601,7 +1607,16 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
                 )
             if commands.ask_name():
                 protocol += " An agent that needs a decision asks the user itself. You get its result once the user has answered."
-            chat = chats.get_chat(agent["chat"])
+            if len(folders) > 1:
+                protocol += (
+                    " With every HANDOFF, write a line with FOLDER: and the name of the folder the task is about, right before TASK:. "
+                    "Leave it out only if the task covers several folders. The agent then also gets that folder's memory."
+                )
+            if group:
+                protocol += (
+                    " MEMORY is about the whole project. Each of its folders also has a memory of its own, for what is true whichever project uses it: "
+                    "write FOLDER: and its name on the line after MEMORY to read or replace that one."
+                )
             if (chat.get("imported") or chat.get("moved")) and not agent.get("switched"):
                 protocol += (
                     f" This chat began before your session. If you have not read its history yet, read {chats._events_path(agent['chat'])} first."
@@ -1627,7 +1642,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
             f"Read its history first: {chats._events_path(agent['chat'])}."
         )
     if agent.get("chat"):
-        protocol += folders_text(chat_folders(chats.get_chat(agent["chat"])))
+        protocol += folders_text(folders, here)
         protocol += (
             " You have a web browser that the user watches live: the browser_ tools of the stationcrew-browser MCP server. "
             "Use it, and not another browser, to open pages and to check web apps you work on. "
@@ -1641,8 +1656,12 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
         status_text = " End with STATUS: passed, STATUS: fix_requested, or STATUS: blocked."
     elif agent["alias"] == "implementer" or "implementer" in role:
         status_text = " If you were fixing a tester bug, end with STATUS: fix_done or STATUS: blocked."
-    memory = flatten_prompt(team.read_memory(agent.get("project")))
-    memory_text = f" Team memory: {memory}" if memory else ""
+    if group:
+        place = here or (folders[0] if folders and folders[0]["exists"] else None)
+        found = [("Project memory", team.read_memory(group=group)), *([(f"Memory of the folder {place['name']}", team.peek_memory(place["path"]))] if place else [])]
+    else:
+        found = [("Team memory", team.read_memory(agent.get("project")))]
+    memory_text = "".join(f" {label}: {flatten_prompt(text)}" for label, text in found if text)
     artifacts = team.artifact_dir(agent["name"], "current", agent.get("project"))
     artifact_text = f" Keep your own notes, plans and other working files under: {artifacts}. Files that belong to the project go where the project needs them, not there."
     if team.was_moved(agent.get("project")):
@@ -1777,7 +1796,7 @@ def find_loop(loop_id: str) -> dict[str, Any] | None:
 def waiting_names(loop: dict[str, Any]) -> list[str]:
     """Agents whose turn is running.
 
-    In a chat, "jobs" has one entry per agent the master gave work to: agent -> {task, shown, run, state, result}.
+    In a chat, "jobs" has one entry per agent the master gave work to: agent -> {task, shown, folder, run, state, result}.
     A state is working, asking, stopped, sign (its provider is signed out; these three wait for the user), finished, failed or skipped. While the master itself works, "jobs" is None.
     """
     if loop.get("jobs") is not None:
@@ -2225,6 +2244,7 @@ def start_handoffs(loop_id: str, chat_id: str, orchestrator: str, handoffs: list
         alone = sorted({alias for alias in aliases if not roster[alias]["parallel"]})
         if alone and len(handoffs) > 1:
             raise AgentError(f"{', '.join(alone)} can't work at the same time as others. Hand off to one agent at a time there.")
+        places = [task_folder(chat_id, item.get("folder") or "") for item in handoffs]
         names: list[str] = []
         for alias in aliases:
             names.append(chat_copy(chat_id, alias, names))
@@ -2240,12 +2260,32 @@ def start_handoffs(loop_id: str, chat_id: str, orchestrator: str, handoffs: list
     for name, item in zip(names, handoffs):
         log_loop(orchestrator, f"HANDOFF {name}: {item['task']}")
         log_loop(name, f"HANDOFF from {orchestrator}: {item['task']}")
-    start_jobs(loop_id, [(name, item["task"], item["task"]) for name, item in zip(names, handoffs)])
+    start_jobs(loop_id, [(name, item["task"], item["task"], place) for name, item, place in zip(names, handoffs, places)])
 
 
-def start_jobs(loop_id: str, work: list[tuple[str, str, str]]) -> None:
-    """Give each agent its task: (agent, what the chat shows, the full message)."""
-    jobs = {name: {"task": task, "shown": shown, "run": new_run(), "state": "working", "result": None} for name, shown, task in work}
+def task_folder(chat_id: str, name: str) -> dict[str, str] | None:
+    """The folder a task is about, by the name or path the master gave. An unknown one is an error, so no agent has to guess."""
+    chat, cfg = chats.get_chat(chat_id), load_config()
+    folders = chat_folders(chat, cfg)
+    if not name or not find_project(cfg, chat.get("group")):
+        return None  # a plain folder is the only one there is
+    same = lambda a, b: a.replace("\\", "/").rstrip("/").lower() == b.replace("\\", "/").rstrip("/").lower()  # noqa: E731
+    found = next((item for item in folders if same(name, item["name"]) or same(name, item["path"])), None)
+    if not found:
+        raise AgentError(f"There is no folder called {name} in this project. Its folders are: {', '.join(item['name'] for item in folders)}.")
+    if not found["exists"]:
+        raise AgentError(f"The folder {found['name']} is missing at the moment.")
+    return {"name": found["name"], "path": found["path"]}
+
+
+def shown_folder(job: dict[str, Any]) -> dict[str, str]:
+    """What the chat's events keep about the folder of a task."""
+    return {"folder": job["folder"]["name"]} if job.get("folder") else {}
+
+
+def start_jobs(loop_id: str, work: list[tuple[str, str, str, dict[str, str] | None]]) -> None:
+    """Give each agent its task: (agent, what the chat shows, the full message, its folder in a project with several)."""
+    jobs = {name: {"task": task, "shown": shown, "folder": place, "run": new_run(), "state": "working", "result": None} for name, shown, task, place in work}
     with LOOP_LOCK:
         loop = find_loop(loop_id)
         if not loop or not loop.get("active"):
@@ -2255,8 +2295,8 @@ def start_jobs(loop_id: str, work: list[tuple[str, str, str]]) -> None:
         loop.update(hops=hops, waiting_on=None, run=None, jobs=jobs, awaiting_reply=True, status="running")
         save_loop(loop)
         together = {"batch": len(jobs)} if len(jobs) > 1 else {}
-        for name, shown, _ in work:
-            chats.append_event(loop["chat"], "handoff", require_agent(name)["alias"], shown, **together)
+        for name, job in jobs.items():
+            chats.append_event(loop["chat"], "handoff", require_agent(name)["alias"], job["shown"], **together, **shown_folder(job))
     for name, job in jobs.items():
         if not is_current(name, job["run"]):
             continue  # stopped by the user meanwhile
@@ -2406,7 +2446,7 @@ def advance(loop_id: str, name: str, *, force: bool = False) -> None:
             next_alias = team.next_cycle_target(require_agent(only)["alias"], status, chat_roster(loop["chat"]))
             if next_alias:
                 target = resolve_chat_target(loop["chat"], next_alias)
-                start_jobs(loop_id, [(target, *cycle_task(only, target, status, job["result"]))])
+                start_jobs(loop_id, [(target, *cycle_task(only, target, status, job["result"]), job.get("folder"))])
                 return
         ending = "" if len(jobs) == 1 else f"All {len(jobs)} agents are done. "
         log_loop(orchestrator, f"RESULT from {', '.join(jobs)}")
@@ -2522,7 +2562,7 @@ def resume_job(chat_id: str, alias: str, *, restart: bool = False) -> None:
         why = HUNG if restart else SIGNED_OUT if job["state"] == "sign" else "You were stopped before you finished this task." if job["state"] == "stopped" else f"Your last run ended with a problem: {job['result']}"
         job.update(state="working", run=new_run(), result=None, restarted=False, partial="", question="")
         save_loop(loop)
-        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True)
+        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_folder(job))
     if restart and agent_is_busy(name):
         stop_agent(name)
     begin_again(loop, name, f"{why}\n\nCheck what is already done, then go on with it. The task:\n{job['task']}")
@@ -2616,7 +2656,7 @@ def answer_job(chat_id: str, alias: str, text: str, asked: int) -> None:
         job["task"] = f"{task}\n\nThe user was asked about this task:\n{question}\n\nThe user answered:\n{text}"
         save_loop(loop)
         chats.append_event(chat_id, "answer", "you", text, to=alias)
-        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True)
+        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_folder(job))
         chats.mark_read(chat_id, asked)
     begin_again(loop, name, f"The user answered your question.\n\n{told}\n\nGo on with your task:\n{task}")
 
@@ -2638,11 +2678,11 @@ def give_job(chat_id: str, alias: str, to: str) -> str:
         label, working = require_agent(target)["alias"], old["state"] == "working"
         if working:
             hold_job(loop, name)
-        new = {"task": old["task"], "shown": old["shown"], "run": new_run(), "state": "working", "result": None, "from": alias}
+        new = {"task": old["task"], "shown": old["shown"], "folder": old.get("folder"), "run": new_run(), "state": "working", "result": None, "from": alias}
         loop["jobs"] = {(target if key == name else key): (new if key == name else job) for key, job in loop["jobs"].items()}
         save_loop(loop)
         chats.append_event(chat_id, "note", "controller", f"You gave {alias}'s task to {label}.", left=alias)
-        chats.append_event(chat_id, "handoff", label, old["shown"], again=True)
+        chats.append_event(chat_id, "handoff", label, old["shown"], again=True, **shown_folder(old))
     if working and agent_is_busy(name):
         stop_agent(name)
     wrote = old.get("partial") or old["result"]
@@ -2889,12 +2929,17 @@ def run_chat_command(chat_id: str, parsed: dict[str, str]) -> str:
     if kind in {"stop", "pause", "resume", "kill", "restore"}:
         return f"{parsed['command']} is not available in a chat. Agents stop after each turn. Continue, or reply DONE: or ASK:."
     if kind == "memory":
-        project = chats.get_chat(chat_id)["project"]
-        text = (parsed.get("text") or "").strip()
+        chat, text = chats.get_chat(chat_id), (parsed.get("text") or "").strip()
+        try:
+            place = task_folder(chat_id, parsed.get("folder") or "")
+        except AgentError as exc:
+            return f"Nothing was read or saved. {exc}"  # the master can try again
+        where = (place["path"], "") if place else (chat["project"], chat.get("group") if find_project(load_config(), chat.get("group")) else "")
+        whose = f"The memory of the folder {place['name']}" if place else "Project memory" if where[1] else "Team memory"
         if not text:
-            return team.read_memory(project) or "Team memory is empty."
-        team.write_memory(text, project)
-        result = "Team memory saved."
+            return team.read_memory(*where) or f"{whose} is empty."
+        team.write_memory(text, *where)
+        result = f"{whose} is saved."
     elif kind == "create":
         master = next((agent for agent in chat_members(chat_id).values() if is_orchestrator(agent)), None)
         runtime = (parsed.get("runtime") or default_provider(master)).lower()
@@ -3096,13 +3141,14 @@ def chat_folders(chat: dict[str, Any], cfg: dict[str, Any] | None = None) -> lis
     return [{**item, "name": name, "exists": Path(item["path"]).is_dir()} for item, name in zip(items, names)]
 
 
-def folders_text(folders: list[dict[str, Any]]) -> str:
+def folders_text(folders: list[dict[str, Any]], here: dict[str, Any] | None = None) -> str:
     if len(folders) < 2:
         return f" About this project's folder: {flatten_prompt(folders[0]['note'])}." if folders and folders[0]["note"] else ""
     shown = "; ".join(f"{item['name']}{' (' + flatten_prompt(item['note']) + ')' if item['note'] else ''}: {item['path']}" for item in folders if item["exists"])
     text = (
         f" This project has several folders, and you can read and change files in all of them: {shown}. You start in the first one. "
-        "Before you work in another one, read its AGENTS.md or CLAUDE.md, if it has one, and follow it there. "
+        + (f"But your task is in {here['name']}, so work in {here['path']}. " if here and here is not folders[0] else "Your task is there. " if here else "")
+        + "Before you work in another one, read its AGENTS.md or CLAUDE.md, if it has one, and follow it there. "
         "Write the full path of files outside the first folder. Each folder can be its own git repository."
     )
     if gone := [item for item in folders if not item["exists"]]:
@@ -3241,6 +3287,13 @@ def known_folder(path: str | None) -> str | None:
     if path and not any(item["path"] == path for item in list_folders()["folders"]):
         raise AgentError(f"not one of your folders: {path}")
     return path or None
+
+
+def known_memory(path: str | None, group: str = "") -> tuple[str | None, str]:
+    """Which memory the page means: that of a named project, or that of a folder."""
+    if group and not find_project(load_config(), group):
+        raise AgentError("This project no longer exists.")
+    return (None, group) if group else (known_folder(path), "")
 
 
 def move_chat(chat_id: str, path: str, group: str = "") -> dict[str, Any]:

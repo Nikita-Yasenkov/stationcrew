@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -32,6 +33,19 @@ ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 # Windows lets other programs change this type, and browsers refuse scripts with a wrong one.
 mimetypes.add_type("text/javascript", ".js")
+
+
+def page_version() -> str:
+    """Changes when any file of the page does. An open page compares it with the one it started with."""
+    found = hashlib.sha256()
+    for path in sorted((STATIC / "app").rglob("*")):
+        if path.is_file():
+            found.update(path.name.encode() + path.read_bytes())
+    return found.hexdigest()[:12]
+
+
+# Read once: a new version counts from the restart, when the server fits the page again.
+VERSION = page_version()
 
 
 @asynccontextmanager
@@ -79,6 +93,7 @@ class SendBody(BaseModel):
 class MemoryBody(BaseModel):
     text: str = ""
     before: str | None = None  # What the page was editing.
+    group: str = ""  # A named project has a memory of its own, besides those of its folders.
     project: str | None = None
 
 
@@ -249,7 +264,7 @@ def get_chats() -> dict:
     project = agents.current_project()
     shared = getattr(app.state, "browser", None)
     browsing = sorted({space.chat for space in list(shared.spaces.values()) if space.pages}) if shared else []
-    return {"chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
+    return {"version": VERSION, "chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
 
 
 @app.get("/api/settings")
@@ -658,17 +673,17 @@ def reset_commands() -> dict:
 
 
 @app.get("/api/memory")
-def get_memory(project: str | None = None) -> dict:
-    folder = agents.known_folder(project)
-    return {"text": agents.team.whole_memory(folder), "path": str(agents.team.memory_path(folder))}
+def get_memory(project: str | None = None, group: str = "") -> dict:
+    where = agents.known_memory(project, group)
+    return {"text": agents.team.whole_memory(*where), "path": str(agents.team.memory_path(*where))}
 
 
 @app.post("/api/memory")
 def post_memory(body: MemoryBody) -> dict:
-    folder = agents.known_folder(body.project)
-    if body.before is not None and body.before != agents.team.whole_memory(folder):
+    where = agents.known_memory(body.project, body.group)
+    if body.before is not None and body.before != agents.team.whole_memory(*where):
         raise HTTPException(409, "An agent changed the memory while you were editing. Copy your text, then open this page again.")
-    return {"text": agents.team.write_memory(body.text, folder), "path": str(agents.team.memory_path(folder))}
+    return {"text": agents.team.write_memory(body.text, *where), "path": str(agents.team.memory_path(*where))}
 
 
 @app.post("/api/project/pick")

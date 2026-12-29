@@ -549,6 +549,69 @@ class ChatTests(unittest.TestCase):
         self.assertEqual((chats.get_chat(chat)["group"], chats.get_chat(chat)["project"]), (made["id"], web["path"]))
         self.assertEqual(agents.save_project("", "", [api])["name"], "api")
 
+    def test_each_task_has_its_folder_and_the_right_memory(self) -> None:
+        web, api, shared = self.folders("web", "api", "shared")
+        made = agents.save_project("", "Shop", [web, api, shared], web["path"])
+        team.write_memory("Prices are in euros.", group=made["id"])
+        team.write_memory("The page uses Svelte.", web["path"])
+        team.write_memory("The server uses Go.", api["path"])
+        chat = agents.send_chat(None, "Raise the price", None, None, made["id"])["id"]
+        master = agents.require_agent(f"master-c{chat}")
+        prompt = agents.role_prompt(master, "x")
+        for part in ("right before TASK:", "Project memory: Prices are in euros.", "Memory of the folder web: The page uses Svelte."):
+            self.assertIn(part, prompt)
+        self.assertNotIn("Go.", prompt)
+        # An unknown folder starts nobody, and the master is told which ones there are.
+        self.reply(master["name"], "HANDOFF researcher\nFOLDER: apy\nTASK: Look")
+        self.assertIn("There is no folder called apy in this project. Its folders are: web, api, shared.", self.turns[-1][1])
+        self.assertNotIn("handoff", [kind for kind, _ in self.kinds(chat)])
+        # Two agents at the same time, each with its own folder. One names it last, one by its path.
+        self.reply(master["name"], f"HANDOFF researcher\nFOLDER: `API`\nTASK: Change the server\n\nHANDOFF researcher\nTASK: Change the page\nwith care\nFOLDER: {web['path']}\n\nHANDOFF researcher\nTASK: Compare both")
+        events = [item for item in chats.read_events(chat) if item["kind"] == "handoff"]
+        self.assertEqual([(item["text"], item.get("folder")) for item in events], [("Change the server", "api"), ("Change the page\nwith care", "web"), ("Compare both", None)])
+        first, second, third = (agents.role_prompt(agents.require_agent(f"{name}-c{chat}"), "x") for name in ("researcher", "researcher-2", "researcher-3"))
+        self.assertIn(f"But your task is in api, so work in {api['path']}.", first)
+        self.assertIn("Memory of the folder api: The server uses Go.", first)
+        self.assertNotIn("Svelte", first)
+        self.assertIn("Your task is there.", second)
+        self.assertIn("Svelte", second)
+        self.assertNotIn("your task is", third.lower())
+        for text in (first, second, third):
+            self.assertIn("Prices are in euros.", text)
+        # Whoever takes the task over keeps its folder, also when it is started again.
+        taker = agents.give_job(chat, "researcher", "researcher-3")
+        self.wait_turns()
+        self.assertIn("The server uses Go.", agents.role_prompt(agents.require_agent(f"{taker}-c{chat}"), "x"))
+        self.assertEqual(chats.read_events(chat)[-1].get("folder"), "api")
+        # A folder taken out meanwhile no longer counts, and the agent works on.
+        agents.save_project(made["id"], "Shop", [web, shared])
+        self.assertNotIn("Go.", agents.role_prompt(agents.require_agent(f"{taker}-c{chat}"), "x"))
+        # Reading another folder's memory makes no team folder in it.
+        self.assertFalse((Path(shared["path"]) / ".stationcrew").exists())
+
+    def test_the_master_keeps_two_kinds_of_memory(self) -> None:
+        web, api = self.folders("web", "api")
+        made = agents.save_project("", "Shop", [web], web["path"])
+        chat = agents.send_chat(None, "Remember", None, None, made["id"])["id"]
+        name = f"master-c{chat}"
+        self.reply(name, "MEMORY\nTEXT: For the shop\nand all of it")
+        self.assertIn("Project memory is saved.", self.turns[-1][1])
+        self.reply(name, "MEMORY\nFOLDER: web\nTEXT: For the page")
+        self.assertIn("The memory of the folder web is saved.", self.turns[-1][1])
+        self.assertEqual((team.read_memory(group=made["id"]), team.read_memory(web["path"])), ("For the shop\nand all of it", "For the page"))
+        self.reply(name, "MEMORY\nFOLDER: web")
+        self.assertIn("For the page", self.turns[-1][1])
+        self.reply(name, "MEMORY\nFOLDER: nope\nTEXT: Lost?")
+        self.assertIn("no folder called nope", self.turns[-1][1])
+        self.reply(name, "MEMORY")
+        self.assertIn("For the shop", self.turns[-1][1])
+        # In a plain folder nothing changes.
+        plain = agents.send_chat(None, "Remember", api["path"])["id"]
+        self.assertNotIn("FOLDER:", agents.role_prompt(agents.require_agent(f"master-c{plain}"), "x"))
+        self.reply(f"master-c{plain}", "MEMORY\nTEXT: Only here")
+        self.assertIn("Team memory is saved.", self.turns[-1][1])
+        self.assertEqual(team.read_memory(api["path"]), "Only here")
+
     def test_folders_that_can_not_be_in_a_project(self) -> None:
         web, api = self.folders("web", "api")
         (self.root / "web" / "inner").mkdir()

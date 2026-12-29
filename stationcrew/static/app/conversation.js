@@ -14,7 +14,7 @@ export function itemsOf(events, chat) {
     if (e.kind === "user") { request = e.text; begun = false; failed = ""; } else if (e.kind === "handoff" || e.kind === "result") begun = true;
     if (e.kind === "handoff") {
       if (!group) items.push(group = { key: `runs-${e.n}`, type: "runs", runs: [] });
-      const run = { key: `run-${e.n}`, who: e.who, task: e.text, at: e.at, end: "run" };
+      const run = { key: `run-${e.n}`, who: e.who, task: e.text, folder: e.folder || "", at: e.at, end: "run" };
       group.runs.push(run);
       open.push(run);
       continue;
@@ -82,9 +82,9 @@ export function itemsOf(events, chat) {
 }
 
 function makeRun({ onOpenRun, onAct }) {
-  const status = el("span", { class: "st", role: "img" }), name = el("b"), task = el("span", { class: "mute grow el" }), time = el("span", { class: "num" });
+  const status = el("span", { class: "st", role: "img" }), name = el("b"), where = el("span", { class: "where" }), task = el("span", { class: "mute grow el" }), time = el("span", { class: "num" });
   let run = null;
-  const button = el("button", { type: "button", class: "job", title: t("fail.open"), onclick: () => onOpenRun(run.who, run.back) }, status, name, task, time);
+  const button = el("button", { type: "button", class: "job", title: t("fail.open"), onclick: () => onOpenRun(run.who, run.back) }, status, name, where, task, time);
   const stop = iconButton("circle-stop", "", () => onAct(run.who, "stop"));
   return Object.assign(el("li", {}, button, stop), { draw(next) {
     run = next;
@@ -92,6 +92,8 @@ function makeRun({ onOpenRun, onAct }) {
     for (const name of ["aria-label", "title"]) setAttr(stop, name, t("crew.stop", { agent: agentName(run.who) }));
     showStatus(status, run.end);
     setText(name, agentName(run.who));
+    where.hidden = !run.folder;
+    setText(where, run.folder || "");
     setText(task, plain((run.task || "").split("\n")[0]) || t("st." + run.end));
     if (run.end === "run" && run.at) time.dataset.since = run.at; else delete time.dataset.since;
     setText(time, run.at && (run.until || run.end === "run") ? clock(run.at, run.until) : "");

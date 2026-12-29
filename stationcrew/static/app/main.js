@@ -41,14 +41,16 @@ const nameOf = (id, path) => several(id)?.name || leaf(path) || t("list.noProjec
 const groupNow = () => { const chat = openChat(), id = chat ? chat.group : group; return several(id) ? id : ""; };
 
 /* ---------- notices: one line under the top bar ---------- */
-let lost = "", problem = "";
+let lost = "", problem = "", version = "", updated = false;
 function drawNotice() {
-  const text = lost || problem, box = $("notice");
+  const text = lost || problem || (updated ? t("notice.updated") : ""), box = $("notice");
   if (box.dataset.text === text) return;
   box.dataset.text = text;
   box.hidden = !text;
-  box.replaceChildren(...(text ? [icon("triangle-alert"), el("span", { class: "grow" }, text)] : []));
-  if (text && !lost) box.append(iconButton("x", t("toast.dismiss"), () => { problem = ""; drawNotice(); }));
+  box.replaceChildren(...(text ? [icon(lost || problem ? "triangle-alert" : "refresh-cw"), el("span", { class: "grow" }, text)] : []));
+  // Never by itself: something may be half typed. Drafts and unsaved files are kept, and unsaved forms ask first.
+  if (text && !lost && !problem) box.append(el("button", { type: "button", class: "tb small", onclick: () => location.reload() }, t("notice.reload")));
+  if (text && !lost) box.append(iconButton("x", t("toast.dismiss"), () => { if (problem) problem = ""; else updated = false; drawNotice(); }));
 }
 async function run(work) {
   problem = "";
@@ -435,7 +437,7 @@ function build() {
     if (!manage.area()) side = work.has() ? sideBefore : "chat";
     draw();
     if (left) box.focus();
-  }, tools: { project, themes, keyRows } });
+  }, tools: { project, group: groupNow, themes, keyRows } });
   const body = $("body"), chatPart = el("section", { class: "chat", "aria-label": t("top.back") });
   // The work side keeps at least 500 pixels.
   chatSize = grip({ vertical: true, label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
@@ -551,6 +553,8 @@ async function check() {
     await loadViews();
     chats = data.chats;
     ({ folder, group, projects } = data);
+    if (version && data.version !== version) updated = true;
+    version = data.version;
     loaded = true;
     failures = 0;
     lost = "";

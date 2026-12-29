@@ -2052,6 +2052,55 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(crew.whole_memory(root), "from an agent")
         self.assertEqual(await self.js("document.querySelector('.manage textarea').value"), "from the user")
 
+    async def test_memory_of_a_project_and_its_folders(self) -> None:
+        for name in ("web", "api"):
+            (self.home / name).mkdir()
+        web, api = str(self.home / "web"), str(self.home / "api")
+        self.folders[:] = [{"path": path, "pinned": False, "exists": True} for path in (web, api, "/home/me/docs")]
+        made = agents.save_project("", "Shop", [{"path": web, "note": ""}, {"path": api, "note": ""}])
+        chats.update_chat("1", project=web, group=made["id"])
+        crew.write_memory("In euros", group=made["id"])
+        await self.open("1")
+        await self.until("document.querySelector('.pick').innerText.trim() === 'Shop'")
+        await self.manage("Team", "Memory")
+        await self.until("document.querySelector('.manage textarea')?.value === 'In euros'")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.manage select option')].map(e => e.innerText.split(' · ')[0])"), ["Shop", "web", "api", "docs"])
+        await self.fill("Memory", "In dollars")
+        await self.press("Save")
+        # The button is also off while it saves, and switching then would ask about unsaved changes.
+        await self.until("document.querySelector('.manage .tb.pri').disabled && [...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Saved'))")
+        self.assertEqual((crew.whole_memory(group=made["id"]), crew.whole_memory(web)), ("In dollars", ""))
+        await self.js(f"(s => {{ s.value = {json.dumps(api)}; s.dispatchEvent(new Event('change')); }})(document.querySelector('.manage select'))")
+        await self.until("document.querySelector('.manage textarea').value === '' && document.querySelector('.manage').innerText.includes('the same in every project')")
+        await self.fill("Memory", "In Go")
+        await self.press("Save")
+        await self.until("document.querySelector('.manage .tb.pri').disabled")
+        self.assertEqual(crew.whole_memory(api), "In Go")
+        # The folder of a task is on the agent's line.
+        self.write("1", [("user", "you", "Go")])
+        chats.append_event("1", "handoff", "tester", "Look at the server", folder="api")
+        chats.append_event("1", "handoff", "researcher", "Compare both")
+        await self.js("document.querySelector('.manage [aria-label=Close]')?.click()")
+        await self.until("[...document.querySelectorAll('.job .where')].map(e => e.hidden ? '' : e.innerText).join() === 'api,'")
+
+    async def test_the_page_says_when_it_was_updated(self) -> None:
+        notice = "document.querySelector('#notice')"
+        await self.open("1")
+        await asyncio.sleep(2)
+        self.assertTrue(await self.js(f"{notice}.hidden"))
+        with mock.patch.object(server, "VERSION", "another"):
+            await self.until(f"{notice}.innerText.includes('stationcrew was updated')")
+            # It can wait, and is not said again for the same version.
+            await self.js(f"{notice}.querySelector('[aria-label]').click()")
+            await asyncio.sleep(2)
+            self.assertTrue(await self.js(f"{notice}.hidden"))
+        await self.until(f"{notice}.innerText.includes('stationcrew was updated')")
+        await self.js("(b => { b.focus(); })(document.querySelector('.box textarea, textarea'))")
+        await self.type("Half a thought")
+        await self.js("window.old = true; [...document.querySelectorAll('#notice button')].find(e => e.innerText === 'Reload').click()")
+        await self.until("!window.old && document.querySelector('textarea')?.value === 'Half a thought'")
+        self.assertTrue(await self.js(f"{notice}.hidden"))
+
     async def test_providers(self) -> None:
         await self.manage("Connections")
         groups = "[...document.querySelectorAll('.manage .part')].map(e => e.innerText.replace(/\\s+/g, ' ').trim())"

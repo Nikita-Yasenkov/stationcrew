@@ -77,26 +77,36 @@ def _safe_part(value: str, fallback: str) -> str:
     return cleaned or fallback
 
 
-def memory_path(project: str | Path | None = None) -> Path:
+def memory_path(project: str | Path | None = None, group: str = "") -> Path:
+    """The memory of a folder, or that of a named project, which is saved on this computer only."""
+    if group:
+        return STATE_DIR / "projects" / _safe_part(group, "project") / "MEMORY.md"
     return team_root(project) / "MEMORY.md"
 
 
-def read_memory(project: str | Path | None = None) -> str:
-    path = memory_path(project)
+def peek_memory(folder: str | Path) -> str:
+    """Read the memory of a folder without making a team folder in it."""
+    has = any((Path(folder) / name / "MEMORY.md").exists() for name in (TEAM_FOLDER, OLD_TEAM_FOLDER))
+    return read_memory(folder) if has else ""
+
+
+def read_memory(project: str | Path | None = None, group: str = "") -> str:
+    path = memory_path(project, group)
     if not path.exists():
         return ""
     return path.read_text(encoding="utf-8")[:MEMORY_LIMIT].strip()
 
 
-def whole_memory(project: str | Path | None = None) -> str:
+def whole_memory(project: str | Path | None = None, group: str = "") -> str:
     """All of it, for editing. Agents only get the start, but saving must not lose the rest."""
-    path = memory_path(project)
+    path = memory_path(project, group)
     return path.read_text(encoding="utf-8").strip() if path.exists() else ""
 
 
-def write_memory(text: str, project: str | Path | None = None) -> str:
+def write_memory(text: str, project: str | Path | None = None, group: str = "") -> str:
     cleaned = (text or "").strip()
-    path = memory_path(project)
+    path = memory_path(project, group)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(cleaned + ("\n" if cleaned else ""), encoding="utf-8")
     append_timeline("memory", None, "MEMORY.md updated")
     return cleaned
