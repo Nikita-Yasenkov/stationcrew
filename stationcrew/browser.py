@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import time
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -176,6 +177,8 @@ class Tab:
         self.dialog: dict[str, Any] | None = None  # A question from the page, waiting for the user.
         self.answer: tuple[bool, str] | None = None  # The agent's answer to the next question.
         self.doing = ""
+        self.steps: deque[dict[str, Any]] = deque(maxlen=50)  # What the agent did, for the user to follow.
+        self.spot: dict[str, Any] | None = None  # Where the agent's pointer is.
         self.used = time.monotonic()
         self.user_input = 0.0
         self.frame: bytes | None = None
@@ -615,7 +618,16 @@ class Browser:
             "title": page.title if page else "",
             "loading": bool(page and page.loading),
             "dialog": tab.dialog if tab else None,
+            "spot": tab.spot if tab else None,
+            "steps": list(tab.steps) if tab else [],
         }
+
+    async def point_at(self, tab: Tab, x: float, y: float, click: bool = False) -> None:
+        """Show the user where the agent is about to act. Only waits for the pointer when someone looks."""
+        tab.spot = {"x": x, "y": y, "click": click, "n": tab.spot["n"] + 1 if tab.spot else 1}
+        self.changed(tab.chat)
+        if self._watched(tab):
+            await asyncio.sleep(POINTER_SECONDS)
 
     async def update_casts(self) -> None:
         """Chrome only sends pictures of pages someone is looking at."""
@@ -696,6 +708,8 @@ TOOLS = [
     _tool("console", "Read the page's console messages and errors since the last call."),
     _tool("dialog", "Decide how the next confirm or prompt dialog is answered. Call it before the action that opens the dialog; dialogs are dismissed otherwise.", ("accept",), accept=("boolean", "Accept or dismiss"), text=("string", "Text for a prompt")),
 ]
+POINTER_SECONDS = 0.35
+TRIED = {"open": "Opening the page", "click": "The click", "hover": "Moving the pointer", "type": "Typing", "select": "Choosing an option", "press": "Pressing the key", "scroll": "Scrolling", "back": "Going back", "wait": "Waiting", "screenshot": "The screenshot", "snapshot": "Reading the page"}
 DONE = {"Opening": "Opened", "Reading": "Read", "Taking": "Took", "Waiting": "Waited"}
 CHECKS = {"string": str, "integer": int, "number": (int, float), "boolean": bool}
 
@@ -762,12 +776,15 @@ async def use_tool(browser: Browser, tab: Tab, name: str, args: dict[str, Any]) 
             spot = {"x": args["x"], "y": args["y"], "name": ""}
         else:
             raise BrowserError("Give a ref, or both x and y.")
+        await browser.point_at(tab, spot["x"], spot["y"], name == "click")
         said = f"{'Clicked' if name == 'click' else 'Moved to'} {json.dumps(spot['name'], ensure_ascii=False) if spot['name'] else 'the page'}"
         if name == "click":
             await browser.click(tab, spot["x"], spot["y"], 2 if args.get("double") else 1)
         else:
             await browser.mouse(tab, "mouseMoved", spot["x"], spot["y"])
     elif name == "type":
+        spot = await browser._call(tab, "point", args["ref"])
+        await browser.point_at(tab, spot["x"], spot["y"])
         field = await browser._call(tab, "ready", args["ref"], args["text"])
         if not field["done"]:
             if args["text"]:
@@ -778,6 +795,8 @@ async def use_tool(browser: Browser, tab: Tab, name: str, args: dict[str, Any]) 
             await browser.press(tab, "Enter")
         said = f"Typed in {json.dumps(field['name'], ensure_ascii=False)}"
     elif name == "select":
+        spot = await browser._call(tab, "point", args["ref"])
+        await browser.point_at(tab, spot["x"], spot["y"])
         field = await browser._call(tab, "choose", args["ref"], args["option"])
         said = f"Chose {json.dumps(args['option'], ensure_ascii=False)} in {json.dumps(field['name'], ensure_ascii=False)}"
     elif name == "press":
@@ -824,6 +843,9 @@ async def run_tool(browser: Browser, chat: str, who: str, name: str, given: Any)
             notes, tab.notes = tab.notes, []
             for now, then in DONE.items():
                 tab.doing = tab.doing.replace(now, then, 1) if tab.doing.startswith(now) else tab.doing
+            text = f"{TRIED.get(name.removeprefix('browser_'), 'That')} did not work" if failed else "Read the console" if name.endswith("console") else tab.doing
+            if failed or not name.endswith("dialog"):
+                tab.steps.append({"text": text, "failed": failed, "at": datetime.now(timezone.utc).isoformat()})
         tab.used = time.monotonic()
         browser.changed(chat)
         if notes:

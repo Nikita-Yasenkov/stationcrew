@@ -1280,6 +1280,16 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(shared.viewers)
         await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
         await self.until("document.querySelector('.note.foot')?.innerText.includes('Tester is using this page')")
+        # Its pointer goes where it clicks, and the list says what it did.
+        self.assertTrue(await self.js("document.querySelector('.pointer').hidden"))
+        asyncio.run_coroutine_threadsafe(browser.run_tool(shared, "1", "tester", "browser_click", {"x": 640, "y": 600}), shared.cdp.reader.get_loop())
+        await self.until("document.querySelector('.pointer .hit')")
+        await asyncio.sleep(0.5)
+        off = await self.js("(() => { const p = document.querySelector('.pointer').getBoundingClientRect(), c = document.querySelector('canvas').getBoundingClientRect(); return [p.x - c.x - c.width / 2, p.y - c.y - 600 * c.width / 1280]; })()")
+        self.assertTrue(all(abs(value) < 2 for value in off), off)
+        await self.until("document.querySelector('.note.foot').innerText.includes('Clicked the page')")
+        await self.js("document.querySelector('[aria-label=\"What the agent did\"].ib').click()")
+        await self.until("document.querySelector('.steps-done').innerText.includes('Clicked the page')")
         for width in (1024, 390):
             await self.size(width)
             # The page rearranges itself just after the window changes.

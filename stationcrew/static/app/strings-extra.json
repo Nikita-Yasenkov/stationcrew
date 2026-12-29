@@ -156,5 +156,6 @@
   "web.page": "Page: {title}",
   "web.pages": "Open pages",
   "web.start": "Enter a web address, or ask an agent to open a page. You can click and type in the page too, for example to sign in. Sign-ins are kept, and agents in every chat can use them.",
+  "web.steps": "What the agent did",
   "web.wait": "Connecting to the browser…"
 }

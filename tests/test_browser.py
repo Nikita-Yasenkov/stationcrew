@@ -217,6 +217,16 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not on the page any more", await self.use("click", fails=True, ref=self.ref(page, "Email")))
         self.assertIn("# Shop", await self.use("back"))
         self.assertIn("no page to go back", await self.use("back", fails=True))
+        # The user can follow what happened and where, without seeing typed text.
+        viewer = browser.Viewer("1")
+        state = self.browser.state(viewer)
+        texts = [step["text"] for step in state["steps"]]
+        self.assertEqual(texts[:4], [f"Opened {self.site}", 'Typed in "Email"', 'Chose "Large" in "Size"', 'Typed in "Day"'])
+        self.assertIn('Clicked "Card"', texts)
+        self.assertNotIn("new@x.dev", " ".join(texts))
+        self.assertEqual((texts[-1], state["steps"][-1]["failed"]), ("Going back did not work", True))
+        self.assertFalse(state["spot"]["click"])
+        self.assertTrue(0 < state["spot"]["x"] < browser.WIDTH and 0 < state["spot"]["y"] < browser.HEIGHT)
 
     async def test_dialogs_windows_and_covered_elements(self) -> None:
         page = await self.use("open", url=self.site)

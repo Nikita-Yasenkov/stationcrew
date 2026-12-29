@@ -1,5 +1,5 @@
 // The browser the agents and the user share: a live picture of the page, and the user's mouse and keyboard.
-import { t, el, icon, iconButton, setText, setAttr, arrange, agentName } from "./util.js";
+import { t, el, icon, iconButton, setText, setAttr, arrange, agentName, load, save } from "./util.js";
 import { toast } from "./toast.js";
 
 const YOU = "You";   // the page the user opened, as the server calls it
@@ -32,9 +32,39 @@ export function webView() {
     question, reply, el("button", { class: "tb small pri" }, t("app.ok")), el("button", { type: "button", class: "tb small", onclick: () => { tell({ do: "dialog", accept: false }); view.focus(); } }, t("app.cancel")));
 
   const view = el("canvas", { tabindex: 0, role: "application", hidden: true }), empty = el("p", { class: "mute pad", role: "status" });
+  // Where the agent points and clicks, over the picture.
+  const pointer = el("div", { class: "pointer", hidden: true, "aria-hidden": "true" }), ring = el("i");
+  pointer.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 2l15 11-7 1.2L8.5 21z"/></svg>';
+  pointer.append(ring);
+  const steps = el("ol", { class: "steps-done", "aria-label": t("web.steps"), hidden: !load("webSteps"), tabindex: 0 });
+  const stepsButton = iconButton("scroll-text", t("web.steps"), () => { steps.hidden = !steps.hidden; save("webSteps", !steps.hidden); show(); }, { "aria-expanded": "false" });
   const mark = el("span", { class: "row" }), user = el("span", { class: "el" }), doing = el("span", { class: "mute el grow" });
-  const foot = el("div", { class: "note foot" }, mark, user, doing, el("span", { class: "mute leave" }, t("web.leave")));
-  const node = el("div", { class: "fill" }, bar, pages, asks, el("div", { class: "web" }, view, empty), foot);
+  const foot = el("div", { class: "note foot" }, mark, user, doing, el("span", { class: "mute leave" }, t("web.leave")), stepsButton);
+  const node = el("div", { class: "fill" }, bar, pages, asks, el("div", { class: "web" }, view, pointer, empty), steps, foot);
+  new ResizeObserver(() => place()).observe(view);
+
+  /* what the agent does */
+  let clicked = "";
+  function place() {
+    const spot = state?.spot, shown = !!spot && !view.hidden && state.who !== YOU && view.width > 0;
+    pointer.hidden = !shown;
+    if (!shown) return;
+    const scale = view.offsetWidth / view.width;
+    pointer.style.transform = `translate(${view.offsetLeft + spot.x * scale}px, ${view.offsetTop + spot.y * scale}px)`;
+    const key = `${state.who} ${spot.n}`;
+    if (key === clicked) return;
+    clicked = key;
+    ring.className = "";
+    if (spot.click) { void ring.offsetWidth; ring.className = "hit"; }   // starts the ring again
+  }
+  function list() {
+    const all = state?.steps || [], key = `${state?.who} ${all.length} ${all.at(-1)?.at}`;
+    if (steps.key === key) return;
+    steps.key = key;
+    const low = steps.scrollHeight - steps.scrollTop - steps.clientHeight < 30;
+    steps.replaceChildren(...all.map((step) => el("li", { class: step.failed ? "bad" : null }, el("time", { class: "mute", datetime: step.at }, new Date(step.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })), el("span", {}, step.text))));
+    if (low) steps.scrollTop = steps.scrollHeight;   // follows along, unless the user scrolled up
+  }
 
   /* the page's picture and state */
   function connect() {
@@ -53,7 +83,7 @@ export function webView() {
       // Pictures can be ready out of order; an older one must not replace a newer one.
       if (ws === socket && number > drawn) {
         drawn = number;
-        if (view.width !== picture.width || view.height !== picture.height) { view.width = picture.width; view.height = picture.height; }
+        if (view.width !== picture.width || view.height !== picture.height) { view.width = picture.width; view.height = picture.height; place(); }
         view.getContext("2d").drawImage(picture, 0, 0);
       }
       picture.close();
@@ -86,6 +116,11 @@ export function webView() {
     empty.hidden = page;
     setText(empty, !state ? t("web.wait") : opening ? t("web.opening") : t("web.start"));
     foot.hidden = !page;
+    stepsButton.hidden = !state?.steps?.length;
+    steps.classList.toggle("off", !page || stepsButton.hidden);
+    setAttr(stepsButton, "aria-expanded", !steps.hidden);
+    list();
+    place();
     // An agent has the page while it works; otherwise the user does.
     const agent = page && state.who !== YOU && (tab?.doing || working.includes(state.who));
     if (mark.agent !== agent || !mark.firstChild) { mark.agent = agent; mark.replaceChildren(icon(agent ? "bot" : "user")); mark.classList.toggle("bot", !!agent); }
