@@ -31,26 +31,28 @@ You only need to open the access link once in each browser; after that, [http://
 - **Browser:** it is a separate, hidden Chrome or Edge, so agents can't see your own browser's tabs or sign-ins. If you sign in to a site in the Browser panel, agents in every chat can use that account. Sign-ins stay in `~/.stationcrew/state/browser-profile/`; to clear them, stop the controller and delete that folder.
 - **Project files:** `.stationcrew/` ignores itself in git. Delete `.stationcrew/.gitignore` to share team memory and task files. An older `.local-agents` folder is renamed automatically.
 
-### Chats
+### The workspace
 
-Chats are the main page. The original UI is at [http://127.0.0.1:8765/classic](http://127.0.0.1:8765/classic).
+The main page shows your chats, grouped by project, next to the chat you have open. **Files**, **Browser** and **Crew** open in panes beside it. **Team** (agents, skills, commands, memory), **Connections** (providers, MCP servers) and **Settings** are below the chat list. Press Ctrl+K (⌘K on macOS) to search for anything, and Ctrl+/ for the other shortcuts.
+
+If stationcrew stops, the page shows the command that starts it again and reconnects by itself. The previous page is at [http://127.0.0.1:8765/old](http://127.0.0.1:8765/old) for now, with the same chats and settings, and the original UI at [http://127.0.0.1:8765/classic](http://127.0.0.1:8765/classic).
 
 - Each chat has its own master session. The master answers itself or hands off to presets, and every agent's result is posted in that chat.
 - **Agents** holds the presets. A chat gets its own copy of a preset the first time the master uses it. Preset edits apply to existing chats from their next turn.
 - An agent the master creates is added to **Agents**, so every chat can use it. When the master changes an agent, that applies to its own chat only.
-- Each chat has its own folder. Choose it in the message box, for a new chat or an existing one, and pin the folders you use most (saved as `folders` in `~/.stationcrew/agents.json`). New chats start in the folder you chose last. After a switch, the master rereads the chat's history, because CLI sessions belong to one folder. Team memory is per folder.
+- Each chat has its own folder. The project menu at the top sets it for a new chat and pins the folders you use most (saved as `folders` in `~/.stationcrew/agents.json`). To move an existing chat, use **Move to another project** in its menu. New chats start in the folder you chose last. After a switch, the master rereads the chat's history, because CLI sessions belong to one folder. Team memory is per folder.
 - Each agent has a usual model, set on **Agents**. The model button in the message box changes the master or any other agent for that chat only, from its next turn. It can also move that agent to another installed provider (Claude Code, Codex or Cursor) to use its models; the agent then starts a new session there and reads the chat's history first. Next to the model you can choose how much effort Claude Code and Codex put into thinking: more effort is slower and uses more of your plan. Cursor has the effort in its model names. "Default" is whatever the CLI itself is set to.
-- Under each reply, a strip shows which agents worked and for how long.
+- Under each reply that several agents worked on, a bar shows who worked and for how long.
 - The master can run several agents of a chat at the same time, including copies of one agent (`researcher-2`). It continues when all of them are done. Only agents with **Can run in parallel** switched on under **Agents** take part. It starts on for research, planning and review roles, and off for others, because agents in a chat share one folder.
 - Any number of chats can work at once, and chats in the same folder edit the same files. There is no limit on agents or handoffs either, so a goal can use a lot of your plan; **Stop** ends it.
 - A message sent while an agent is working is read when that turn ends. **Stop** ends the turn immediately.
 - `python -m stationcrew.import_goals` imports finished goals from the original UI as chats. It skips goals it already imported, and `--dry-run` previews.
-- **Browser** opens a live web page beside the chat. Agents can open pages, click, type, take screenshots and read the console, on websites and on your local dev servers. The panel opens only when you click **Browser**; a blue dot on the button means a page is open in this chat. You can click and type in the page too, for example to sign in. Each agent has its own tab, and the first one continues in the page you opened. File downloads and uploads don't work, and only web addresses open, not local files. A tab closes after 30 minutes without use.
+- **Browser** opens a live web page beside the chat. Agents can open pages, click, type, take screenshots and read the console, on websites and on your local dev servers. It opens only when you click **Browser**. You can click and type in the page too, for example to sign in. Each agent has its own tab, and the first one continues in the page you opened. File downloads and uploads don't work, and only web addresses open, not local files. A tab closes after 30 minutes without use.
 - **Files** opens a read-only explorer beside the chat, in that chat's folder. File paths in agents' messages open there too.
-- **Skills** lists every installed skill, including plugins, and opens its definition in a side panel. Your own skills can be edited there; synced, built-in and plugin skills are read-only. Each save keeps the previous version in `~/.stationcrew/state/skill-backups/`.
+- **Skills** lists every installed skill, including plugins, and opens its definition. Your own skills can be edited there; synced, built-in and plugin skills are read-only. Each save keeps the previous version in `~/.stationcrew/state/skill-backups/`.
 - **Agents > Import** copies Claude Code agent files from `.claude/agents` in your home folder and your chat folders. Later edits to a file don't change the copy. Tool limits in a file become instructions, not enforced limits.
 - **MCP servers** lists the servers configured in Claude Code, Codex and Cursor. Switching one off applies to agents here from their next turn. Your own Claude Code and Codex sessions keep it; Cursor shares the switch with its command line in that folder. **Add server** and **Remove** change the provider's own settings. Copies of the Cursor and Codex settings files, which can contain keys, are kept in `~/.stationcrew/state/mcp-backups/`.
-- **Skills**, **Agents** and the `/` menu pick up additions and changes made elsewhere within a few seconds while the page is visible. **Refresh** checks right away.
+- **Skills**, **Agents** and the `/` menu pick up additions and changes made elsewhere within a few seconds while the page is visible.
 - Chats are stored in `~/.stationcrew/state/chats.json` and `~/.stationcrew/state/chats/`.
 
 ## CLI

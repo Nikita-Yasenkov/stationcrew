@@ -8,13 +8,13 @@ Runs a team of coding agents (Claude Code, Codex, Cursor) on the user's own comp
 ## Policy
 
 - Never commit or push unless asked.
-- Do not extend the classic UI (`stationcrew/static/index.html`, `/classic`); it is being removed. Build new UI in `stationcrew/static/app/`, not in `next.html`, which it replaces.
+- Do not extend the classic UI (`stationcrew/static/index.html`, `/classic`); it is being removed. Build new UI in `stationcrew/static/app/`, not in `next.html`, the page it replaced.
 - When several agents edit this repo at once, give each its own git worktree and branch; never share one working folder.
 - Build new features for Windows, macOS and Linux where possible. Where a feature can't work on one, show a clear message there instead of failing.
 
 ## Where things are
 
-- `/` serves `stationcrew/static/next.html`; `/workspace` serves the new page in `stationcrew/static/app/`; `/classic` serves `index.html`.
+- `/` serves the workspace in `stationcrew/static/app/`; `/old` serves the previous page, `next.html`, until it is removed; `/classic` serves `index.html`.
 - `tokens.css`, `icons.svg` and `strings.json` in `static/app/` are copies from `design/`; never edit them. New texts go in `strings-extra.json`.
 - Adding a provider? `PROVIDERS` in `stationcrew/agents.py` is only the start: also update the runtime branches there, the `CREATE` parser in `commands.py`, the branches in `mcps.py`, `skills.py` and `browser.py`, plus `RUNTIME` and the runtime pickers in `next.html`.
 

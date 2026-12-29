@@ -3,6 +3,7 @@ import { t, el, icon, setText, setAttr, arrange, clock, agentName, plain } from 
 import { markdown } from "./markdown.js";
 import { questionCard, failureCard } from "./cards.js";
 import { showStatus, endOf, asking } from "./status.js";
+import { turnsOf, worthShowing, timeBar } from "./times.js";
 
 // Turns the saved events into what is shown: messages, and one group of runs for agents that worked together.
 export function itemsOf(events, chat) {
@@ -86,6 +87,15 @@ function makeMessage(item, { onAnswer, onOpenRun }) {
   return el("div", { class: "ai" }, item.who === "master" ? who(agentName(item.who)) : el("b", {}, agentName(item.who)), markdown(item.text));
 }
 
+// The messages, with a time bar below each reply that several agents worked on.
+function withTimes(events, chat) {
+  const items = itemsOf(events, chat), turns = turnsOf(events, chat.working), out = [];
+  const bar = (n) => { const parts = turns.get(n); if (parts && worthShowing(parts)) out.push({ key: `time-${n}`, type: "time", parts }); };
+  for (const item of items) { out.push(item); if (item.key.startsWith("event-")) bar(Number(item.key.slice(6))); }
+  bar("live");
+  return out;
+}
+
 export function conversation(actions) {
   const node = el("div", { class: "log", tabindex: 0, role: "log", "aria-live": "off", "aria-label": t("chat.messages") });
   let nodes = new Map(), shown = "", atEnd = true;
@@ -102,11 +112,11 @@ export function conversation(actions) {
     draw(chat, events) {
       if (shown !== chat.id) { nodes = new Map(); node.replaceChildren(); shown = chat.id; atEnd = true; }
       const stay = atEnd, next = new Map();
-      for (const item of events ? itemsOf(events, chat) : []) {
+      for (const item of events ? withTimes(events, chat) : []) {
         const same = item.type === "runs" ? "runs" : JSON.stringify(item);
         let part = nodes.get(item.key);
-        if (!part || part.same !== same) { part = item.type === "runs" ? makeRuns(actions.onOpenRun) : makeMessage(item, actions); part.same = same; }
-        if (item.type === "runs") part.draw(item);
+        if (!part || part.same !== same) { part = item.type === "runs" ? makeRuns(actions.onOpenRun) : item.type === "time" ? timeBar(item.parts) : makeMessage(item, actions); part.same = same; }
+        part.draw?.(item);
         next.set(item.key, part);
       }
       nodes = next;

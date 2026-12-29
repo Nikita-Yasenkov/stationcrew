@@ -81,14 +81,17 @@ class FileTests(unittest.TestCase):
     def test_the_page_needs_the_access_link(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(agents, "STATE_DIR", Path(tmp)):
             client = TestClient(server.app, base_url="http://127.0.0.1:8765", follow_redirects=False)
-            self.assertEqual(client.get("/workspace").status_code, 401)
+            self.assertEqual(client.get("/").status_code, 401)
             self.assertEqual(client.get("/static/app/main.js").status_code, 401)
-            reply = client.get("/workspace", params={"token": security.token()})
-            self.assertEqual((reply.status_code, reply.headers["location"]), (303, "/workspace"))
-            page = client.get("/workspace")
+            reply = client.get("/", params={"token": security.token()})
+            self.assertEqual((reply.status_code, reply.headers["location"]), (303, "/"))
+            page = client.get("/")
             self.assertEqual(page.status_code, 200)
             self.assertIn("default-src 'self'", page.headers["content-security-policy"])
+            self.assertIn("/static/app/main.js", page.text)
             self.assertEqual(client.get("/static/app/main.js").headers["cache-control"], "no-cache")
+            self.assertEqual(client.get("/workspace").headers["location"], "/")
+            self.assertEqual(client.get("/old").content, (APP.parent / "next.html").read_bytes())
 
 
 @unittest.skipUnless(has_browser(), "needs Chrome or Edge")
@@ -136,6 +139,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agents, "default_folder", side_effect=lambda: self.default),
             mock.patch.object(agents, "list_folders", return_value={"folders": folders, "nearby": [], "default": None}),
             mock.patch.object(agents, "set_default_folder", side_effect=self.set_default),
+            mock.patch.object(agents, "pin_folder", side_effect=self.pin),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -157,7 +161,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(web.started, "the test server did not start")
         port = web.servers[0].sockets[0].getsockname()[1]
         self.tab = await self.browser.tab("1", "tester")
-        self.address = f"http://127.0.0.1:{port}/workspace"
+        self.address = f"http://127.0.0.1:{port}/"
         await self.browser.navigate(self.tab, f"{self.address}?token={security.token()}")
         await self.until("document.querySelectorAll('.cr').length === 4")
 
@@ -230,6 +234,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
     def set_default(self, path: str) -> str:
         self.default = path
         return path
+
+    def pin(self, path: str, pinned: bool) -> None:
+        next(item for item in self.folders if item["path"] == path)["pinned"] = pinned
 
     async def js(self, code: str) -> Any:
         return await self.browser._evaluate(self.tab, code)
@@ -306,7 +313,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
     async def test_menus_projects_and_themes(self) -> None:
         await self.js("document.querySelector('.pick').click()")
         await self.until("document.querySelector('[role=menu]')")
-        self.assertEqual(await self.js("[...document.querySelectorAll('[role=menu] button')].map(e => e.innerText.trim())"), ["shop", "docs", "Open another folder"])
+        self.assertEqual(await self.js("[...document.querySelectorAll('[role=menu] button')].map(e => e.innerText.trim())"), ["shop", "docs", "Open another folder", "Pin shop"])
         self.assertEqual(await self.js("document.activeElement.innerText.trim()"), "shop")
         await self.browser.press(self.tab, "ArrowDown")
         self.assertEqual(await self.js("document.activeElement.innerText.trim()"), "docs")
@@ -441,6 +448,164 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.available = False
         await self.browser.navigate(self.tab, self.address)
         await self.until("document.querySelector('textarea')?.disabled && document.querySelector('textarea').placeholder === 'Connect a provider to start'")
+
+    async def test_the_start_screens(self) -> None:
+        title = "document.querySelector('.start h1').innerText"
+        ideas = "[...document.querySelectorAll('.start > .row:not([hidden]) button')].map(e => e.innerText.trim())"
+        names = "[...document.querySelectorAll('.start .li b')].filter(e => e.offsetParent).map(e => e.innerText)"
+        shop = self.shop()
+        # A folder with files, then one without.
+        await self.until(f"{title} === 'What should the team build in shop?'")
+        self.assertEqual(await self.js(ideas), ["Explain this project", "Find a bug", "Add a feature"])
+        self.assertEqual(await self.js(names), [])
+        fresh = self.home / "fresh"
+        (fresh / ".git").mkdir(parents=True)
+        self.folders.append({"path": str(fresh), "pinned": False, "exists": True})
+        self.default = str(fresh)
+        await self.until(f"{title} === 'What should the team build in fresh?' && {ideas}.length === 2")
+        await self.js("document.querySelector('.start > .row:not([hidden]) button').click()")
+        self.assertEqual(await self.js("[document.activeElement.tagName, document.activeElement.value]"), ["TEXTAREA", "Set up a web app"])
+        (fresh / "index.html").write_text("<p>", encoding="utf-8")
+        await self.open("3")
+        await self.js("location.hash = '#/new'")
+        await self.until(f"{ideas}.length === 3")
+        # Nobody is signed in: the providers are listed, with a way to fix each.
+        self.states = {"claude": "sign", "codex": "sign", "cursor": "none"}
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, self.address)
+        await self.until(f"{title} === 'Connect a provider to start' && {names}.length === 3")
+        self.assertEqual(await self.js(ideas), [])
+        self.assertFalse(await self.js("document.querySelector('textarea').disabled"), "an installed provider may still work")
+        await self.press("Sign in", ".start")
+        await self.until("document.querySelector('.start .st.run')")
+        self.assertEqual(self.signed, ["claude"])
+        self.states["claude"] = "ready"
+        await self.until(f"{title} === 'What should the team build in fresh?'", 12)
+        # The first run: no folder yet.
+        self.default = None
+        await self.until(f"{title} === 'Pick a project folder' && {names}.join() === 'Codex,Claude Code,Cursor'")
+        with mock.patch.object(agents, "choose_folder", return_value=shop), mock.patch.object(agents, "check_folder", side_effect=Path):
+            await self.press("Choose folder", ".start")
+            await self.until(f"{title} === 'What should the team build in my shop?'")
+
+    async def test_when_stationcrew_is_not_running(self) -> None:
+        await self.open("3")
+        await self.js("document.querySelector('textarea').focus()")
+        await self.type("Half a sentence")
+        await self.js("window.kept = document.querySelector('textarea')")
+        offline = {"latency": 0, "downloadThroughput": -1, "uploadThroughput": -1}
+        await self.browser.cdp.send("Network.enable", {}, self.tab.page.session)
+        await self.browser.cdp.send("Network.emulateNetworkConditions", {"offline": True, **offline}, self.tab.page.session)
+        await self.until("document.querySelector('.down')?.open", 10)
+        self.assertEqual(await self.js("document.activeElement.innerText"), "Try now")
+        command = await self.js("document.querySelector('.down code').innerText")
+        self.assertIn("stationcrew", command)
+        self.assertNotEqual(command, "stationcrew start")
+        await self.until("/^Trying again in [1-5]s$/.test(document.querySelector('.down .num').innerText)")
+        await self.browser.press(self.tab, "Escape")
+        await self.browser.press(self.tab, "Escape")
+        await self.js("[...document.querySelectorAll('.down button')].find(e => e.innerText === 'Try now').click()")
+        await asyncio.sleep(1)
+        self.assertTrue(await self.js("document.querySelector('.down').open"))
+        await self.browser.cdp.send("Network.emulateNetworkConditions", {"offline": False, **offline}, self.tab.page.session)
+        await self.until("!document.querySelector('.down')", 12)
+        self.assertEqual(await self.js("[location.hash, document.activeElement === kept, kept.value, document.querySelector('#notice').hidden]"), ["#/chat/3", True, "Half a sentence", True])
+
+    async def test_unread_chats_are_counted(self) -> None:
+        news = "[...document.querySelectorAll('.ch .news')].map(e => e.innerText)"
+        self.assertEqual(await self.js(news), ["", "", "1 new", ""])
+        self.assertTrue((await self.js("document.title")).startswith("(1) "))
+        with chats.LOCK:
+            chats.append_event("3", "reply", "master", "More")
+        await self.until(f"{news}.includes('2 new') && document.title.startsWith('(2) ')")
+        await self.js("[...document.querySelectorAll('.fold')].find(e => e.innerText.includes('docs')).click()")
+        await self.until("[...document.querySelectorAll('.fold')].find(e => e.innerText.includes('docs')).querySelector('.news').innerText === '2 new'")
+        await self.js("[...document.querySelectorAll('.fold')].find(e => e.innerText.includes('docs')).click()")
+        await self.open("3")
+        await self.until(f"{news}.every(e => !e) && !document.title.startsWith('(')")
+
+    async def test_pinning_and_moving(self) -> None:
+        items = "[...document.querySelectorAll('[role=menu] > *')].map(e => e.innerText.trim())"
+        self.folders.append({"path": "C:\\gone", "pinned": True, "exists": False})
+        await self.js("document.querySelector('.pick').click()")
+        await self.menu("Pin shop")
+        await self.until("document.querySelector('.toast')?.innerText.includes('Pinned shop')")
+        await self.js("document.querySelector('.pick').click()")
+        await self.until("document.querySelector('[role=menu]')")
+        self.assertEqual(await self.js(items), ["Pinned", "shop", "Other projects", "docs", "", "Open another folder", "Unpin shop", "Unpin gone (folder is missing)"])
+        await self.menu("Unpin gone (folder is missing)")
+        await self.until("[...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Unpinned gone') && !e.innerText.includes('Undo'))")
+        # A working chat can't move. Another can, and back.
+        moved = []
+
+        def move(number: str, path: str) -> dict[str, Any]:
+            moved.append((number, path))
+            return chats.update_chat(number, project=path)
+
+        more = "[...document.querySelectorAll('.cr')].find(e => e.innerText.includes(%s)).querySelector('.cm').click()"
+        await self.js(more % "'CSV export'")
+        await self.until("document.querySelector('[role=menu]')")
+        self.assertTrue(await self.js("[...document.querySelectorAll('[role=menu] button')].find(e => e.innerText.trim() === 'Move to another project').disabled"))
+        await self.browser.press(self.tab, "Escape")
+        with mock.patch.object(agents, "move_chat", side_effect=move):
+            await self.js(more % "'Docs'")
+            await self.menu("Move to another project")
+            await self.until("document.querySelector('[role=menu]')?.innerText.includes('Pinned')")
+            await self.menu("shop")
+            await self.until("[...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Docs now works in shop'))")
+            await self.js("[...document.querySelectorAll('.toast')].find(e => e.innerText.includes('Docs now')).querySelector('.tb').click()")
+            await self.until("[...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Docs now works in docs'))")
+        self.assertEqual(moved, [("3", "C:\\work\\shop"), ("3", "/home/me/docs")])
+
+    async def test_a_model_for_each_agent(self) -> None:
+        pick = "(() => { const s = document.querySelector('#model-%s'); s.value = '%s'; s.dispatchEvent(new Event('change')); })()"
+        await self.until("document.querySelector('.chip').innerText.includes('Claude Code Opus')")
+        await self.js("document.querySelector('.chip').click()")
+        self.assertEqual(await self.js("[...document.querySelectorAll('#model-agent option')].slice(0, 2).map(e => e.innerText)"), ["Master", "Researcher"])
+        await self.js(pick % ("agent", "tester"))
+        self.assertIn("For Tester in this chat only", await self.js("document.querySelector('.form').innerText"))
+        await self.js(pick % ("provider", "codex"))
+        await self.until("document.querySelector('#model-model option[value=gpt-b]')")
+        await self.js(pick % ("model", "gpt-b"))
+        await self.until("[...document.querySelectorAll('#model-agent option')].some(e => e.innerText === 'Tester: Codex Gpt-b')")
+        self.assertIn("Claude Code Opus", await self.js("document.querySelector('.chip').innerText"), "the button shows the master")
+        await self.browser.press(self.tab, "Escape")
+        await self.js("document.querySelector('textarea').focus()")
+        await self.type("Go")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("location.hash === '#/chat/6'")
+        self.assertEqual(self.started_with["models"], {"tester": {"runtime": "codex", "model": "gpt-b", "effort": ""}})
+        # In an existing chat it is saved at once.
+        await self.js("document.querySelector('.chip').click()")
+        await self.js(pick % ("agent", "researcher"))
+        await self.js(pick % ("model", "haiku"))
+        await self.until("[...document.querySelectorAll('#model-agent option')].some(e => e.innerText === 'Researcher: Claude Code Haiku')")
+        self.assertEqual(chats.get_chat("6")["models"]["researcher"]["model"], "haiku")
+
+    async def test_how_long_each_agent_worked(self) -> None:
+        at = lambda second: {"at": (datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=600 - second)).isoformat()}  # noqa: E731
+        self.write("3", [
+            ("user", "you", "Go", at(0)), ("handoff", "implementer", "Write", at(10)), ("result", "implementer", "Done", at(70)),
+            ("handoff", "tester", "Test", {**at(80), "batch": 2}), ("handoff", "reviewer", "Review", {**at(80), "batch": 2}),
+            ("result", "tester", "Fine", at(90)), ("result", "reviewer", "Fine", at(110)), ("reply", "master", "All good", at(115)),
+            ("user", "you", "Thanks", at(200)), ("reply", "master", "Sure", at(205)),
+        ])
+        await self.open("3")
+        self.assertEqual(await self.js("document.querySelectorAll('.times').length"), 1, "one agent alone needs no bar")
+        self.assertEqual(await self.js("document.querySelector('.times').getAttribute('aria-label')"),
+                         "How long each agent worked: Master 0:10, Implementer 1:00, Master 0:10, Tester 0:10, Reviewer 0:30, Master 0:05")
+        self.assertTrue(await self.js("document.querySelector('.times').previousElementSibling.innerText.includes('All good')"))
+        wide = "[...document.querySelectorAll('.times > *')].map(e => Number(e.style.flexGrow))"
+        self.assertEqual(await self.js(wide), [10, 60, 10, 30, 5])
+        # While it runs, the bar grows.
+        with chats.LOCK:
+            chats.append_event("3", "user", "you", "More")
+            chats.append_event("3", "handoff", "tester", "Test")
+            self.working["3"] = {"who": "tester", "since": (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat(), "note": "", "queued": False, "all": [{"who": "tester", "since": None}]}
+            chats.append_event("3", "handoff", "reviewer", "Review", batch=1)
+        await self.until("document.querySelectorAll('.times').length === 2 && document.querySelector('.tp.now')")
+        before = await self.js("Number(document.querySelector('.tp.now').style.flexGrow)")
+        await self.until(f"Number(document.querySelector('.tp.now').style.flexGrow) > {before + 1}")
 
     async def test_rename_archive_and_delete(self) -> None:
         await self.open("3")

@@ -450,6 +450,9 @@ class ChatTests(unittest.TestCase):
         self.assertIn("third", [Path(path).name for path in agents.list_folders()["nearby"]])
         agents.pin_folder(str(self.root), False)
         self.assertNotIn(self.root.name, [Path(item["path"]).name for item in agents.list_folders()["folders"]])
+        # A folder chosen for new chats counts before its first chat.
+        agents.set_default_folder(str(self.root / "third"))
+        self.assertEqual(agents.known_folder(str((self.root / "third").resolve())), str((self.root / "third").resolve()))
         for bad in (str(self.root / "nope"), "relative"):
             with self.assertRaises(agents.AgentError):
                 agents.move_chat(one, bad)

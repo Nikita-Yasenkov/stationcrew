@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -18,6 +18,7 @@ from . import agents
 from . import browser
 from . import chats
 from . import files
+from . import launch
 from . import security
 from . import mcps
 from . import providers
@@ -171,14 +172,20 @@ def api_error(exc: agents.AgentError) -> HTTPException:
 
 @app.get("/")
 def index() -> FileResponse:
-    return FileResponse(STATIC / "next.html")
+    policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    return FileResponse(STATIC / "app" / "index.html", headers={"Content-Security-Policy": policy, "Cache-Control": "no-cache"})
 
 
 @app.get("/workspace")
-def workspace() -> FileResponse:
-    """The new page, built step by step. It will replace the one at /."""
-    policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
-    return FileResponse(STATIC / "app" / "index.html", headers={"Content-Security-Policy": policy, "Cache-Control": "no-cache"})
+def workspace() -> RedirectResponse:
+    """Where the page was while it was being built."""
+    return RedirectResponse("/")
+
+
+@app.get("/old")
+def old_page() -> FileResponse:
+    """The page before the workspace. It stays until the user no longer needs it."""
+    return FileResponse(STATIC / "next.html")
 
 
 @app.get("/classic")
@@ -214,6 +221,11 @@ def get_chats() -> dict:
     tabs = list(app.state.browser.tabs.values()) if hasattr(app.state, "browser") else []
     browsing = sorted({tab.chat for tab in tabs if tab.pages})
     return {"chats": agents.list_chats(), "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder()}
+
+
+@app.get("/api/start")
+def get_start() -> dict:
+    return {"command": launch.command()}
 
 
 @app.post("/api/chats")

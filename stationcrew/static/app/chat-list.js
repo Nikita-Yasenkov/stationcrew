@@ -2,6 +2,7 @@
 import { t, el, icon, iconButton, setText, setAttr, arrange, clock, leaf, parts, agentName, plain, load, save } from "./util.js";
 import { showStatus, chatStatus, asking } from "./status.js";
 
+const newsText = (n) => n ? t("list.unread", { n }) : "";
 const pathKey = (path) => (/^([a-z]:|\\\\)/i.test(path) ? path.toLowerCase() : path).replaceAll("\\", "/");
 
 function nowText(chat) {
@@ -15,9 +16,9 @@ function nowText(chat) {
 
 function makeRow(id, onMenu) {
   const status = el("span", { class: "st", role: "img" });
-  const title = el("b", { class: "el grow" }), timer = el("span", { class: "num" }), now = el("span", { class: "el now" });
+  const title = el("b", { class: "el grow" }), timer = el("span", { class: "num" }), now = el("span", { class: "el now grow" }), news = el("span", { class: "news" });
   const link = el("a", { class: "ch", href: `#/chat/${encodeURIComponent(id)}` }, status,
-    el("span", { class: "grow" }, el("span", { class: "row" }, title, timer), now));
+    el("span", { class: "grow" }, el("span", { class: "row" }, title, timer), el("span", { class: "row" }, now, news)));
   const more = iconButton("ellipsis", "", () => onMenu(id, more), { class: "ib cm", "aria-haspopup": "menu", "aria-expanded": "false" });
   const row = el("li", { class: "cr", oncontextmenu: (e) => {
     e.preventDefault();
@@ -27,11 +28,12 @@ function makeRow(id, onMenu) {
   return Object.assign(row, { draw(chat, current) {
     const kind = chatStatus(chat), label = t("list.more", { chat: chat.title });
     showStatus(status, kind);
-    setAttr(now, "class", `el now ${kind}`);
+    setAttr(now, "class", `el now grow ${kind}`);
     for (const name of ["aria-label", "title"]) setAttr(more, name, label);
     setText(title, chat.title);
     setAttr(link, "title", chat.title);
     setText(now, nowText(chat));
+    setText(news, newsText(chat.unread));
     row.since = chat.working?.since || null;
     row.tick();
     if (current) setAttr(link, "aria-current", "page"); else link.removeAttribute("aria-current");
@@ -40,8 +42,8 @@ function makeRow(id, onMenu) {
 
 // A project that can be folded. Folded, it still shows when a chat inside needs you, failed or works.
 function makeGroup(onFold) {
-  const name = el("span", { class: "el grow" }), list = el("ul"), status = el("span", { class: "st", role: "img" });
-  const head = el("button", { type: "button", class: "fold", onclick: onFold }, icon("chevron-down"), icon("folder"), name, status);
+  const name = el("span", { class: "el grow" }), list = el("ul"), status = el("span", { class: "st", role: "img" }), news = el("span", { class: "news" });
+  const head = el("button", { type: "button", class: "fold", onclick: onFold }, icon("chevron-down"), icon("folder"), name, news, status);
   const box = el("section", {}, el("h2", { class: "grp" }, head), list);
   return Object.assign(box, { draw(label, path, chats, open, rowFor) {
     setText(name, label);
@@ -50,6 +52,7 @@ function makeGroup(onFold) {
     setAttr(list, "aria-label", label);
     const kinds = chats.map(chatStatus), urgent = ["ask", "fail", "run"].find((kind) => kinds.includes(kind));
     status.hidden = open || !urgent;
+    setText(news, open ? "" : newsText(chats.reduce((sum, chat) => sum + chat.unread, 0)));
     if (urgent) showStatus(status, urgent);
     list.hidden = !open;
     arrange(list, open ? chats.map(rowFor) : []);

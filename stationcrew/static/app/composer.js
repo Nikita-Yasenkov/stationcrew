@@ -3,7 +3,7 @@ import { t, el, icon, iconButton, api, keys, setAttr } from "./util.js";
 import { draftOf, setDraft } from "./views.js";
 import { modelButton, anyReady } from "./models.js";
 
-export function composer({ onSend, onStop, getModel, setModel }) {
+export function composer({ onSend, onStop, getModel, setModel, getTeam }) {
   let key = "", busy = false, sending = false, skills = [], skillsFor = "", at = 0, hidden = false;
   const box = el("textarea", { rows: 1, "aria-label": t("chat.box"), placeholder: t("chat.box"), "aria-autocomplete": "list", "aria-controls": "slash", autocomplete: "off" });
   const list = el("div", { class: "pop menu slash", id: "slash", role: "listbox", "aria-label": t("chat.commands"), hidden: true });
@@ -16,7 +16,7 @@ export function composer({ onSend, onStop, getModel, setModel }) {
     box.focus();
     changed();
   }, { class: "ib opt" });
-  const model = modelButton(getModel, async (choice) => { await setModel(choice); loadSkills(); });
+  const model = modelButton(getModel, async (who, choice) => { await setModel(who, choice); loadSkills(); }, getTeam);
   const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, box, el("div", { class: "row tools" }, slash, model.button, el("span", { class: "grow" }), stop, send));
   const node = el("div", { class: "comp" }, list, form);
 

@@ -2463,12 +2463,12 @@ def nearby_folders(known: list[str]) -> list[str]:
 
 
 def list_folders() -> dict[str, Any]:
-    """Pinned folders first, then every other folder a chat has used, newest first."""
+    """Pinned folders first, then every other folder a chat has used, newest first, and the one for new chats."""
     pinned = pinned_folders(load_config())
-    project = current_project()
+    project, start = current_project(), default_folder()
     used = [chat["project"] for chat in chats.list_chats() if chat.get("project")]
     out: dict[str, dict[str, Any]] = {}
-    for path in [*pinned, *used, *([str(project)] if project else [])]:
+    for path in [*pinned, *used, *([str(project)] if project else []), *([start] if start else [])]:
         key = os.path.normcase(path)
         if key not in out:
             out[key] = {"path": path, "pinned": path in pinned, "exists": Path(path).is_dir()}
@@ -2476,7 +2476,7 @@ def list_folders() -> dict[str, Any]:
     return {
         "folders": known,
         "nearby": [path for path in nearby_folders([item["path"] for item in known]) if os.path.normcase(path) not in out],
-        "default": default_folder(),
+        "default": start,
     }
 
 

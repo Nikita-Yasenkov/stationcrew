@@ -85,7 +85,7 @@ async def guard(request: Request, call_next) -> Response:
         # Agents' tools. Each address checks its own key, which opens nothing else.
         return await call_next(request)
     given = request.query_params.get("token")
-    if request.method == "GET" and request.url.path in {"/", "/workspace", "/classic"} and _matches(given):
+    if request.method == "GET" and request.url.path in {"/", "/workspace", "/old", "/classic"} and _matches(given):
         response = RedirectResponse(request.url.path, status_code=303)
         response.set_cookie(COOKIE, token(), max_age=COOKIE_SECONDS, httponly=True, samesite="lax")
         return response

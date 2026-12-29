@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import stationcrew  # noqa: E402
-from stationcrew import agents, cli, paths, setup_flow, upgrade  # noqa: E402
+from stationcrew import agents, cli, launch, paths, setup_flow, upgrade  # noqa: E402
 
 
 class PackageTests(unittest.TestCase):
@@ -97,6 +97,22 @@ class PackageTests(unittest.TestCase):
         os.chdir(self.work)
         setup_flow.first_run(cli.first_project())
         self.assertIsNone(self.settings().get("project"))
+
+
+class StartCommandTests(unittest.TestCase):
+    def test_it_is_the_one_that_was_used(self) -> None:
+        def command(prefix: str = "/usr", source: str = "/usr/lib/stationcrew/launch.py", **env: str) -> str:
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "prefix", prefix), mock.patch.object(launch, "__file__", source):
+                return launch.command()
+
+        self.assertEqual(command(), "stationcrew")
+        self.assertEqual(command(STATIONCREW_PORT="8765"), "stationcrew")
+        self.assertEqual(command("/home/me/.cache/uv/archive-v0/abc"), "uvx stationcrew")
+        self.assertEqual(command("/home/me/.cache/uv/archive-v0/abc", STATIONCREW_STARTED_BY="npx", STATIONCREW_PORT="8901"), "npx stationcrew --port 8901")
+        self.assertRegex(command(source=str(ROOT / "stationcrew" / "launch.py")), r"^uv run --project \S.* stationcrew$")
+        # Another home holds other chats, so the command has to name it.
+        with mock.patch.object(paths, "ROOT", Path("/tmp/it's here")):
+            self.assertRegex(command(STATIONCREW_HOME="x"), r"STATIONCREW_HOME='.*'; stationcrew$" if os.name == "nt" else r"^STATIONCREW_HOME='.* stationcrew$")
 
 
 class PortTests(unittest.TestCase):

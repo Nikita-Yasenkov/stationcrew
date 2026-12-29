@@ -31,11 +31,12 @@ export function openPanel(button, panel, at) {
   return true;
 }
 
-// Each item is {icon, label, run, checked, off, bad}, or "-" for a line.
+// Each item is {icon, label, run, checked, off, bad}, {head} for a heading, or "-" for a line.
 export function openMenu(button, items, label, at) {
   const menu = el("div", { class: "pop menu", role: "menu", "aria-label": label });
   for (const item of items) {
     if (item === "-") { menu.append(el("hr")); continue; }
+    if (item.head) { menu.append(el("p", { class: "mute head-line", role: "presentation" }, item.head)); continue; }
     const radio = item.checked !== undefined;
     menu.append(el("button", {
       type: "button", role: radio ? "menuitemradio" : "menuitem", tabindex: -1, title: item.title, disabled: item.off, class: item.bad ? "bad" : null,
