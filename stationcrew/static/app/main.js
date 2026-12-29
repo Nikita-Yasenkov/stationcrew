@@ -19,7 +19,7 @@ import { openPalette } from "./palette.js";
 import { toast, toastFocus } from "./toast.js";
 import { loadEdits, sendEdits, watchDocs, unsaved } from "./docs.js";
 import { say, sayNow } from "./say.js";
-import { asking, held, needsYou, endOf } from "./status.js";
+import { asking, held, needsYou, endOf, silent } from "./status.js";
 
 const $ = (id) => document.getElementById(id), root = document.documentElement;
 const wide = matchMedia("(min-width: 1000px)");
@@ -326,13 +326,13 @@ async function giveMenu(who, button, all = false, chat = openChat()) {
   const job = chat.jobs?.find((item) => item.who === who), copies = new Set(members.filter((member) => member.copy_of).map((member) => member.alias));
   const own = members.find((member) => member.alias === who)?.copy_of || who;
   const team = [...new Set([...presets().filter((agent) => !agent.master).map((agent) => agent.name), ...members.map((member) => member.alias)])].filter((name) => !["master", who, own].includes(name) && !copies.has(name));
-  const others = !!chat.working || chat.jobs?.some((item) => item.who !== who && item.state === "stopped");
+  const working = chat.working?.all?.find((item) => item.who === who);
+  const others = chat.working?.all?.some((item) => item.who !== who) || chat.jobs?.some((item) => item.who !== who && item.state === "stopped");
   const alone = new Set(others ? presets().filter((agent) => agent.parallel === false).map((agent) => agent.name) : []);
   openMenu(button, [
-    ...(all ? [...(job?.state === "stopped" ? [{ icon: "arrow-right", label: t("job.skip"), run: () => act(who, "skip", chat) }] : []), { icon: "scroll-text", label: t("fail.open"), run: () => openRun(who) }, "-"] : []),
-    { head: t("fail.give") },
-    ...(team.length ? team.map((name) => ({ icon: "bot", label: agentName(name), off: alone.has(name), title: alone.has(name) ? t("job.alone") : null, run: () => act(who, "give", chat, { to: name }) })) : [{ icon: "bot", label: t("crew.none"), off: true, run() {} }]),
-  ], t("fail.give"));
+    ...(all ? [...(working?.silent ? [{ icon: "activity", label: t("job.wait"), run: () => act(who, "wait", chat) }] : []), ...(job?.state === "stopped" ? [{ icon: "arrow-right", label: t("job.skip"), run: () => act(who, "skip", chat) }] : []), { icon: "scroll-text", label: t("fail.open"), run: () => openRun(who) }] : []),
+    ...(who === "master" ? [] : [...(all ? ["-"] : []), { head: t("fail.give") }, ...(team.length ? team.map((name) => ({ icon: "bot", label: agentName(name), off: alone.has(name), title: alone.has(name) ? t("job.alone") : null, run: () => act(who, "give", chat, { to: name }) })) : [{ icon: "bot", label: t("crew.none"), off: true, run() {} }])]),
+  ], t(all ? "crew.more" : "fail.give", { agent: agentName(who) }));
 }
 const membersNow = () => talkReady() ? talk.members : [];
 function getModel(who) {
@@ -426,10 +426,11 @@ function draw() {
 let known = null;   // chat -> how far it was when last looked at
 function announce() {
   const before = known;
-  known = new Map(chats.map((chat) => [chat.id, { count: chat.count, updated: chat.updated }]));
+  known = new Map(chats.map((chat) => [chat.id, { count: chat.count, updated: chat.updated, silent: silent(chat).map((agent) => agent.who) }]));
   if (!before) return;
   for (const chat of chats) {
     const old = before.get(chat.id) || { count: 0, updated: "" }, here = talk?.chat.id === chat.id;
+    for (const agent of silent(chat)) if (!old.silent?.includes(agent.who)) sayNow(t("say.silent", { agent: agentName(agent.who), chat: chat.title }));
     if (chat.count <= old.count) continue;
     // The open chat has every event. For the others, the list has the latest one.
     const news = here ? talk.events.filter((e) => e.n > old.count) : chat.updated === old.updated ? []

@@ -228,7 +228,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual([item["name"] for item in agents.presets()], ["orchestrator", "researcher"])
 
     def test_a_batch_with_an_agent_that_must_work_alone_starts_nobody(self) -> None:
-        agents.create_agent("implementer", "claude", "implementer")
+        agents.create_agent("implementer", "claude", "implementer", parallel=False)
         chat = agents.send_chat(None, "Build")["id"]
         mixed = "HANDOFF researcher\nTASK: Look\nHANDOFF implementer\nTASK: Fix"
         self.reply(f"master-c{chat}", mixed)
@@ -238,6 +238,18 @@ class ChatTests(unittest.TestCase):
         agents.save_preset("implementer", "claude", "implementer", "", parallel=True)
         self.reply(f"master-c{chat}", mixed)
         self.assertEqual({name for name, _ in self.turns[-2:]}, {f"researcher-c{chat}", f"implementer-c{chat}"})
+
+    def test_as_many_copies_of_an_agent_as_there_are_tasks(self) -> None:
+        old = f"First plan. {agents.ONE_AT_A_TIME} Then check."
+        agents.save_preset("orchestrator", "claude", "orchestrator", old)
+        agents.create_agent("implementer", "claude", "implementer")
+        chat = agents.send_chat(None, "Build")["id"]
+        master = agents.require_agent(f"master-c{chat}")
+        self.assertEqual(master["instructions"], f"First plan. {agents.ALL_AT_ONCE} Then check.")
+        self.assertIn("there is no limit", agents.role_prompt(master, "x"))
+        self.reply(f"master-c{chat}", "\n\n".join(f"HANDOFF implementer\nTASK: Ticket {n}" for n in range(12)))
+        self.assertEqual(sorted(prompt for _, prompt in self.turns[1:]), sorted(f"Ticket {n}" for n in range(12)))
+        self.assertEqual(len({name for name, _ in self.turns[1:]}), 12)
 
     def test_stop_and_messages_during_a_batch(self) -> None:
         chat = agents.send_chat(None, "Compare")["id"]
@@ -355,6 +367,17 @@ class ChatTests(unittest.TestCase):
         self.assertIsNone(agents.list_chats()[0]["question"])
         self.reply(f"master-c{chat}", "ASK: Which option: A or B?")
         self.assertEqual(agents.list_chats()[0]["question"], {"text": "Which option: A or B?", "options": []})
+
+    def test_options_become_buttons_without_the_ask_marker(self) -> None:
+        for n, answer in enumerate(("{}", "DONE: {}", "ASK: {}")):
+            chat = agents.send_chat(None, "Fix the tests")["id"]
+            self.reply(f"master-c{chat}", answer.format("I'd do both.\n\nOPTION: Pin the versions\n2. OPTION B: Only fix the tests"))
+            event = chats.read_events(chat)[-1]
+            self.assertEqual((event["kind"], event["question"], event["options"]), ("ask", "I'd do both.", ["Pin the versions", "Only fix the tests"]), n)
+        # An example in a code block is not a question.
+        chat = agents.send_chat(None, "How do I ask?")["id"]
+        self.reply(f"master-c{chat}", "Write:\n```\nOPTION: Yes\n```")
+        self.assertEqual((chats.read_events(chat)[-1]["kind"], chats.read_events(chat)[-1]["text"]), ("reply", "Write:\n```\nOPTION: Yes\n```"))
 
     def test_deleting_a_chat_removes_its_traces_and_keeps_its_number(self) -> None:
         keep = agents.send_chat(None, "Keep me")["id"]

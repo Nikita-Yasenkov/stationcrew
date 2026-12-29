@@ -7,13 +7,13 @@ import { commandsPage } from "./commands-page.js";
 import { memoryPage } from "./memory-page.js";
 import { providersPage } from "./providers-page.js";
 import { mcpPage } from "./mcp-page.js";
-import { lookPage, keysPage } from "./settings-page.js";
+import { lookPage, workPage, keysPage } from "./settings-page.js";
 
 // Variables, integrations and alerts join when they work.
 export const PAGES = {
   team: { icon: "users", label: "top.team", tabs: { agents: ["bot", "team.agents", agentsPage], skills: ["sparkles", "team.skills", skillsPage], commands: ["square-slash", "chat.commands", commandsPage], memory: ["brain", "team.memory", memoryPage] } },
   conn: { icon: "plug", label: "top.connections", tabs: { prov: ["cpu", "prov.tab", providersPage], mcp: ["server", "mcp.tab", mcpPage] } },
-  set: { icon: "settings", label: "top.settings", tabs: { look: ["sun-moon", "set.look", lookPage], keys: ["keyboard", "set.keys", keysPage] } },
+  set: { icon: "settings", label: "top.settings", tabs: { look: ["sun-moon", "set.look", lookPage], work: ["bot", "set.work", workPage], keys: ["keyboard", "set.keys", keysPage] } },
 };
 const AGAIN = 5000;
 

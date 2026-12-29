@@ -253,6 +253,12 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         self.fail(f"never true: {code}\n{await self.js('document.body.innerText')}")
 
+    async def wait_for(self, done: Any, seconds: float = 8) -> None:
+        end = time.monotonic() + seconds
+        while not done():
+            self.assertLess(time.monotonic(), end, "never true")
+            await asyncio.sleep(0.05)
+
     async def size(self, width: int, height: int = 800) -> None:
         await self.browser.cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, self.tab.page.session)
         await self.until(f"innerWidth === {width}")
@@ -837,11 +843,16 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stopping_one_agent_and_going_on(self) -> None:
         self.agents_can()
+        # The page has read the team already.
+        agents.save_preset("implementer", "claude", "implementer", "", parallel=False)
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, f"{self.address}#/chat/1")
         self.write("1", [("user", "you", "Go"), ("handoff", "tester", "Second test", {"batch": 2}), ("handoff", "researcher", "Look", {"batch": 2})])
         self.member("1", "tester")
         self.member("1", "researcher")
         await self.open("1")
         toast = "document.querySelector('.toast')?.innerText || ''"
+        await self.until("document.querySelector('.runs [aria-label=\"Stop Tester\"]')")
         await self.js("document.querySelector('.runs [aria-label=\"Stop Tester\"]').click()")
         await self.until(f"({toast}).includes('Stopped Tester') && document.querySelector('.card.halt')")
         self.assertEqual(await self.js("[...document.querySelectorAll('.runs .st')].map(e => e.getAttribute('aria-label'))"), ["Stopped", "Working"])
@@ -869,6 +880,67 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.menu("Planner")
         await self.until("[...document.querySelectorAll('.runs li')].at(-1).innerText.includes('Planner')")
         self.assertEqual(self.acted, [("stop", "1", "tester"), ("resume", "1", "tester"), ("stop", "1", "tester"), ("give", "1", "tester", "planner")])
+
+    async def test_an_agent_without_a_sign_of_life(self) -> None:
+        self.agents_can()
+        for name, action in (("keep_waiting", "wait"), ("restart_agent", "restart")):
+            def done(number: str, alias: str, action: str = action) -> None:
+                self.acted.append((action, number, alias))
+                for item in self.working[number]["all"]:
+                    item.pop("silent", None)
+            patch = mock.patch.object(agents, name, side_effect=done)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.write("1", [("user", "you", "Go"), ("handoff", "tester", "Second test", {"batch": 2}), ("handoff", "researcher", "Look", {"batch": 2})])
+        self.member("1", "tester")
+        self.member("1", "researcher")
+        await self.open("1")
+        tester = self.working["1"]["all"][0]
+        tester.update(silent=605, doing="Bash: npm test")
+        card = "document.querySelector('.log .card.quiet')"
+        await self.until(card)
+        text = await self.js(f"{card}.innerText")
+        for part in ("Tester: no sign of life for 10 min", "Bash: npm test", "Keep waiting", "Restart", "Give to another agent"):
+            self.assertIn(part, text)
+        row = "document.querySelector('.cr a[href=\"#/chat/1\"]')"
+        self.assertEqual(await self.js(f"[{row}.querySelector('.st').getAttribute('aria-label'), {row}.querySelector('.now').innerText]"), ["Needs you", "Tester: no sign of life for 10 min"])
+        self.assertEqual(await self.js("document.querySelector('.att').innerText.trim()"), "2")
+        # The minutes go up without the buttons losing the keyboard.
+        await self.js(f"{card}.querySelectorAll('button')[1].focus()")
+        tester["silent"] = 725
+        await self.until(f"{card}.innerText.includes('12 min')")
+        self.assertEqual(await self.js("document.activeElement.innerText"), "Restart")
+        await self.js("document.activeElement.click()")
+        await self.until(f"!{card}")
+        # The crew offers the same.
+        tester["silent"] = 605
+        await self.js("document.querySelector('[aria-label=Crew]').click()")
+        await self.until("document.querySelector('.li [aria-label=\"Restart: Tester\"]:not([hidden])')")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.work .li')].filter(e => e.querySelector('.st').getAttribute('aria-label') === 'Needs you').map(e => e.querySelector('.open span').innerText)"), ["No sign of life for 10 min"])
+        self.assertFalse(await self.js("document.documentElement.scrollWidth > innerWidth"))
+        await self.js("document.querySelector('.li [aria-label=\"More for Tester\"]').click()")
+        await self.menu("Keep waiting")
+        await self.until(f"!{card}")
+        # And so does the list of chats that need the user. The master's work can't be given away.
+        self.working["1"]["all"] = [{"who": "master", "since": tester["since"], "note": "", "silent": 660, "doing": ""}]
+        await self.until("document.querySelector('.att').innerText.trim() === '2'")
+        await self.js("document.querySelector('.att').click()")
+        await self.until("document.querySelector('.needs .card.quiet')")
+        self.assertNotIn("Give to", await self.js("document.querySelector('.needs .card.quiet').innerText"))
+        await self.js("document.querySelector('.needs .card.quiet .pri').click()")
+        await self.until("document.querySelector('.att').innerText.trim() === '1'")
+        self.assertEqual(self.acted, [("restart", "1", "tester"), ("wait", "1", "tester"), ("wait", "1", "master")])
+
+    async def test_restarting_stuck_agents_can_be_switched_on(self) -> None:
+        await self.open("1")
+        await self.manage("Settings", "Agents")
+        switch = "document.querySelector('.manage .sw')"
+        await self.until(switch)
+        self.assertEqual(await self.js(f"{switch}.getAttribute('aria-checked')"), "false")
+        await self.js(f"{switch}.click()")
+        await self.wait_for(lambda: agents.load_config().get("restart_silent") is True)
+        await self.js(f"{switch}.click()")
+        await self.wait_for(lambda: agents.load_config().get("restart_silent") is False)
 
     async def test_a_request_that_a_restart_cut_off(self) -> None:
         self.agents_can()

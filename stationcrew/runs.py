@@ -33,6 +33,8 @@ def step(name: str, at: str, text: str) -> dict[str, str] | None:
         return {"at": at, "kind": "done", "text": ""}
     if text.startswith(("KILLED ", "KILL requested")):
         return {"at": at, "kind": "stopped", "text": ""}
+    if text.startswith("SILENT: "):
+        return {"at": at, "kind": "error", "text": text[8:].capitalize()}
     if text.startswith(CONTROLLER) or not text.strip():
         return None
     return {"at": at, "kind": "note", "text": text}

@@ -1,5 +1,5 @@
 // What a chat or an agent run is doing, and how that is shown.
-import { t, icon, setAttr } from "./util.js";
+import { t, icon, setAttr, agentName } from "./util.js";
 
 const ICONS = {
   run: "loader-circle", ask: "message-circle-question-mark", fail: "triangle-alert",
@@ -25,10 +25,13 @@ export const asking = (chat) => !chat.working && chat.last_kind === "ask" && cha
 // A request whose agents are all stopped. After a restart that is news to the user, and they have to decide.
 export const held = (chat) => !chat.working && !!chat.jobs?.length;
 const cutOff = (chat) => held(chat) && chat.jobs.some((job) => job.restarted);
+// Agents that have shown no sign of life for a long time. They may hang.
+export const silent = (chat) => (chat.working?.all || []).filter((agent) => agent.silent);
+export const silentText = (agent) => t("job.silent", { agent: agentName(agent.who), n: Math.floor(agent.silent / 60) });
 // A failure stops counting once its chat was opened. A question counts until it is answered.
-export const needsYou = (chat) => !chat.archived && (asking(chat) || cutOff(chat) || (chat.unread > 0 && chatStatus(chat) === "fail"));
+export const needsYou = (chat) => !chat.archived && (asking(chat) || silent(chat).length > 0 || cutOff(chat) || (chat.unread > 0 && chatStatus(chat) === "fail"));
 export function chatStatus(chat) {
-  if (chat.working) return "run";
+  if (chat.working) return silent(chat).length ? "ask" : "run";
   if (asking(chat)) return "ask";
   if (held(chat)) return "stop";
   if (chat.last_kind === "stopped") return endOf("stopped", chat.last_outcome, chat.last_text);

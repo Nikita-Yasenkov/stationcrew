@@ -1,8 +1,8 @@
 // The messages of one chat. Every message and agent run keeps its element; only what changed is touched.
 import { t, el, icon, iconButton, setText, setAttr, arrange, clock, agentName, plain } from "./util.js";
 import { markdown } from "./markdown.js";
-import { questionCard, failureCard, jobCard } from "./cards.js";
-import { showStatus, endOf, asking } from "./status.js";
+import { questionCard, failureCard, jobCard, silentCard } from "./cards.js";
+import { showStatus, endOf, asking, silent } from "./status.js";
 import { turnsOf, worthShowing, timeBar } from "./times.js";
 
 // Turns the saved events into what is shown: messages, and one group of runs for agents that worked together.
@@ -51,6 +51,7 @@ export function itemsOf(events, chat) {
   }
   // The master works between runs, and has no saved event until it answers.
   if (chat.working && !open.length) items.push({ key: "live", type: "runs", runs: [{ key: "live-run", who: "master", task: "", at: chat.working.since, end: "run" }] });
+  for (const agent of silent(chat)) items.push({ key: `silent-${agent.who}`, type: "silent", ...agent });
   // How many tasks ago each run was, to find it in the agent's log.
   const tasks = {};
   for (const item of [...items].reverse()) if (item.type === "runs") for (const run of [...item.runs].reverse()) run.back = tasks[run.who] = (tasks[run.who] || 0) + 1;
@@ -89,6 +90,7 @@ function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive }) {
   if (item.type === "user" && item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })));
   if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text);
   if (item.type === "job") return jobCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
+  if (item.type === "silent") return silentCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "note") return el("p", { class: "mute" }, item.text);
   if (item.type === "stopped") {
     if (item.end !== "fail") return el("p", { class: "said" }, icon("circle-stop"), el("span", {}, item.text), item.resume ? el("button", { type: "button", class: "tb small", onclick: () => onAnswer(t("job.goOn")) }, t("toast.resume")) : null);
@@ -124,7 +126,7 @@ export function conversation(actions) {
       if (shown !== chat.id) { nodes = new Map(); node.replaceChildren(); shown = chat.id; atEnd = true; }
       const stay = atEnd, next = new Map();
       for (const item of events ? withTimes(events, chat) : []) {
-        const same = item.type === "runs" ? "runs" : JSON.stringify(item);
+        const same = item.type === "runs" ? "runs" : item.type === "silent" ? `${item.doing}` : JSON.stringify(item);
         let part = nodes.get(item.key);
         if (!part || part.same !== same) { part = item.type === "runs" ? makeRuns(actions) : item.type === "time" ? timeBar(item.parts) : makeMessage(item, actions); part.same = same; }
         part.draw?.(item);

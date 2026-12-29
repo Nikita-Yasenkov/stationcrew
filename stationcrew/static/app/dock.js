@@ -1,7 +1,7 @@
 // While work has the full width, the chat is one line above the message box: the open question, or what is going on.
 import { t, el, icon, setText, agentName, plain } from "./util.js";
 import { questionCard } from "./cards.js";
-import { showStatus, chatStatus, asking, held } from "./status.js";
+import { showStatus, chatStatus, asking, held, silent, silentText } from "./status.js";
 
 export function dock({ onAnswer, onOpen }) {
   const status = el("span", { class: "st", role: "img" }), text = el("span", { class: "el grow" });
@@ -23,8 +23,8 @@ export function dock({ onAnswer, onOpen }) {
         node.replaceChildren(card || line);
       }
       showStatus(status, chatStatus(chat));
-      const team = (chat.working?.all || []).map((agent) => agentName(agent.who));
-      setText(text, team.length > 1 ? t("dock.many", { agents: team.join(", ") }) : team.length ? t("dock.one", { agent: team[0] }) : held(chat) ? t("job.stopped", { agent: chat.jobs.map((job) => agentName(job.who)).join(", ") }) : plain(chat.last_text) || t("list.empty"));
+      const team = (chat.working?.all || []).map((agent) => agentName(agent.who)), [quiet] = silent(chat);
+      setText(text, quiet ? silentText(quiet) : team.length > 1 ? t("dock.many", { agents: team.join(", ") }) : team.length ? t("dock.one", { agent: team[0] }) : held(chat) ? t("job.stopped", { agent: chat.jobs.map((job) => agentName(job.who)).join(", ") }) : plain(chat.last_text) || t("list.empty"));
     },
   };
 }

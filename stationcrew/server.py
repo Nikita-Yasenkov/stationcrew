@@ -232,6 +232,17 @@ def get_chats() -> dict:
     return {"chats": agents.list_chats(), "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder()}
 
 
+@app.get("/api/settings")
+def get_settings() -> dict:
+    return {"restart_silent": bool(agents.load_config().get("restart_silent"))}
+
+
+@app.post("/api/settings/restart_silent")
+def post_restart_silent(body: FlagBody) -> dict:
+    agents.set_restart_silent(body.value)
+    return get_settings()
+
+
 @app.get("/api/start")
 def get_start() -> dict:
     return {"command": launch.command()}
@@ -314,12 +325,12 @@ def post_chat_stop(chat_id: str) -> dict:
 
 
 @app.post("/api/chats/{chat_id}/agents/{alias}/{action}")
-def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip"], body: GiveBody) -> dict:
+def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip", "restart", "wait"], body: GiveBody) -> dict:
     """Decide about one agent of the running request."""
     chats.get_chat(chat_id)
     if action == "give":
         return {"to": agents.give_job(chat_id, alias, body.to)}
-    {"stop": agents.stop_job, "resume": agents.resume_job, "skip": agents.skip_job}[action](chat_id, alias)
+    {"stop": agents.stop_job, "resume": agents.resume_job, "skip": agents.skip_job, "restart": agents.restart_agent, "wait": agents.keep_waiting}[action](chat_id, alias)
     return {"ok": True}
 
 
@@ -802,6 +813,7 @@ async def post_browser_mcp(name: str, request: Request) -> Response:
         return Response(status_code=400)  # Newer clients then fall back to a version listed here.
     try:
         message = await request.json()
+        agents.sign_of_life(name)
     except ValueError:
         return JSONResponse(status_code=400, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Not valid JSON"}})
     reply = await browser.answer_mcp(app.state.browser, str(agent["chat"]), agent["alias"], message)

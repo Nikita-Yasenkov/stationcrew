@@ -177,7 +177,7 @@ class AgentFileTests(HomeCase):
         saved = agents.team_agents()
         self.assertEqual(saved["code-reviewer"]["instructions"], "Use only these tools: Read, Grep.\n\nBe strict.")
         self.assertIn("Read, Bash", saved["helper"]["instructions"])
-        self.assertFalse(saved["code-reviewer"]["parallel"])
+        self.assertTrue(saved["code-reviewer"]["parallel"])
         self.assertTrue(all(item["exists"] for item in agent_files.catalog()))
         self.assertEqual(agent_files.import_agents(ids[:1])["added"], [])
 

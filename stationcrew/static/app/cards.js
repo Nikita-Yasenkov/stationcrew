@@ -1,6 +1,7 @@
 // The cards for things that wait for the user: an agent's question, and work that failed.
-import { t, el, icon, iconButton, agentName } from "./util.js";
+import { t, el, icon, iconButton, setText, agentName } from "./util.js";
 import { markdown } from "./markdown.js";
+import { silentText } from "./status.js";
 
 // onAnswer(text) returns true once the answer is sent.
 export function questionCard({ who, text, options = [], chat, onAnswer }) {
@@ -39,15 +40,35 @@ export function questionCard({ who, text, options = [], chat, onAnswer }) {
   return card;
 }
 
+async function press(row, send) {
+  const buttons = [...row.querySelectorAll("button")];
+  for (const button of buttons) button.disabled = true;
+  if (!await send()) for (const button of buttons) button.disabled = false;
+}
+
+// An agent that works but has shown no sign of life for a long time. draw() keeps the minutes right.
+export function silentCard({ who, doing, chat, onAct, onGive, onOpen, ...agent }) {
+  const title = el("span");
+  const act = (action) => () => press(row, () => onAct(who, action));
+  const give = el("button", { type: "button", class: "tb", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => onGive(who, give) }, t("fail.give"));
+  const row = el("div", { class: "row wrap" },
+    el("button", { type: "button", class: "tb pri", onclick: act("wait") }, t("job.wait")), el("button", { type: "button", class: "tb", onclick: act("restart") }, t("job.restart")),
+    who === "master" ? null : give,   // nobody else can do the master's work
+    onOpen ? iconButton("scroll-text", t("fail.open"), onOpen, { class: "ib box" }) : null);
+  const card = el("section", { class: "card quiet", "aria-label": t("job.silentCard", { agent: agentName(who) }) + (chat ? `: ${chat.title}` : "") },
+    el("h3", {}, icon("message-circle-question-mark"), title),
+    chat ? el("a", { class: "where", href: `#/chat/${encodeURIComponent(chat.id)}` }, chat.title) : null,
+    el("p", { class: "mute" }, t("job.silentNote"), doing ? el("span", {}, ` ${t("job.lastStep")} `, el("code", {}, doing)) : null), row);
+  card.draw = (next) => setText(title, silentText({ who, ...next }));
+  card.draw(agent);
+  return card;
+}
+
 // An agent that stopped or failed while its request is still open. The user decides what happens with its task.
 export function jobCard({ who, state, restarted, text, files, task, chat, onAct, onGive, onOpen }) {
   const agent = agentName(who), failed = state === "failed";
   const title = t(failed ? "fail.title" : restarted ? "job.restarted" : "job.stopped", { agent });
-  const act = (action) => async () => {
-    const buttons = [...row.querySelectorAll("button")];
-    for (const button of buttons) button.disabled = true;
-    if (!await onAct(who, action)) for (const button of buttons) button.disabled = false;
-  };
+  const act = (action) => () => press(row, () => onAct(who, action));
   const give = el("button", { type: "button", class: "tb", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => onGive(who, give) }, t("fail.give"));
   const row = el("div", { class: "row wrap" },
     el("button", { type: "button", class: "tb pri", onclick: act("resume") }, t(failed ? "fail.retry" : "toast.resume")), give,

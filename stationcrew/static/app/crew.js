@@ -12,29 +12,30 @@ export function crewOf(chat, talk, presets) {
   const notes = new Map((chat.working?.all || []).map((agent) => [agent.who, agent]));
   const roles = new Map([...presets.filter((agent) => !agent.master).map((agent) => [agent.name, agent.role]), ...talk.members.map((member) => [member.alias, member.role])]);
   const jobs = new Map((chat.jobs || []).map((job) => [job.who, job]));
-  const state = held(chat) ? "idle" : chatStatus(chat), working = notes.get("master");
+  const state = held(chat) ? "idle" : chat.working ? "run" : chatStatus(chat), working = notes.get("master");
   const master = {
     who: "master", role: roles.get("master") || "", runs: [], text: plain(asking(chat) ? chat.question?.text || chat.last_text : working ? "" : chat.last_text),
-    kind: working ? "run" : ["ask", "fail", "stop"].includes(state) ? state : !chat.working && chat.last_who === "master" ? "ok" : "idle", since: working?.since,
+    silent: working?.silent, kind: working ? working.silent ? "ask" : "run" : ["ask", "fail", "stop"].includes(state) ? state : !chat.working && chat.last_who === "master" ? "ok" : "idle", since: working?.since,
   };
   const others = [...new Set([...last.keys(), ...roles.keys()])].filter((who) => who !== "master").map((who) => {
-    const runs = last.get(who) || [], run = runs.at(-1), note = notes.get(who)?.note || "";
+    const runs = last.get(who) || [], run = runs.at(-1), { note = "", silent } = notes.get(who) || {};
     if (!run) return { who, role: roles.get(who) || "", kind: "idle", text: "", runs };
-    return { who, role: roles.get(who) || "", kind: run.end, runs, since: run.at, until: run.until, text: plain((run.end === "fail" && run.report ? run.report : run.task || "").split("\n")[0]), now: plain(note.trim().split("\n").at(-1)), job: jobs.get(who) };
+    return { who, role: roles.get(who) || "", kind: run.end === "run" && silent ? "ask" : run.end, silent, runs, since: run.at, until: run.until, text: plain((run.end === "fail" && run.report ? run.report : run.task || "").split("\n")[0]), now: plain(note.trim().split("\n").at(-1)), job: jobs.get(who) };
   });
   return [master, ...others].sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
 }
 
 export function showTimer(node, agent) {
-  if (agent.kind === "run" && agent.since) node.dataset.since = agent.since; else delete node.dataset.since;
-  setText(node, agent.since && (agent.until || agent.kind === "run") ? clock(agent.since, agent.until) : "");
+  const works = agent.kind === "run" || agent.silent;
+  if (works && agent.since) node.dataset.since = agent.since; else delete node.dataset.since;
+  setText(node, agent.since && (agent.until || works) ? clock(agent.since, agent.until) : "");
 }
 
 function makeRow(who, { onOpen, onStop, onAct, onGive }) {
   const status = el("span", { class: "st", role: "img" }), name = el("b"), text = el("span", { class: "el" }), now = el("span", { class: "saying el" }), time = el("span", { class: "num" });
   const open = el("button", { type: "button", class: "open", onclick: () => onOpen(who) }, name, text);
   const stop = iconButton("circle-stop", t("crew.stop", { agent: agentName(who) }), () => who === "master" ? onStop() : onAct(who, "stop"));
-  const resume = el("button", { type: "button", class: "tb small", onclick: () => onAct(who, "resume") });
+  const resume = el("button", { type: "button", class: "tb small", onclick: () => onAct(who, resume.act) });
   const more = iconButton("ellipsis", t("crew.more", { agent: agentName(who) }), () => onGive(who, more, true), { "aria-haspopup": "menu", "aria-expanded": "false" });
   return Object.assign(el("li", { class: "li" }, status, open, now, time, stop, resume, more), { draw(agent) {
     const idle = agent.kind === "idle";
@@ -42,13 +43,14 @@ function makeRow(who, { onOpen, onStop, onAct, onGive }) {
     setAttr(this, "class", `li ${idle ? "slim" : ""}`);
     open.disabled = idle && who !== "master";
     setText(name, agentName(who));
-    setText(text, idle ? agent.role : agent.text || t("st." + agent.kind));
+    setText(text, idle ? agent.role : agent.silent ? t("job.silentFor", { n: Math.floor(agent.silent / 60) }) : agent.text || t("st." + agent.kind));
     setAttr(text, "class", `el ${agent.kind === "ask" ? "asked" : ""}`);
     setText(now, agent.now || "");
     now.hidden = !agent.now;
-    stop.hidden = agent.kind !== "run";
-    resume.hidden = more.hidden = !agent.job;
-    setText(resume, t(agent.job?.state === "failed" ? "fail.retry" : "toast.resume"));
+    stop.hidden = agent.kind !== "run" && !agent.silent;
+    resume.hidden = more.hidden = !agent.job && !agent.silent;
+    resume.act = agent.silent ? "restart" : "resume";
+    setText(resume, t(agent.silent ? "job.restart" : agent.job?.state === "failed" ? "fail.retry" : "toast.resume"));
     setAttr(resume, "aria-label", `${resume.textContent}: ${agentName(who)}`);
     showTimer(time, agent);
   } });

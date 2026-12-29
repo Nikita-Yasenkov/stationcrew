@@ -46,6 +46,27 @@ else:
 print(json.dumps({"type": "result", "result": answer}), flush=True)
 """
 
+HANGS = r"""
+import json, subprocess, sys, time
+name, mode = sys.argv[1:]
+text = sys.stdin.read()
+def out(**e): print(json.dumps(e), flush=True)
+out(type="assistant", message={"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "npm test"}}]})
+if "no sign of life" in text or mode == "fine":
+    out(type="result", result="DONE: went on" if name.startswith("master") else "Went on")
+elif mode == "leaves":  # a program it started keeps the output open
+    out(type="result", result="DONE: ready")
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], stdin=subprocess.DEVNULL, cwd=sys.prefix)
+elif mode == "busy":
+    for n in range(30):
+        time.sleep(0.1); out(type="assistant", message={"content": [{"type": "text", "text": "Still at it"}]})
+    out(type="result", result="DONE: slow but fine")
+elif name.startswith("master") and mode == "job":
+    out(type="result", result="DONE: ok" if "RESULT from" in text else "HANDOFF researcher\nTASK: Look")
+else:
+    time.sleep(60)
+"""
+
 
 class JobTests(unittest.TestCase):
     _start_agent = test_loops.LoopTests._start_agent
@@ -147,7 +168,7 @@ class JobTests(unittest.TestCase):
         self.assertNotIn("Late", prompt)
 
     def test_a_task_can_be_given_away_or_left_out(self) -> None:
-        agents.create_agent("implementer", "claude", "implementer")
+        agents.create_agent("implementer", "claude", "implementer", parallel=False)
         agents.create_agent("planner", "claude", "planner")
         chat = self.begin(self.THREE)
         self.end(self.turn("researcher"), "Got this far", True)
@@ -225,6 +246,128 @@ class JobTests(unittest.TestCase):
             finally:
                 proc.kill()
                 proc.wait()
+
+    def hanging(self, mode: str, seconds: float = 1.0) -> str:
+        """Start a chat with real processes that hang in the given way."""
+        agents.run_turn = self._orig["run_turn"]
+        for name, value in (("LOOK_SECONDS", 0.2), ("SILENT_SECONDS", seconds), ("build_command", lambda agent, prompt, session: [sys.executable, "-c", HANGS, agent["name"], mode])):
+            patch = mock.patch.object(agents, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(self.end_all)
+        return agents.send_chat(None, "Go")["id"]
+
+    def end_all(self) -> None:
+        """A failed test must not leave agents behind for the next one."""
+        for name in list(agents.PROCS):
+            agents.stop_agent(name)
+        for worker in list(agents.WORKERS.values()):
+            worker.join(timeout=10)
+
+    def wait(self, done, seconds: float = 20):
+        until = time.monotonic() + seconds
+        while not (got := done()):
+            self.assertLess(time.monotonic(), until, "took too long")
+            time.sleep(0.05)
+        return got
+
+    def silent(self, chat: str) -> list[dict]:
+        working = agents.chat_detail(chat)["chat"]["working"]
+        return [item for item in (working or {}).get("all", []) if item.get("silent")]
+
+    def finished(self, chat: str) -> str:
+        self.wait(lambda: not agents.chat_loop(chat))
+        for worker in list(agents.WORKERS.values()):
+            worker.join(timeout=10)
+        self.assertEqual((agents.PROCS, agents.LIFE), ({}, {}))
+        return chats.read_events(chat)[-1]["text"]
+
+    def test_a_silent_agent_is_noticed_and_restarted(self) -> None:
+        chat = self.hanging("job")
+        found = self.wait(lambda: self.silent(chat))
+        self.assertEqual([(item["who"], item["doing"]) for item in found], [("researcher", "Bash: npm test")])
+        agents.keep_waiting(chat, "researcher")
+        self.assertEqual(self.silent(chat), [])
+        self.wait(lambda: self.silent(chat))
+        agents.sign_of_life(f"researcher-c{chat}")  # the browser tools do this
+        self.assertEqual(self.silent(chat), [])
+        self.wait(lambda: self.silent(chat))
+        agents.restart_agent(chat, "researcher")
+        self.assertEqual(self.finished(chat), "ok")
+        self.assertEqual([event["text"] for event in chats.read_events(chat) if event["kind"] == "result"], ["researcher was stopped.", "Went on"])
+
+    def test_a_silent_master_is_restarted(self) -> None:
+        chat = self.hanging("hang")
+        self.assertEqual([item["who"] for item in self.wait(lambda: self.silent(chat))], ["master"])
+        agents.restart_agent(chat, "master")
+        self.assertEqual(self.finished(chat), "went on")
+
+    def test_the_end_of_a_stopped_run_does_not_hurt_the_next_one(self) -> None:
+        """The old process can end at the very moment the agent starts again."""
+        chat = self.hanging("job")
+        self.wait(lambda: self.silent(chat))
+        old, real = agents.WORKERS[f"researcher-c{chat}"], agents.start_agent
+
+        def start(name: str, **more) -> None:
+            real(name, **more)
+            old.join(timeout=10)  # its end is written down between the start and the new run
+
+        with mock.patch.object(agents, "start_agent", start), mock.patch.object(agents, "stop_agent", self.stop_quietly):
+            agents.restart_agent(chat, "researcher")
+        self.finished(chat)
+        self.assertEqual([event["text"] for event in chats.read_events(chat) if event["kind"] == "result"][-1], "Went on")
+
+    def stop_quietly(self, name: str) -> None:
+        """Marks the agent as stopped, and ends the process only when the agent starts again."""
+        proc = agents.PROCS.pop(name)
+        with agents.lock_for(name):
+            state = agents.read_state(name)
+            state.update(status="stopped", pid=None, busy_since=None)
+            agents.write_state(name, state)
+        threading.Timer(0.3, agents.end_process, (proc.pid,)).start()
+
+    def test_a_silent_agents_task_can_be_given_away(self) -> None:
+        agents.create_agent("planner", "claude", "planner")
+        chat = self.hanging("job")
+        self.wait(lambda: self.silent(chat))
+        agents.give_job(chat, "researcher", "planner")
+        self.assertEqual([item["who"] for item in self.wait(lambda: self.silent(chat))], ["planner"])
+        agents.stop_chat(chat)
+        self.assertEqual(self.finished(chat), "You stopped this.")
+
+    def test_silent_agents_restart_by_themselves_only_when_switched_on_and_once(self) -> None:
+        agents.set_restart_silent(True)
+        chat = self.hanging("job")
+        self.assertEqual(self.finished(chat), "ok")
+        self.assertTrue(any("was restarted" in event["text"] for event in chats.read_events(chat) if event["kind"] == "note"))
+        # One that hangs again is left to the user.
+        with mock.patch.object(agents, "HUNG", "Go on."):
+            again = agents.send_chat(None, "Go")["id"]
+            self.wait(lambda: any(event["kind"] == "note" for event in chats.read_events(again)))
+            self.wait(lambda: self.silent(again))
+            time.sleep(1.5)
+            self.assertEqual(sum(event["kind"] == "note" for event in chats.read_events(again)), 1)
+            agents.stop_chat(again)
+        self.finished(again)
+
+    def test_a_long_run_that_still_works_is_not_flagged(self) -> None:
+        chat = self.hanging("busy")
+        seen = []
+        while agents.chat_loop(chat):
+            seen += self.silent(chat)
+            time.sleep(0.05)
+        self.assertEqual((seen, self.finished(chat)), ([], "slow but fine"))
+
+    def test_a_program_the_agent_left_running_does_not_hold_the_chat(self) -> None:
+        started = time.monotonic()
+        chat = self.hanging("leaves", 60)
+        self.assertEqual(self.finished(chat), "ready")
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_time_asleep_does_not_count(self) -> None:
+        life = {"run": None, "silent": 0.0}
+        agents.count_silence("researcher", life, time.monotonic() - 8 * 3600)
+        self.assertLessEqual(life["silent"], agents.LOOK_SECONDS * 2)
 
     def test_the_card_can_name_the_files_an_agent_edited(self) -> None:
         chat = self.begin("HANDOFF researcher\nTASK: Look")

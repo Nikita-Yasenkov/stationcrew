@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -29,6 +30,10 @@ PROCS: dict[str, subprocess.Popen[str]] = {}
 # Which run the current thread carries out. Results of an older run are dropped.
 TURN = threading.local()
 CLOSE_SECONDS = 20
+# How long each working agent has given no sign of life: agent -> {run, silent}.
+LIFE: dict[str, dict[str, Any]] = {}
+LOOK_SECONDS = 2.0
+SILENT_SECONDS = 600
 CONFIG_LOCK = threading.Lock()
 PICK_LOCK = threading.Lock()
 # Re-entrant: dispatch_loop_message stops the loop while it already holds this lock.
@@ -54,10 +59,18 @@ PROVIDERS = [
 RUNTIMES = {provider.id for provider in PROVIDERS}
 # Claude Code uses the nearest lower level when a model lacks one. Codex lists its own per model.
 CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
-OPTION_RE = re.compile(r"(?m)^[ \t]*(?:[-*][ \t]+)?[*_`]*OPTION:[*_`]*[ \t]*(\S.*)$")
+OPTION_RE = re.compile(r"(?m)^[ \t]*(?:(?:[-*]|\d+[.)])[ \t]+)?[*_`]*OPTION(?: \w)?:[*_`]*[ \t]*(\S.*)$")
+# The standard instructions for the master once kept it to one implementer. Saved copies still say so.
+ONE_AT_A_TIME = "Then send the implementer one ticket at a time."
+ALL_AT_ONCE = (
+    "Then give out the tickets: in one reply, start an implementer for every ticket that does not depend on another "
+    "and does not touch the same files. Send the rest once those are done."
+)
 EDIT_RE = re.compile(r"(?m)^\[\d\d:\d\d:\d\d\] tool: (?:Edit|Write|MultiEdit|Delete): (.+)$")
 EFFORT_RE = re.compile(r"^[a-z]{1,20}$")
 PROMPT_LIMIT = 6000
+HUNG = "You gave no sign of life for a long time, so you were stopped and started again. If a command hung, run it differently, such as in the background or with a time limit."
+RETOLD = "You were told:\n"
 ORCHESTRATOR_PROTOCOL = (
     "Handoff protocol: reply with exactly one of these forms. "
     "To assign work, write HANDOFF <agent-name> on its own line, then TASK: and the task. "
@@ -174,9 +187,8 @@ def agent_cwd(item: dict[str, Any], project: Path | None) -> Path:
 
 
 def runs_in_parallel(role: str) -> bool:
-    """The default for agents whose switch was never set: roles that read rather than edit."""
-    role = role.lower()
-    return any(word in role for word in ("research", "plan", "review")) and "orchestrator" not in role
+    """The default for agents whose switch was never set: everyone but the master."""
+    return "orchestrator" not in role.lower()
 
 
 def agent_configs() -> dict[str, dict[str, Any]]:
@@ -198,7 +210,7 @@ def agent_configs() -> dict[str, dict[str, Any]]:
             "name": name,
             "runtime": item["runtime"],
             "role": role,
-            "instructions": next((entry["instructions"] for entry in chain if entry.get("instructions")), ""),
+            "instructions": next((entry["instructions"] for entry in chain if entry.get("instructions")), "").replace(ONE_AT_A_TIME, ALL_AT_ONCE),
             # A model name only means something to the CLI it belongs to.
             "model": next((e["model"] for e in chain if e.get("model") and e["runtime"] == item["runtime"]), ""),
             "effort": next((e["effort"] for e in chain if e.get("effort") and e["runtime"] == item["runtime"]), ""),
@@ -951,15 +963,37 @@ def run_turn(name: str, prompt: str) -> None:
                 state["status"] = "stopped"
                 write_state(name, state)
 
+    lines: queue.Queue[str | None] = queue.Queue()
+
+    def pump() -> None:
+        # A program the agent started can hold the output open long after the agent is gone, so nobody waits for this thread.
+        assert proc.stdout is not None
+        with proc.stdout:
+            for line in proc.stdout:
+                lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+    LIFE[name] = life = {"run": run, "silent": 0.0}
     if piped and proc.stdin is not None:
         try:
             proc.stdin.write(piped)
             proc.stdin.close()
         except OSError:
             pass  # The process already exited; its exit code is handled below.
-    assert proc.stdout is not None
+    looked = time.monotonic()
     with raw_path(name).open("a", encoding="utf-8") as raw:
-        for line in proc.stdout:
+        while True:
+            try:
+                line = lines.get(timeout=LOOK_SECONDS)
+            except queue.Empty:
+                if proc.poll() is not None:
+                    break
+                looked = count_silence(name, life, looked)
+                continue
+            if line is None:
+                break
+            life["silent"], looked = 0.0, time.monotonic()
             raw.write(line)
             raw.flush()
             stripped = line.strip()
@@ -976,8 +1010,14 @@ def run_turn(name: str, prompt: str) -> None:
                     handle_event(name, agent["runtime"], event, state)
                     write_state(name, state)
 
-    proc.stdout.close()
-    code = proc.wait()
+    while proc.poll() is None:  # it may close its output and still hang
+        try:
+            proc.wait(LOOK_SECONDS)
+        except subprocess.TimeoutExpired:
+            looked = count_silence(name, life, looked)
+    code = proc.returncode
+    if LIFE.get(name) is life:
+        LIFE.pop(name)
     with lock_for(name):
         state = read_state(name)
         if PROCS.get(name) is proc:
@@ -1002,6 +1042,38 @@ def run_turn(name: str, prompt: str) -> None:
         stop_loop_if_waiting(name, f"{name} was stopped", run)
     else:
         continue_loop(name, run=run)
+
+
+def sign_of_life(name: str) -> None:
+    """An agent did something that its output does not show, such as using the browser."""
+    if life := LIFE.get(name):
+        life["silent"] = 0.0
+
+
+def count_silence(name: str, life: dict[str, Any], looked: float) -> float:
+    """Add the time since the last look. Returns when that was."""
+    now = time.monotonic()
+    before = life["silent"]
+    # After the computer slept, the time asleep does not count.
+    life["silent"] = before + min(now - looked, LOOK_SECONDS * 2)
+    if before < SILENT_SECONDS <= life["silent"]:
+        append_log(name, f"[{now_iso()}] SILENT: no sign of life for {SILENT_SECONDS // 60} minutes")
+        if load_config().get("restart_silent"):
+            # In another thread, because the new run waits for this one to end.
+            threading.Thread(target=restart_silent, args=(name, life["run"]), daemon=True).start()
+    return now
+
+
+def last_tool(name: str) -> str:
+    """What an agent was doing when it was last heard of."""
+    path = log_path(name)
+    if not path.exists():
+        return ""
+    with path.open("rb") as fh:
+        fh.seek(max(0, fh.seek(0, 2) - 20_000))
+        text = fh.read().decode("utf-8", errors="replace")
+    found = re.findall(r"(?m)^\[\d\d:\d\d:\d\d\] tool: (.+)$", text[text.rfind("] YOU: ") + 1 :].replace("\r", ""))
+    return found[-1][:200] if found else ""
 
 
 def flatten_prompt(text: str) -> str:
@@ -1382,9 +1454,16 @@ def setup_key_ask() -> str:
 
 def split_options(text: str) -> tuple[str, list[str]]:
     """Take the OPTION: lines out of a question. They become buttons in the chat."""
-    options = list(dict.fromkeys(match.strip() for match in OPTION_RE.findall(text)))
-    question = OPTION_RE.sub("", text).strip()
+    parts = re.split(r"(?s)(```.*?```)", text)  # every second part is a code block, which stays as it is
+    options = list(dict.fromkeys(match.strip() for part in parts[::2] for match in OPTION_RE.findall(part)))
+    question = "".join(part if n % 2 else OPTION_RE.sub("", part) for n, part in enumerate(parts)).strip()
     return (question, options) if question else (text, [])
+
+
+def list_options(text: str) -> str:
+    """The same text with its options as a plain list, for places that have no buttons."""
+    question, options = split_options(text)
+    return "\n".join([question, "", *(f"- {option}" for option in options)]).strip()
 
 
 def finish_loop_ask(loop_id: str, orchestrator: str, text: str) -> None:
@@ -1398,6 +1477,9 @@ def finish_loop(loop_id: str, orchestrator: str, status: str, text: str) -> None
             return
         # The user wrote in the moment between the master's answer and here.
         unread = bool(current.get("chat") and current.get("pending_user"))
+        # The master often forgets ASK:. An answer that offers options is a question all the same.
+        if current.get("chat") and split_options(text)[1]:
+            status = "ask"
         if not unread:
             current.update(
                 {
@@ -1414,7 +1496,7 @@ def finish_loop(loop_id: str, orchestrator: str, status: str, text: str) -> None
             )
             save_loop(current)
     if unread:
-        chats.append_event(current["chat"], "reply", "master", text)
+        chats.append_event(current["chat"], "reply", "master", list_options(text))
         apply_pending_interrupt(loop_id)
         return
     log_loop(orchestrator, f"LOOP {status}: {text}")
@@ -1423,9 +1505,7 @@ def finish_loop(loop_id: str, orchestrator: str, status: str, text: str) -> None
             chats.append_event(current["chat"], "reply", "master", text)
             return
         question, options = split_options(text)
-        # The text keeps the options as a list, for pages that have no buttons for them.
-        listed = "\n".join([question, "", *(f"- {option}" for option in options)])
-        chats.append_event(current["chat"], "ask", "master", listed, question=question, options=options)
+        chats.append_event(current["chat"], "ask", "master", list_options(text), question=question, options=options)
 
 
 def roster_text(chat_id: str | None = None) -> str:
@@ -1476,7 +1556,9 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
                 protocol += (
                     " One exception to replying with exactly one command: agents can work at the same time if you write several "
                     f"HANDOFF blocks in one reply, each with its own TASK:. Only these can: {', '.join(able)}. "
-                    "Name the same agent twice to give two copies different questions. Do this only when no task needs another's result. "
+                    "An agent's name stands for a kind of worker, not for one worker: write a HANDOFF to the same name once for each independent task, "
+                    "and every task gets its own copy. Use as many as there are independent tasks; there is no limit. "
+                    "Do this only when no task needs another's result. All agents share one folder, so never give two of them the same files to change. "
                     "You get all their results together."
                 )
             chat = chats.get_chat(agent["chat"])
@@ -2284,24 +2366,84 @@ def begin_again(loop: dict[str, Any], name: str, prompt: str) -> None:
         finish_job(str(loop["id"]), name, f"could not start: {exc}", run=job["run"])
 
 
-def resume_job(chat_id: str, alias: str) -> None:
-    """Let a stopped or failed agent go on with its task."""
+def set_restart_silent(on: bool) -> None:
+    with CONFIG_LOCK:
+        cfg = load_config()
+        cfg["restart_silent"] = on
+        save_config(cfg)
+
+
+def restart_silent(name: str, run: str | None) -> None:
+    """Restart an agent that gave no sign of life, once in each request. After that, the user decides."""
+    agent = require_agent(name)
+    if not agent.get("chat"):
+        return
+    try:
+        with LOOP_LOCK:
+            loop = chat_loop(agent["chat"])
+            if not loop or not is_current(name, run) or name in (loop.get("revived") or []):
+                return
+            loop["revived"] = [*(loop.get("revived") or []), name]
+            save_loop(loop)
+        chats.append_event(agent["chat"], "note", "controller", f"{agent['alias']} gave no sign of life for {SILENT_SECONDS // 60} minutes and was restarted.")
+        restart_agent(agent["chat"], agent["alias"], run)
+    except AgentError as exc:
+        append_log(name, f"[{now_iso()}] ERROR: {exc}")
+
+
+def keep_waiting(chat_id: str, alias: str) -> None:
+    """The user knows that a silent agent is fine. Ask again after the same time."""
+    if member := chat_members(chat_id).get(alias):
+        sign_of_life(member["name"])
+
+
+def restart_agent(chat_id: str, alias: str, run: str | None = None) -> None:
+    """End an agent's process and let it go on with the same work. Also for the master."""
+    member = chat_members(chat_id).get(alias)
     with LOOP_LOCK:
-        loop, name = open_job(chat_id, alias, "stopped", "failed")
+        loop = chat_loop(chat_id)
+        if not loop or not member or not is_current(member["name"], run) or not loop.get("awaiting_reply"):
+            raise AgentError(f"{alias} has moved on already.")
+        name = member["name"]
+        if loop.get("jobs") is None:
+            loop["run"] = run = new_run()
+            save_loop(loop)
+        else:
+            run = None
+    if run is None:
+        resume_job(chat_id, alias, restart=True)
+        return
+    told = (read_state(name).get("last_message") or loop.get("goal") or "").split(RETOLD)[-1]
+    if agent_is_busy(name):
+        stop_agent(name)
+    try:
+        send_message(name, f"{HUNG}\n\nCheck what is already done, then go on. {RETOLD}{told}", source="loop", run=run)
+    except Exception as exc:
+        stop_loop(f"{alias} could not start again: {exc}", str(loop["id"]))
+
+
+def resume_job(chat_id: str, alias: str, *, restart: bool = False) -> None:
+    """Let a stopped or failed agent go on with its task. With restart, one that hangs."""
+    with LOOP_LOCK:
+        loop, name = open_job(chat_id, alias, *(["working"] if restart else ["stopped", "failed"]))
         job = loop["jobs"][name]
-        if waiting_names(loop) and not require_agent(name)["parallel"]:
+        if set(waiting_names(loop)) - {name} and not require_agent(name)["parallel"]:
             raise AgentError(f"{alias} can't work at the same time as others. Wait until they are done.")
-        why = "You were stopped before you finished this task." if job["state"] == "stopped" else f"Your last run ended with a problem: {job['result']}"
+        if restart:
+            hold_job(loop, name)
+        why = HUNG if restart else "You were stopped before you finished this task." if job["state"] == "stopped" else f"Your last run ended with a problem: {job['result']}"
         job.update(state="working", run=new_run(), result=None, restarted=False, partial="")
         save_loop(loop)
         chats.append_event(chat_id, "handoff", alias, job["shown"], again=True)
+    if restart and agent_is_busy(name):
+        stop_agent(name)
     begin_again(loop, name, f"{why}\n\nCheck what is already done, then go on with it. The task:\n{job['task']}")
 
 
 def give_job(chat_id: str, alias: str, to: str) -> str:
-    """Give a stopped or failed agent's task to another one. Returns who got it."""
+    """Give an agent's task to another one, and stop it if it still works. Returns who got it."""
     with LOOP_LOCK:
-        loop, name = open_job(chat_id, alias, "stopped", "failed")
+        loop, name = open_job(chat_id, alias, "stopped", "failed", "working")
         old = loop["jobs"][name]
         wanted = find_chat_alias(chat_id, to)
         if wanted == alias:
@@ -2312,12 +2454,16 @@ def give_job(chat_id: str, alias: str, to: str) -> str:
         target = chat_copy(chat_id, wanted, list(loop["jobs"]))
         if missing_keys_for_agent(target):
             raise AgentError(setup_key_ask())
-        label = require_agent(target)["alias"]
+        label, working = require_agent(target)["alias"], old["state"] == "working"
+        if working:
+            hold_job(loop, name)
         new = {"task": old["task"], "shown": old["shown"], "run": new_run(), "state": "working", "result": None, "from": alias}
         loop["jobs"] = {(target if key == name else key): (new if key == name else job) for key, job in loop["jobs"].items()}
         save_loop(loop)
         chats.append_event(chat_id, "note", "controller", f"You gave {alias}'s task to {label}.")
         chats.append_event(chat_id, "handoff", label, old["shown"], again=True)
+    if working and agent_is_busy(name):
+        stop_agent(name)
     wrote = old.get("partial") or old["result"]
     begin_again(
         loop,
@@ -2402,6 +2548,10 @@ def send_message(name: str, prompt: str, *, source: str = "user", run: str | Non
         state = refresh_liveness(name, read_state(name))
         # A crashed chat agent picks its session up again; there is no respawn button in a chat.
         stopped = state["status"] == "stopped" or (state["status"] == "dead" and agent.get("chat"))
+        if stopped:
+            # From here on, the end of the run that was stopped no longer counts. It could mark the new one as dead.
+            run = state["run"] = run or new_run()
+            write_state(name, state)
     if stopped:
         start_agent(name, reopen_terminal=not agent.get("chat"))
     with lock_for(name):
@@ -2608,7 +2758,7 @@ def keep_reply_before_interrupt(chat_id: str, reply: str) -> None:
     """The user wrote while the master was working. Keep the answer it gave."""
     parsed = commands.parse_chat_reply(reply)
     if reply and (parsed is None or parsed["kind"] in {"done", "ask"}):
-        chats.append_event(chat_id, "reply", "master", parsed["text"] if parsed else reply)
+        chats.append_event(chat_id, "reply", "master", list_options(parsed["text"] if parsed else reply))
 
 
 def chat_loop(chat_id: str) -> dict[str, Any] | None:
@@ -2855,7 +3005,11 @@ def chat_status(chat: dict[str, Any], loops: list[dict[str, Any]]) -> dict[str, 
             agent = require_agent(name)
             state = read_state(name)
             note = "" if is_orchestrator(agent) else (state.get("last_reply") or "")[-600:]
-            everyone.append({"who": agent["alias"], "since": state.get("busy_since"), "note": note})
+            one = {"who": agent["alias"], "since": state.get("busy_since"), "note": note}
+            silent = (LIFE.get(name) or {}).get("silent", 0)
+            if silent >= SILENT_SECONDS:
+                one.update(silent=int(silent), doing=last_tool(name))
+            everyone.append(one)
         working = {**everyone[0], "queued": bool(loop.get("pending_user")), "all": everyone}
     return {**chat, "working": working, "jobs": waits if loop else []}
 
