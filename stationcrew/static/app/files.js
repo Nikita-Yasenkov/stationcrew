@@ -1,9 +1,12 @@
-// The project's files, read-only: the folder tree, and one file as text, formatted Markdown or a picture.
-import { t, el, icon, iconButton, setText, setAttr, arrange, api, size, copy } from "./util.js";
+// The project's files: the folder tree, and one file in the editor, as formatted Markdown or as a picture.
+import { t, el, icon, iconButton, setText, setAttr, arrange, api, size, copy, keys } from "./util.js";
 import { markdown } from "./markdown.js";
 import { toast } from "./toast.js";
+import { say } from "./say.js";
+import { compareView, goLine } from "./editor.js";
+import { docOf, readDoc, openDoc, scrollBack, closeDoc, saveDoc, discard, accept, keepMine, useTheirs, undoChange, textOf, changeText, conflictText, theirsText, fileMarks } from "./docs.js";
 
-const AGAIN = 3000, LINE = 20;   // milliseconds between looks at the disk; pixels per line of code
+const AGAIN = 3000;   // milliseconds between looks at the disk
 const query = (values) => new URLSearchParams(values).toString();
 const isMarkdown = (name) => /\.(md|mdc|markdown)$/i.test(name);
 const unfolded = new Map();   // project -> its open folders, the same in every tree
@@ -31,10 +34,11 @@ export function fileTree({ onOpen }) {
     if (wanted) load();
   }
   function makeRow(path, dir) {
-    const name = el("span", { class: "el grow" });
-    const row = el("button", { type: "button", role: "treeitem", title: path, onclick: () => { at = path; if (dir) fold(path, !open().has(path)); else onOpen(path); } }, ...(dir ? [icon("chevron-down"), icon("folder")] : [icon("file-code")]), name);
+    const name = el("span", { class: "el grow" }), marks = el("span", { class: "marks" });
+    const row = el("button", { type: "button", role: "treeitem", title: path, onclick: () => { at = path; if (dir) fold(path, !open().has(path)); else onOpen(path); } }, ...(dir ? [icon("chevron-down"), icon("folder")] : [icon("file-code")]), name, marks);
     return Object.assign(row, { path, folder: dir, draw(label, depth) {
       setText(name, label);
+      if (!dir) fileMarks(marks, root, path);
       setAttr(row, "aria-level", depth + 1);
       row.style.paddingLeft = `${(dir ? 6 : 27) + depth * 16}px`;
       if (dir) setAttr(row, "aria-expanded", open().has(path));
@@ -123,18 +127,14 @@ export function filesView({ onOpen }) {
   };
 }
 
-function codeOf(file, line) {
-  const lines = file.text.replace(/\n$/, "").split("\n").length, marked = line > 0 && line <= lines;
-  return el("div", { class: "code" }, el("pre", { class: "gut", "aria-hidden": "true" }, Array.from({ length: lines }, (_, i) => i + 1).join("\n")),
-    el("div", { class: "src" }, marked ? el("div", { class: "mark", style: `top:${(line - 1) * LINE}px` }) : null, el("pre", {}, file.text)));
-}
-
 export function fileView(path, { onOpen }) {
-  const body = el("div", { class: "file", tabindex: 0, role: "region", "aria-label": path });
+  const bars = el("div", { class: "bars" }), body = el("div", { class: "file", tabindex: 0, role: "region", "aria-label": path });
+  const code = el("div", { class: "code" }), compared = el("div", { class: "code" });
   const tree = fileTree({ onOpen: (picked) => { showTree(false); onOpen(picked); } });
   const treeButton = iconButton("folder-tree", t("file.show"), () => showTree(tree.node.hidden), { "aria-expanded": "false" });
-  const node = el("div", { class: "fill over" }, body, tree.node);
-  let root = "", file = null, line = 0, source = false, readAt = 0, busy = false;
+  const editButton = iconButton("pencil", t("file.edit"), () => setSource(!source));
+  const main = el("div", { class: "fill" }, bars, body, code, compared), node = el("div", { class: "fill over" }, main, tree.node);
+  let root = "", doc = null, source = false, line = 0, readAt = 0, error = "", drawn = "", drawnBars = "", comparing = null, wanted = false, told = "", place = null;
   tree.node.classList.add("beside");
   tree.node.hidden = true;
 
@@ -144,59 +144,136 @@ export function fileView(path, { onOpen }) {
     if (open) { tree.draw(root); tree.focus(); }
   }
   tree.node.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); showTree(false); treeButton.focus(); } });
-  body.addEventListener("pointerdown", () => showTree(false));
+  main.addEventListener("pointerdown", () => showTree(false));
 
+  const formatted = () => isMarkdown(path) && !source;
+  const focus = () => { if (doc?.view && !code.hidden) doc.view.focus(); else if (comparing && !compared.hidden) comparing.view.focus(); else body.focus(); };
+  function setSource(on) { source = on; show(); focus(); }
+  const act = (work, text) => { const back = work(doc); show(); if (text) toast(text, back); focus(); };
+
+  /* ---------- the lines on top: what happened to the file, and what the user can do about it ---------- */
+  const button = (label, onclick, more = {}) => el("button", { type: "button", class: `tb small ${more.pri ? "pri" : ""}`, title: more.title, onclick }, label);
+  function compare(on) { wanted = on; show(); bars.querySelector("button")?.focus(); }
+  function listBars() {
+    if (!doc?.state) return [];
+    const { theirs, by } = doc;
+    if (theirs) return [{ key: `both ${comparing ? 1 : 0} ${conflictText(theirs.by)}`, icon: "triangle-alert", text: conflictText(theirs.by), buttons: () => [
+      button(t(comparing ? "file.back" : "file.compare"), () => compare(!comparing)),
+      button(t("file.mine"), () => act(keepMine, t("toast.mine"))),
+      button(theirsText(theirs.by, "file"), () => act(useTheirs, theirsText(theirs.by, "toast"))),
+    ] }];
+    const unsaved = { key: `dirty ${doc.gone}`, icon: doc.gone ? "triangle-alert" : "pencil", text: t(doc.gone ? "file.gone" : "file.dirty"), buttons: () => [
+      ...(doc.gone ? [] : [button(t("file.discard"), () => act(discard, t("toast.discarded")))]),
+      button(t(doc.gone ? "file.again" : "file.save"), save, { pri: true, title: `${t("file.save")} (${keys("S")})` }),
+    ] };
+    return [
+      ...(doc.before && !doc.gone ? [{ key: `by ${changeText(by, doc.lines)} ${doc.dirty}`, icon: by?.agent ? "bot" : "file-code", text: changeText(by, doc.lines), buttons: () => [
+        ...(doc.dirty || doc.locked ? [] : [button(t("file.undo"), undo)]),
+        button(t("file.accept"), () => act(accept, t("toast.accepted"))),
+      ] }] : []),
+      ...(doc.dirty || doc.gone ? [unsaved] : []),
+      ...(doc.locked ? [{ key: "locked", icon: "file-code", text: doc.info.cut ? t("file.cut", { size: size(doc.info.size) }) : t("file.locked"), buttons: () => [] }] : []),
+    ];
+  }
+  async function undo() {
+    try {
+      const back = await undoChange(doc);
+      if (back) toast(t("toast.undone"), () => back().catch(failed));
+    } catch (problem) { failed(problem); }
+    show();
+    focus();
+  }
+  const failed = (problem) => toast(problem instanceof TypeError ? t("file.notSaved") : problem.message);
+  async function save() {
+    if (!doc?.state) return;
+    const inBars = bars.contains(document.activeElement);
+    try { await saveDoc(doc); } catch (problem) { failed(problem); }
+    show();
+    if (doc.theirs) bars.querySelector("button")?.focus(); else if (inBars) focus();
+  }
+
+  /* ---------- the file ---------- */
   function show() {
-    const kept = body.scrollTop, note = (text) => el("p", { class: "mute pad" }, text), cut = file.cut ? note(t("file.cut", { size: size(file.size) })) : null;
-    let shown;
+    if (!doc) return;
+    const got = doc.info, text = !!doc.state, asDoc = text && formatted();
+    if (wanted && !doc.theirs) wanted = false;
+    if (comparing && (!wanted || comparing.theirs !== doc.theirs || comparing.mine !== doc.state.doc)) { comparing.view.destroy(); comparing = null; }
+    if (wanted && !comparing) comparing = { theirs: doc.theirs, mine: doc.state.doc, view: compareView({ mine: textOf(doc), theirs: doc.theirs.text, name: doc.name, label: `${t("file.compare")}: ${path}`, parent: compared }) };
+    compared.hidden = !comparing;
+    code.hidden = !text || asDoc || !!comparing;
+    body.hidden = !!comparing || (text && !asDoc);
+    if (!code.hidden) {
+      if (!doc.view) openDoc(doc, code); else if (place !== node.parentNode) scrollBack(doc);
+      place = node.parentNode;
+      if (line) { doc.view.dispatch(goLine(doc.view.state, line)); line = 0; }
+    }
+    if (!body.hidden) showOther(got, asDoc);
+    editButton.hidden = !text || !isMarkdown(path);
+    setAttr(editButton, "aria-pressed", source);
+    const now = listBars(), key = now.map((item) => item.key).join("|");
+    if (key !== drawnBars) {
+      const inside = bars.contains(document.activeElement);
+      drawnBars = key;
+      bars.replaceChildren(...now.map((item) => el("div", { class: "note" }, icon(item.icon), el("span", { class: "grow" }, item.text), el("div", { class: "row tight" }, ...item.buttons()))));
+      if (inside) (bars.querySelector("button") || { focus }).focus();
+    }
+    const news = doc.theirs || doc.gone || doc.before ? now[0]?.text || "" : "";
+    if (news && news !== told) say(`${doc.name}: ${news}`);
+    told = news;
+  }
+  function showOther(got, asDoc) {
+    const key = asDoc ? doc.state.doc : error || (got ? `${got.kind} ${got.modified}` : "");
+    if (drawn === key) return;
+    drawn = key;
+    const kept = body.scrollTop, note = (text) => el("p", { class: "mute pad", role: "status" }, text);
+    let shown = [];
     delete body.dataset.dir;
-    if (file.kind === "image") shown = [el("img", { alt: file.name, src: `/api/files/image?${query({ root: file.inside ? root : file.root, path: file.path, v: file.modified })}` }), note(size(file.size))];
-    else if (file.kind === "binary") shown = [note(t("file.binary", { size: size(file.size) }))];
-    else if (!file.text) shown = [note(t("file.blank"))];
-    else if (isMarkdown(file.name) && !source) {
-      shown = [cut, el("div", { class: "doc" }, markdown(file.text.replace(/^---\n[\s\S]*?\n---\n/, "")))];
+    if (asDoc) {
+      shown = [el("div", { class: "doc" }, markdown(textOf(doc).replace(/^---\n[\s\S]*?\n---\n/, "")))];
       // Its links start from its own folder.
-      body.dataset.dir = file.full.slice(0, file.full.length - file.name.length);
-    } else shown = [cut, codeOf(file, line)];
-    body.replaceChildren(...shown.filter(Boolean));
+      if (got.full) body.dataset.dir = got.full.slice(0, got.full.length - doc.name.length);
+    } else if (error) shown = [note(error)];
+    else if (got?.kind === "gone") shown = [note(t("file.gone"))];
+    else if (got?.kind === "image") shown = [el("img", { alt: got.name, src: `/api/files/image?${query({ root: got.inside ? root : got.root, path: got.path, v: got.modified })}` }), note(size(got.size))];
+    else if (got) shown = [note(t("file.binary", { size: size(got.size || 0) }))];
+    body.replaceChildren(...shown);
     body.scrollTop = kept;
   }
-  function toLine() { body.scrollTop = Math.max(0, (line - 5) * LINE); }
   async function read() {
-    if (busy) return;
-    busy = true;
+    const mine = doc;
     readAt = Date.now();
-    try {
-      const got = await api(`files/open?${query({ root, path, seen: file?.modified || 0 })}`);
-      if (got.same) return;
-      const first = !file;
-      file = got;
-      show();
-      if (first && line) toLine();
-    } catch (error) {
+    try { await readDoc(mine); error = ""; } catch (problem) {
       // While the server is away, keep what is there. A file that is gone may come back.
-      if (error instanceof TypeError) return;
-      file = null;
-      body.replaceChildren(el("p", { class: "mute pad", role: "status" }, error.message));
-    } finally { busy = false; }
+      if (problem instanceof TypeError) return;
+      error = problem.message;
+    }
+    if (doc === mine) show();
+  }
+  function leave() {
+    comparing?.view.destroy();
+    comparing = null;
+    if (doc) closeDoc(doc);
+    doc = null;
   }
   return {
-    node,
-    buttons: [treeButton],
+    node, save,
+    buttons: [editButton, treeButton],
     menu: () => [
-      ...(file?.kind === "text" && isMarkdown(file.name) ? [{ icon: "file-code", label: t(source ? "file.formatted" : "file.source"), run: () => { source = !source; show(); body.focus(); } }] : []),
-      ...(file ? [{ icon: "copy", label: t("file.copyPath"), run: async () => toast(t(await copy(file.full) ? "toast.copied" : "toast.noCopy")) }] : []),
+      ...(doc?.state && isMarkdown(path) ? [{ icon: source ? "file" : "pencil", label: t(source ? "file.formatted" : "file.edit"), run: () => setSource(!source) }] : []),
+      ...(doc?.state && (doc.dirty || doc.gone) && !doc.theirs ? [{ icon: "save", label: t("file.save"), run: save }] : []),
+      ...(doc?.info?.full ? [{ icon: "copy", label: t("file.copyPath"), run: async () => toast(t(await copy(doc.info.full) ? "toast.copied" : "toast.noCopy")) }] : []),
     ],
     // Goes to a line, shown as source.
     goTo(next) {
       line = next;
-      if (line) source = true;
-      if (file && line) { show(); toLine(); }
+      if (line) { source = true; show(); }
     },
+    end: leave,
     draw({ chat }) {
-      root = chat.project || "";
+      if (!doc || root !== (chat.project || "")) { leave(); root = chat.project || ""; doc = docOf(root, path); readAt = 0; error = drawn = ""; }
       if (!tree.node.hidden) tree.draw(root);
-      if (!readAt || Date.now() - readAt > AGAIN) read();
+      show();
+      if (Date.now() - readAt > AGAIN) read();
     },
   };
 }

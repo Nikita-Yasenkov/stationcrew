@@ -920,6 +920,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
 
     TABS = "[...document.querySelectorAll('.work:not(.manage) [role=tab]')].map(b => b.innerText + (b.getAttribute('aria-selected') === 'true' ? '*' : ''))"
     FILE = "[...document.querySelectorAll('.file')].find(e => e.offsetParent)"
+    CODE = "[...document.querySelectorAll('.code .cm-scroller')].find(e => e.offsetParent)"
+    TEXT = "[...document.querySelectorAll('.code:not([hidden]) .cm-line')].filter(e => e.offsetParent).map(e => e.textContent).join('\\n')"
+    BARS = "[...document.querySelectorAll('.bars .note')].filter(e => e.offsetParent).map(e => e.innerText.replace(/\\s*\\n\\s*/g, ' | ').trim())"
 
     async def row(self, name: str) -> None:
         """Press a row in the folder tree."""
@@ -938,8 +941,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js(f"{links}[0].focus()")
         await self.browser.press(self.tab, "Enter")
         # The line is marked and on screen.
-        await self.until("document.querySelector('.mark')")
-        self.assertTrue(await self.js("(() => { const m = document.querySelector('.mark').getBoundingClientRect(), f = document.querySelector('.file').getBoundingClientRect(); return document.querySelector('.mark').style.top === '2380px' && m.top > f.top && m.bottom < f.bottom; })()"))
+        await self.until("document.querySelector('.cm-at')?.innerText === 'line 120'")
+        await self.until("(() => { const m = document.querySelector('.cm-at').getBoundingClientRect(), f = document.querySelector('.code').getBoundingClientRect(); return m.top > f.top && m.bottom < f.bottom; })()")
         await self.js(f"{links}[2].click()")
         await self.js(f"{links}[1].click()")
         await self.until(f"{self.FILE}?.querySelector('.doc')")
@@ -947,19 +950,21 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.js("document.querySelectorAll('.doc img, .doc script').length"), 0)
         # A link in the file starts from the file's own folder.
         await self.js("document.querySelector('.doc a[data-path]').click()")
-        await self.until("document.querySelector('.mark').style.top === '160px'")
+        await self.until("document.querySelector('.cm-at')?.innerText === 'line 9'")
         self.assertEqual(await self.js(self.TABS), ["export.ts*", "guide.md"])
         await self.js(f"{links}[3].click()")
-        await self.until(f"{self.FILE}.innerText.includes('spaced')")
+        await self.until(f"{self.CODE}?.innerText.includes('spaced')")
         self.assertEqual(await self.js("document.getElementById(document.querySelector('.panel').getAttribute('aria-labelledby')).innerText"), "a b.ts")
         await self.js(f"{links}[4].click()")
         await self.until("document.querySelector('.toast')?.innerText.includes('gone.ts was not found')")
         # The page follows the disk, and does not move.
         await self.js("[...document.querySelectorAll('.work:not(.manage) [role=tab]')][0].click()")
-        await self.js(f"{self.FILE}.scrollTop = 1000")
+        await self.until(f"{self.CODE}?.innerText.includes('line 9')")
+        await self.js(f"{self.CODE}.scrollTop = 1000")
+        await self.until(f"{self.CODE}.innerText.includes('line 50')")
         (root / "src" / "export.ts").write_text("".join(f"new {n}\n" for n in range(1, 201)), encoding="utf-8")
-        await self.until(f"{self.FILE}.innerText.includes('new 60')")
-        self.assertEqual(await self.js(f"{self.FILE}.scrollTop"), 1000)
+        await self.until(f"{self.CODE}.innerText.includes('new 50')")
+        self.assertEqual(await self.js(f"{self.CODE}.scrollTop"), 1000)
         # After a restart, the tab of a deleted file is left out.
         end = time.monotonic() + 5
         while len(views.load().get("1", {}).get("layout", {}).get("panes", [{"tabs": []}])[0]["tabs"]) != 3 and time.monotonic() < end:
@@ -991,12 +996,12 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         (root / "new.txt").write_text("", encoding="utf-8")
         await self.until(f"{rows}.includes('new.txt')")
         await self.row("one.txt")
-        await self.until(f"{self.FILE}?.innerText.includes('One <b>1</b>')")
+        await self.until(f"{self.CODE}?.innerText.includes('One <b>1</b>')")
         self.assertEqual(await self.js(self.TABS), ["one.txt*"])
-        for name, shown in (("raw.bin", "innerText.includes('can’t be shown here')"), ("dot.svg", "querySelector('img')?.naturalWidth === 9"), ("new.txt", "innerText.includes('This file is empty')")):
+        for name, shown in (("raw.bin", "innerText.includes('can’t be shown here')"), ("dot.svg", "querySelector('img')?.naturalWidth === 9"), ("new.txt", "")):
             await self.js("[...document.querySelectorAll('[aria-label=\"Show files\"]')].find(e => e.offsetParent).click()")
             await self.row(name)
-            await self.until(f"{self.FILE}?.{shown}")
+            await self.until(f"{self.FILE}?.{shown}" if shown else f"{self.CODE} && {self.CODE}.querySelectorAll('.cm-line').length === 1 && !{self.CODE}.innerText.includes('One')")
             self.assertFalse(await self.js("[...document.querySelectorAll('.tree')].some(e => e.offsetParent)"))
         # The button puts the tabs away and brings them back.
         await self.browser.press(self.tab, "Control+Shift+E")
@@ -1013,6 +1018,199 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.open("5")
         await self.browser.press(self.tab, "Control+Shift+E")
         await self.until("document.querySelector('.tree')?.innerText.includes('no project folder')")
+
+    async def bar(self, label: str) -> None:
+        """Press a button in the lines above the file."""
+        find = f"[...document.querySelectorAll('.bars button')].find(e => e.offsetParent && e.innerText === {json.dumps(label)})"
+        await self.until(find)
+        await self.js(f"{find}.click()")
+
+    async def edit(self, name: str, text: str) -> None:
+        """Open a file of chat 1 and type at its start."""
+        await self.open("1")
+        if not await self.js("[...document.querySelectorAll('.tree')].some(e => e.offsetParent)"):
+            await self.browser.press(self.tab, "Control+Shift+E")
+        await self.row(name)
+        await self.until(self.CODE)
+        await self.write_here(text)
+
+    async def write_here(self, text: str) -> None:
+        await self.js("[...document.querySelectorAll('.code .cm-content')].find(e => e.offsetParent).focus()")
+        await self.browser.press(self.tab, "Control+Home")
+        await self.type(text)
+
+    def kept(self) -> list[str]:
+        """The unsaved texts on the server."""
+        return [json.loads(file.read_text(encoding="utf-8"))["text"] for file in (paths.STATE_DIR / "edits").glob("*.json")]
+
+    async def eventually(self, check: Any, what: str) -> None:
+        end = time.monotonic() + 8
+        while not check():
+            self.assertLess(time.monotonic(), end, what)
+            await asyncio.sleep(0.05)
+
+    async def test_editing_and_saving(self) -> None:
+        root = self.shop()
+        file = root / "one.txt"
+        file.write_bytes(b"One\r\nTwo\r\n")
+        await self.size(1440)
+        await self.edit("one.txt", "My ")
+        await self.until(f"{self.BARS}.join() === 'Unsaved changes | Discard | Save'")
+        self.assertEqual(await self.js(self.TABS.replace("innerText", "textContent")), ["one.txt Unsaved*"])
+        self.assertEqual(file.read_bytes(), b"One\r\nTwo\r\n")
+        # It survives switching chats, with the undo steps.
+        await self.eventually(lambda: self.kept() == ["My One\nTwo\n"], "the server has the unsaved text")
+        await self.open("2")
+        await self.open("1")
+        await self.until(f"{self.TEXT} === 'My One\\nTwo\\n'")
+        await self.js("[...document.querySelectorAll('.code .cm-content')].find(e => e.offsetParent).focus()")
+        await self.browser.press(self.tab, "Control+z")
+        await self.until(f"{self.TEXT} === 'One\\nTwo\\n' && !{self.BARS}.length")
+        await self.eventually(lambda: not self.kept(), "nothing is unsaved")
+        # And a reload.
+        await self.write_here("Your ")
+        await self.eventually(lambda: self.kept() == ["Your One\nTwo\n"], "the server has the unsaved text")
+        await self.js("localStorage.clear()")
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, f"{self.address}#/chat/1")
+        await self.until(f"{self.TEXT} === 'Your One\\nTwo\\n'")
+        self.assertEqual(await self.js(f"{self.BARS}"), ["Unsaved changes | Discard | Save"])
+        # Saving keeps the line endings, and the focus.
+        await self.write_here("")
+        await self.browser.press(self.tab, "Control+s")
+        await self.until(f"!{self.BARS}.length")
+        self.assertEqual(file.read_bytes(), b"Your One\r\nTwo\r\n")
+        self.assertTrue(await self.js("!!document.activeElement.closest('.cm-content')"))
+        await self.eventually(lambda: not self.kept(), "nothing is unsaved")
+        # Discarding can be undone.
+        await self.write_here("X")
+        await self.bar("Discard")
+        await self.until(f"{self.TEXT} === 'Your One\\nTwo\\n'")
+        await self.js("document.querySelector('.toast .tb').click()")
+        await self.until(f"{self.TEXT} === 'XYour One\\nTwo\\n' && {self.BARS}.length === 1")
+        # Closing the tab asks. Escape keeps it open.
+        shut, dialog = "document.querySelector('.tw .tx').click()", "document.querySelector('dialog[open]')"
+        await self.js(shut)
+        await self.until(f"{dialog}?.innerText.includes('Save one.txt?')")
+        await self.browser.press(self.tab, "Escape")
+        await self.until(f"!{dialog}")
+        self.assertEqual(await self.js(f"{self.TABS}.length"), 1)
+        await self.js(shut)
+        await self.until(dialog)
+        await self.js(f"[...{dialog}.querySelectorAll('button')].find(e => e.innerText === 'Don’t save').click()")
+        await self.until("!document.querySelector('.work').offsetParent")
+        self.assertEqual(file.read_bytes(), b"Your One\r\nTwo\r\n")
+        await self.eventually(lambda: not self.kept(), "nothing is unsaved")
+        await self.edit("one.txt", "Z")
+        await self.js(shut)
+        await self.until(dialog)
+        await self.js(f"{dialog}.querySelector('[type=submit]').click()")
+        await self.until("!document.querySelector('.work').offsetParent")
+        self.assertEqual(file.read_bytes(), b"ZYour One\r\nTwo\r\n")
+
+    async def test_an_agent_changes_an_open_file(self) -> None:
+        root = self.shop()
+        file = root / "one.txt"
+        file.write_text("a\nb\nc\n", encoding="utf-8")
+        await self.size(1440)
+        await self.edit("one.txt", "")
+        await self.until(f"{self.TEXT} === 'a\\nb\\nc\\n'")
+        self.working["1"] = {"who": "tester", "since": datetime.now(timezone.utc).isoformat(), "note": ""}
+        file.write_text("a\nB\nc\nd\n", encoding="utf-8")
+        await self.until(f"{self.BARS}.join() === 'Tester changed 2 lines | Undo change | Accept change'")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.cm-new')].map(e => e.innerText)"), ["B", "d"])
+        self.assertEqual(await self.js(self.TABS.replace("innerText", "textContent")), ["one.txt Changed by Tester*"])
+        await self.bar("Undo change")
+        await self.until(f"!{self.BARS}.length && {self.TEXT} === 'a\\nb\\nc\\n'")
+        self.assertEqual(file.read_text(encoding="utf-8"), "a\nb\nc\n")
+        await self.js("document.querySelector('.toast .tb').click()")
+        await self.until(f"{self.TEXT} === 'a\\nB\\nc\\nd\\n' && {self.BARS}.length === 1")
+        await self.eventually(lambda: file.read_text(encoding="utf-8") == "a\nB\nc\nd\n", "the change is back")
+        await self.bar("Accept change")
+        await self.until(f"!{self.BARS}.length && !document.querySelector('.cm-new')")
+        # A deleted file keeps its text here, and can be made again.
+        file.unlink()
+        await self.until(f"{self.BARS}.join() === 'This file no longer exists. | Create it again'")
+        await self.bar("Create it again")
+        await self.until(f"!{self.BARS}.length")
+        self.assertEqual(file.read_bytes(), b"a\nB\nc\nd\n")
+
+    async def test_both_changed_the_same_file(self) -> None:
+        root = self.shop()
+        file = root / "one.txt"
+        theirs = lambda text: file.write_text(text, encoding="utf-8")  # noqa: E731
+        theirs("a\nb\n")
+        await self.size(1440)
+        self.working["1"] = {"who": "tester", "since": datetime.now(timezone.utc).isoformat(), "note": ""}
+        await self.edit("one.txt", "mine ")
+        theirs("a\ntheirs\n")
+        # Saving at once, before the page has noticed, must not replace the agent's text.
+        await self.browser.press(self.tab, "Control+s")
+        choices = "Tester changed this file while you were editing | Compare | Keep mine | Use Tester’s"
+        await self.until(f"{self.BARS}.join() === {json.dumps(choices)}")
+        self.assertEqual(file.read_text(encoding="utf-8"), "a\ntheirs\n")
+        self.assertEqual(await self.js("document.activeElement.innerText"), "Compare")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('.diff .cm-deletedLine')")
+        self.assertIn("theirs", await self.js("document.querySelector('.diff').innerText"))
+        self.assertIn("mine a", await self.js("document.querySelector('.diff').innerText"))
+        await self.bar("Back to my version")
+        # Keeping mine doesn't save yet, and can be undone.
+        await self.bar("Keep mine")
+        await self.until(f"{self.BARS}.join() === 'Unsaved changes | Discard | Save'")
+        self.assertEqual(file.read_text(encoding="utf-8"), "a\ntheirs\n")
+        await self.js("document.querySelector('.toast .tb').click()")
+        await self.until(f"{self.BARS}.join() === {json.dumps(choices)}")
+        # The choice is still there after a reload.
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, f"{self.address}#/chat/1")
+        await self.until(f"{self.BARS}[0]?.startsWith('This file changed since you started editing it')")
+        self.assertEqual(await self.js(self.TEXT), "mine a\nb\n")
+        await self.bar("Use the other version")
+        await self.until(f"{self.TEXT} === 'a\\ntheirs\\n' && !{self.BARS}.length")
+        await self.js("document.querySelector('.toast .tb').click()")
+        await self.until(f"{self.TEXT} === 'mine a\\nb\\n'")
+        # Changed once more after choosing: the page asks again.
+        await self.bar("Keep mine")
+        theirs("a\nagain\n")
+        await self.browser.press(self.tab, "Control+s")
+        await self.until(f"{self.BARS}.length === 1 && {self.BARS}[0].includes('Compare')")
+        self.assertEqual(file.read_text(encoding="utf-8"), "a\nagain\n")
+        await self.bar("Keep mine")
+        await self.bar("Save")
+        await self.eventually(lambda: file.read_text(encoding="utf-8") == "mine a\nb\n", "my version is saved")
+        # Gone while it was being edited.
+        await self.until(f"!{self.BARS}.length")
+        await self.write_here("still ")
+        file.unlink()
+        await self.browser.press(self.tab, "Control+s")
+        await self.bar("Create it again")
+        await self.eventually(lambda: file.exists() and file.read_text(encoding="utf-8") == "still mine a\nb\n", "it is made again")
+
+    async def test_editing_formatted_and_locked_files(self) -> None:
+        root = self.shop()
+        (root / "old.txt").write_bytes("caf\xe9\n".encode("latin-1"))
+        (root / "read.md").write_text("# Title\n", encoding="utf-8")
+        await self.size(1440)
+        await self.open("1")
+        await self.browser.press(self.tab, "Control+Shift+E")
+        await self.row("read.md")
+        await self.until(f"{self.FILE}?.querySelector('h1')")
+        await self.js("[...document.querySelectorAll('.own [aria-label=Edit]')].find(e => e.offsetParent).click()")
+        await self.write_here("#")
+        await self.js("[...document.querySelectorAll('.own [aria-label=Edit]')].find(e => e.offsetParent).click()")
+        await self.until(f"{self.FILE}?.querySelector('h2')?.innerText === 'Title'")
+        self.assertEqual(await self.js(self.BARS), ["Unsaved changes | Discard | Save"])
+        # Esc and then Tab leaves the editor. Tab alone indents.
+        await self.js("[...document.querySelectorAll('.own [aria-label=Edit]')].find(e => e.offsetParent).click()")
+        await self.browser.press(self.tab, "Escape")
+        await self.browser.press(self.tab, "Tab")
+        self.assertFalse(await self.js("!!document.activeElement.closest('.cm-content')"))
+        await self.js("[...document.querySelectorAll('[aria-label=\"Show files\"]')].find(e => e.offsetParent).click()")
+        await self.row("old.txt")
+        await self.until(f"{self.BARS}[0]?.startsWith('This file can only be read here')")
+        await self.write_here("x")
+        self.assertEqual(await self.js(self.TEXT), "caf\ufffd\n")
 
     async def test_using_a_live_page(self) -> None:
         class Site(BaseHTTPRequestHandler):

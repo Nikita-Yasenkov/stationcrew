@@ -16,6 +16,7 @@ import { ask, sheet, dialogOpen } from "./dialog.js";
 import { needsButton } from "./needs.js";
 import { openPalette } from "./palette.js";
 import { toast, toastFocus } from "./toast.js";
+import { loadEdits, sendEdits, watchDocs, unsaved } from "./docs.js";
 import { say, sayNow } from "./say.js";
 import { asking, needsYou, endOf } from "./status.js";
 
@@ -95,8 +96,11 @@ function toggleTool(kind) {
   if (work.has()) box.focus();
 }
 // Files deleted since they were opened lose their tab when the chat is opened again.
+// Those with unsaved text stay.
 async function dropGone(chat) {
-  const paths = work.files();
+  await edits;
+  if (openId() !== chat.id) return;
+  const paths = work.files().filter((path) => !unsaved(chat.project, path));
   if (!paths.length || !chat.project) return;
   try { work.dropFiles(chat.id, (await api("files/missing", { root: chat.project, paths })).missing); } catch { /* the tab says what is wrong */ }
 }
@@ -148,9 +152,9 @@ function themes() {
 }
 function keyRows() {
   return [
-    ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["top.files", keys("E", true)], ["chat.stop", keys(".", true)], ["set.keys", keys("/")],
+    ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["top.files", keys("E", true)], ["key.save", keys("S")], ["chat.stop", keys(".", true)], ["set.keys", keys("/")],
     ["key.areas", "F6"], ["key.areasBack", MAC ? "⇧F6" : "Shift+F6"], ["chat.send", MAC ? "Return" : "Enter"], ["key.line", MAC ? "⇧Return" : "Shift+Enter"],
-    ["chat.commands", "/"], ["key.menu", MAC ? t("key.more") : "Shift+F10"], ["key.close", "Esc"], ["key.leave", MAC ? "⇧Esc" : "Shift+Esc"],
+    ["chat.commands", "/"], ["key.menu", MAC ? t("key.more") : "Shift+F10"], ["key.close", "Esc"], ["key.leaveEditor", "Esc, Tab"], ["key.leave", MAC ? "⇧Esc" : "Shift+Esc"],
   ].map(([label, combo]) => [t(label), combo]);
 }
 function showKeys() {
@@ -167,6 +171,7 @@ function palette() {
     ...(chat?.working ? [{ icon: "circle-stop", label: t("chat.stop"), keys: keys(".", true), run: () => stop(chat) }] : []),
     { icon: "panel-left", label: t("pal.list"), keys: keys("B"), run: () => foldList(!listShown()) },
     ...(chat ? Object.entries(TOOLS).map(([kind, [name, label]]) => ({ icon: name, label: t(label), keys: kind === "file" ? keys("E", true) : "", run: () => openTool(kind) })) : []),
+    ...(chat && workShown() && !manage.area() && work.showing("file") ? [{ icon: "save", label: t("key.save"), keys: keys("S"), run: () => work.saveFile() }] : []),
     ...(chat && work.has() && wide.matches && !manage.area() ? [{ icon: "maximize-2", label: t("pal.wide"), run: () => work.toggleWide() }] : []),
     ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? leaf(item.project) : "", run: go(item.id) })),
     ...folders.map((path) => ({ icon: "folder", label: t("app.newIn", { project: leaf(path) }), hint: path, run: () => run(() => useFolder(path)) })),
@@ -452,6 +457,7 @@ async function check() {
     announce();
     draw();
     sendViews();
+    sendEdits();
   } catch (error) {
     failures += 1;
     if (error.status === 401) lost = t("app.signedOut");
@@ -471,6 +477,8 @@ function moveArea(step) {
 }
 
 await loadTexts();
+const edits = loadEdits();
+watchDocs(() => draw());
 // Links to a chat on the old page.
 if (/^#chat\//.test(location.hash)) history.replaceState(null, "", location.hash.replace("#", "#/"));
 build();
@@ -487,9 +495,11 @@ function followPath(e) {
 }
 addEventListener("click", followPath);
 addEventListener("keydown", (e) => {
+  const mod = MAC ? e.metaKey : e.ctrlKey, saving = mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s";
+  if (saving) e.preventDefault();   // never the browser's own window for saving the page
   if (dialogOpen()) return;
   followPath(e);
-  const mod = MAC ? e.metaKey : e.ctrlKey;
+  if (saving && workShown() && !manage.area()) work.saveFile();
   if (e.key === "Escape") {
     if (menuOpen()) { e.preventDefault(); closeMenu(); } else if (floating) { e.preventDefault(); foldList(false); }
   } else if (mod && e.shiftKey && !e.altKey && e.code === "Period") {

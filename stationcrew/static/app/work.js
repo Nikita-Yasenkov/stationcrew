@@ -7,6 +7,8 @@ import { runView } from "./run-view.js";
 import { filesView, fileView } from "./files.js";
 import { webView } from "./web.js";
 import { toast } from "./toast.js";
+import { ask } from "./dialog.js";
+import { docOf, readDoc, saveDoc, discard, unsaved, fileMarks } from "./docs.js";
 
 const kindOf = (tab) => tab.split(":")[0], restOf = (tab) => tab.slice(kindOf(tab).length + 1);
 // A tab is its kind and what it shows: "crew", "web", "run:tester", "file:src/export.ts", or "file:" for the folder tree.
@@ -76,7 +78,24 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
     else { if (!next.panes.length) next.panes.push({ tabs: [], on: 0 }); next.panes[0].on = next.panes[0].tabs.push(tab) - 1; }
     change(next, { pane: at ? at[0] : 0 });
   }
-  function close(i, tab) {
+  const root = () => context?.chat.project || "";
+  // A file with unsaved text asks first. Resolves to false when it stays open.
+  async function mayClose(tab) {
+    const path = restOf(tab);
+    if (kindOf(tab) !== "file" || !path || !unsaved(root(), path)) return true;
+    const doc = docOf(root(), path), answer = await ask({ title: t("file.closeTitle", { file: leaf(path) }), body: t("file.closeBody"), yes: t("file.save"), no: t("file.dont") });
+    if (answer === null) return false;
+    try {
+      if (!doc.state) await readDoc(doc);   // unsaved from an earlier visit, and not looked at yet
+      if (answer === false) { if (doc.state) discard(doc); return true; }
+      return await saveDoc(doc);
+    } catch (error) { toast(error instanceof TypeError ? t("file.notSaved") : error.message); return false; }
+  }
+  async function close(i, tab) {
+    const chat = id, may = await mayClose(tab);
+    if (id !== chat || !placeOf(tab)) return;
+    [i] = placeOf(tab);
+    if (!may) { const next = edit(); next.panes[i].on = next.panes[i].tabs.indexOf(tab); change(next, { pane: i }); return; }
     const next = edit(), pane = next.panes[i], j = pane.tabs.indexOf(tab);
     pane.tabs.splice(j, 1);
     if (j < pane.on || pane.on === pane.tabs.length) pane.on -= 1;
@@ -156,14 +175,14 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
     const pane = el("div", { class: `pane ${i ? "two" : ""}` }, el("div", { class: "tabs" }, list, el("div", { class: "acts" }, own, splitButton, wideButton, more)), panel);
     const select = (tab) => { const next = edit(); next.panes[i].on = next.panes[i].tabs.indexOf(tab); change(next, { pane: i }); };
     function makeTab(tab) {
-      const info = infoOf(tab), button = el("button", { type: "button", class: "tab", role: "tab", id: `tab-${++tabCount}`, title: `${info.title || info.label} · ${info.scope}`, onclick: () => select(tab) }, icon(info.icon), info.label);
+      const info = infoOf(tab), marks = el("span", { class: "marks" }), button = el("button", { type: "button", class: "tab", role: "tab", id: `tab-${++tabCount}`, title: `${info.title || info.label} · ${info.scope}`, onclick: () => select(tab) }, icon(info.icon), info.label, marks);
       // Delete does the same from the keyboard, so Tab goes straight to the content.
       const shut = iconButton("x", `${t("pane.close")} ${info.label}`, () => close(i, tab), { class: "ib tx", tabindex: -1 });
       return Object.assign(el("span", { class: "tw", role: "presentation", oncontextmenu: (e) => {
         e.preventDefault();
         select(tab);
         paneMenu(i, more, e.pointerType || e.clientX || e.clientY ? [e.clientX, e.clientY] : undefined);
-      }, onauxclick: (e) => { if (e.button === 1) close(i, tab); } }, button, shut), { button });
+      }, onauxclick: (e) => { if (e.button === 1) close(i, tab); } }, button, shut), { button, marks });
     }
     list.addEventListener("keydown", (e) => {
       const { tabs: all, on } = layout.panes[i], step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
@@ -181,6 +200,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
         arrange(list, state.tabs.map((tab, j) => {
           if (!tabs.has(tab)) tabs.set(tab, makeTab(tab));
           const part = tabs.get(tab), on = j === state.on;
+          if (kindOf(tab) === "file" && restOf(tab)) fileMarks(part.marks, root(), restOf(tab));
           part.classList.toggle("on", on);
           if (part.button.getAttribute("aria-selected") !== String(on)) { setAttr(part.button, "aria-selected", on); if (on) requestAnimationFrame(() => part.scrollIntoView({ block: "nearest", inline: "nearest" })); }
           setAttr(part.button, "tabindex", on ? 0 : -1);
@@ -208,6 +228,12 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
     // Shows a folder in the tree.
     openFolder(path) { open("file:"); viewOf("file:").reveal(path); },
     openRun(who, back = 1) { open(`run:${who}`); viewOf(`run:${who}`).show(back); },
+    // Saves the file in the pane with the focus, or else the first one on screen.
+    saveFile() {
+      const shown = layout.panes.map((pane) => pane.tabs[pane.on]), here = panes.findIndex((pane) => pane.node.contains(document.activeElement));
+      const tab = [shown[here], ...shown].find((item) => item && kindOf(item) === "file" && restOf(item));
+      if (tab) viewOf(tab).save();
+    },
     toggleWide() { if (layout.panes.length) change({ ...edit(), wide: !layout.wide }, { pane: 0 }); },
     // Loads the arrangement of a chat, without the tabs of things that no longer exist.
     use(next, exists) {

@@ -28,11 +28,10 @@ def load() -> dict[str, dict[str, Any]]:
         return views if isinstance(views, dict) else {}
 
 
-def _write(views: dict[str, dict[str, Any]]) -> None:
-    path = _path()
+def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(views, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     for attempt in range(8):
         try:
             os.replace(tmp, path)
@@ -41,6 +40,10 @@ def _write(views: dict[str, dict[str, Any]]) -> None:
             if attempt == 7:
                 raise
             time.sleep(0.05)
+
+
+def _write(views: dict[str, dict[str, Any]]) -> None:
+    write_json(_path(), views)
 
 
 def save(chat_id: str, **fields: Any) -> None:

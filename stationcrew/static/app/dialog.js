@@ -1,4 +1,4 @@
-// A question in the middle of the page. Resolves to null when cancelled, otherwise to the text typed (or "").
+// A question in the middle of the page. Resolves to null when cancelled, otherwise to the text typed (or ""), and to false for the second choice, no.
 import { t, el } from "./util.js";
 
 export const dialogOpen = () => !!document.querySelector("dialog[open]");
@@ -20,7 +20,7 @@ export function form({ title, body, yes, off }) {
     box.showModal();
   });
 }
-export function ask({ title, body, yes, bad, label, value }) {
+export function ask({ title, body, yes, no, bad, label, value }) {
   return new Promise((resolve) => {
     let answer = null;
     const field = label && el("input", { class: "in", type: "text", id: "dialog-field", value, required: true, maxlength: 120, autocomplete: "off" });
@@ -35,6 +35,7 @@ export function ask({ title, body, yes, bad, label, value }) {
     field ? el("div", { class: "f" }, el("label", { for: "dialog-field" }, label), field) : null,
     el("div", { class: "row end" },
       el("button", { type: "button", class: "tb", autofocus: !field, onclick: () => box.close() }, t("app.cancel")),
+      no ? el("button", { type: "button", class: "tb", onclick: () => { answer = false; box.close(); } }, no) : null,
       el("button", { type: "submit", class: `tb ${bad ? "bad" : "pri"}` }, yes)));
     const box = el("dialog", { class: "dlg", "aria-labelledby": "dialog-title", onclose: () => { box.remove(); resolve(answer); } }, form);
     document.body.append(box);

@@ -17,6 +17,7 @@ from . import agent_files
 from . import agents
 from . import browser
 from . import chats
+from . import edits
 from . import files
 from . import launch
 from . import security
@@ -336,8 +337,39 @@ def get_files(root: str, path: str = "") -> dict:
 
 
 @app.get("/api/files/open")
-def get_file(root: str, path: str, seen: float = 0) -> dict:
-    return files.open_path(root, path, seen)
+def get_file(root: str, path: str, seen: float = 0, exact: bool = False) -> dict:
+    return files.open_path(root, path, seen, exact)
+
+
+class SaveBody(BaseModel):
+    root: str
+    path: str = Field(min_length=1)
+    text: str
+    version: str
+
+
+class EditBody(BaseModel):
+    root: str
+    path: str = Field(min_length=1)
+    text: str | None = Field(None, max_length=files.TEXT_LIMIT * 2)
+    base: str = Field("", max_length=files.TEXT_LIMIT)
+    version: str = ""
+
+
+@app.post("/api/files/save")
+def post_file(body: SaveBody) -> dict:
+    return files.save(body.root, body.path, body.text, body.version)
+
+
+@app.get("/api/files/edits")
+def get_edits() -> dict:
+    return {"edits": edits.listed()}
+
+
+@app.post("/api/files/edits")
+def post_edit(body: EditBody) -> dict:
+    files.keep_edit(**body.model_dump())
+    return {"ok": True}
 
 
 class MissingBody(BaseModel):

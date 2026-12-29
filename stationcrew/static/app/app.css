@@ -345,12 +345,18 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .file:focus-visible { outline-offset: -2px; }
 .file img { display: block; max-width: 100%; margin: 16px auto; }
 .doc { padding: 16px; max-width: 792px; }
-.code { width: max-content; min-width: 100%; display: flex; padding: 8px 0; font: 13px/20px var(--mono); }
-.code pre { margin: 0; font: inherit; tab-size: 4; }
-.gut { position: sticky; left: 0; z-index: 1; min-width: 52px; padding: 0 14px 0 8px; background: var(--bg); color: var(--mute); text-align: right; user-select: none; }
-.src { position: relative; flex: 1 0 auto; padding-right: 16px; }
-.src pre { position: relative; }
-.mark { position: absolute; left: 0; right: 0; height: 20px; background: var(--mark); }
+.code { flex: 1; min-width: 0; min-height: 0; overflow: hidden; position: relative; }
+.code:has(.cm-focused)::after { content: ""; position: absolute; z-index: 300; inset: 0; border: 2px solid var(--run); pointer-events: none; }
+.bars .row { flex-wrap: wrap; }
+.bars { flex: none; }
+.bars .note { flex-wrap: wrap; padding-left: 16px; }
+.bars .note > svg { flex: none; width: 16px; height: 16px; color: var(--icon); }
+.bars .note > .grow { flex: 1 1 200px; }
+.marks { display: flex; align-items: center; gap: 6px; }
+.marks:empty { display: none; }
+.marks span:not(.sr) { display: flex; }
+.marks svg { width: 14px; height: 14px; }
+.unsaved { width: 8px; height: 8px; border-radius: 50%; background: var(--ink); }
 
 /* browser */
 .addr { flex: none; min-height: 42px; padding: 5px 6px; display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--line); }
