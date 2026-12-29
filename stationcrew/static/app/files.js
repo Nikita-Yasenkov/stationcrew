@@ -4,6 +4,8 @@ import { t, el, icon, iconButton, setText, setAttr, arrange, api, size, copy, ke
 import { fileKey, join, placeIn, tabPath } from "./paths.js";
 import { markdown } from "./markdown.js";
 import { toast } from "./toast.js";
+import { ask } from "./dialog.js";
+import { pdfView } from "./pdf-view.js";
 import { say } from "./say.js";
 import { compareView, goLine, selectedLines } from "./editor.js";
 import { docOf, readDoc, openDoc, scrollBack, closeDoc, saveDoc, discard, accept, keepMine, useTheirs, undoChange, textOf, changeText, conflictText, theirsText, fileMarks } from "./docs.js";
@@ -171,7 +173,7 @@ export function fileView(path, { onOpen, onTag }) {
   const editButton = iconButton("pencil", t("file.edit"), () => setSource(!source));
   const tagButton = iconButton("plus", t("tag.message"), () => tag());
   const main = el("div", { class: "fill" }, bars, body, code, compared), node = el("div", { class: "fill over" }, main, tree.node);
-  let root = "", folders = [], doc = null, source = false, line = 0, readAt = 0, error = "", drawn = "", drawnBars = "", comparing = null, wanted = false, told = "", place = null;
+  let root = "", folders = [], doc = null, source = false, line = 0, readAt = 0, error = "", drawn = "", drawnBars = "", comparing = null, wanted = false, told = "", place = null, pdf = null;
   tree.node.classList.add("beside");
   tree.node.hidden = true;
 
@@ -184,7 +186,7 @@ export function fileView(path, { onOpen, onTag }) {
   main.addEventListener("pointerdown", () => showTree(false));
 
   const formatted = () => isMarkdown(path) && !source;
-  const focus = () => { if (doc?.view && !code.hidden) doc.view.focus(); else if (comparing && !compared.hidden) comparing.view.focus(); else body.focus(); };
+  const focus = () => { if (pdf && !pdf.node.hidden) pdf.focus(); else if (doc?.view && !code.hidden) doc.view.focus(); else if (comparing && !compared.hidden) comparing.view.focus(); else body.focus(); };
   function setSource(on) { source = on; show(); focus(); }
   const act = (work, text) => { const back = work(doc); show(); if (text) toast(text, back); focus(); };
 
@@ -235,16 +237,32 @@ export function fileView(path, { onOpen, onTag }) {
     if (doc.theirs) bars.querySelector("button")?.focus(); else if (inBars) focus();
   }
 
+  /* ---------- documents ---------- */
+  const at = (got) => ({ root: got.inside ? root : got.root, path: got.path });
+  async function launch() {
+    const got = doc?.info;
+    if (!got?.program || (got.program === "macros" && await ask({ title: t("file.macros", { file: got.name }), body: t("file.macrosBody"), yes: t("file.openIt") }) === null)) return;
+    try { await api("files/launch", at(got)); toast(t("toast.launched")); } catch (problem) { toast(problem instanceof TypeError ? t("app.error") : problem.message); }
+  }
+  const launchButton = (small) => el("button", { type: "button", class: `tb ${small || ""}`, onclick: launch }, t("file.launch"));
+  function showPdf(got) {
+    if (!pdf) { pdf = pdfView({ label: path, extra: launchButton("small") }); main.append(pdf.node); }
+    pdf.node.hidden = false;
+    pdf.show({ url: `/api/files/pdf?${query({ ...at(got), v: got.modified })}`, key: `${got.full} ${got.modified}`, size: got.size });
+    if (place !== node.parentNode) { pdf.scrollBack(); place = node.parentNode; }
+  }
+
   /* ---------- the file ---------- */
   function show() {
     if (!doc) return;
-    const got = doc.info, text = !!doc.state, asDoc = text && formatted();
+    const got = doc.info, text = !!doc.state, asDoc = text && formatted(), isPdf = !text && !error && got?.kind === "pdf";
     if (wanted && !doc.theirs) wanted = false;
     if (comparing && (!wanted || comparing.theirs !== doc.theirs || comparing.mine !== doc.state.doc)) { comparing.view.destroy(); comparing = null; }
     if (wanted && !comparing) comparing = { theirs: doc.theirs, mine: doc.state.doc, view: compareView({ mine: textOf(doc), theirs: doc.theirs.text, name: doc.name, label: `${t("file.compare")}: ${path}`, parent: compared }) };
     compared.hidden = !comparing;
     code.hidden = !text || asDoc || !!comparing;
-    body.hidden = !!comparing || (text && !asDoc);
+    body.hidden = !!comparing || (text && !asDoc) || isPdf;
+    if (isPdf) showPdf(got); else if (pdf) pdf.node.hidden = true;
     if (!code.hidden) {
       if (!doc.view) openDoc(doc, code); else if (place !== node.parentNode) scrollBack(doc);
       place = node.parentNode;
@@ -278,7 +296,8 @@ export function fileView(path, { onOpen, onTag }) {
       if (got.full) body.dataset.dir = got.full.slice(0, got.full.length - doc.name.length);
     } else if (error) shown = [note(error)];
     else if (got?.kind === "gone") shown = [note(t("file.gone"))];
-    else if (got?.kind === "image") shown = [el("img", { alt: got.name, src: `/api/files/image?${query({ root: got.inside ? root : got.root, path: got.path, v: got.modified })}` }), note(size(got.size))];
+    else if (got?.kind === "image") shown = [el("img", { alt: got.name, src: `/api/files/image?${query({ ...at(got), v: got.modified })}` }), note(size(got.size))];
+    else if (got?.program) shown = [note(t("file.document", { size: size(got.size || 0) })), el("div", { class: "pad" }, launchButton())];
     else if (got) shown = [note(t("file.binary", { size: size(got.size || 0) }))];
     body.replaceChildren(...shown);
     body.scrollTop = kept;
@@ -296,6 +315,9 @@ export function fileView(path, { onOpen, onTag }) {
   function leave() {
     comparing?.view.destroy();
     comparing = null;
+    pdf?.end();
+    pdf?.node.remove();
+    pdf = null;
     if (doc) closeDoc(doc);
     doc = null;
   }
@@ -306,6 +328,7 @@ export function fileView(path, { onOpen, onTag }) {
       ...(tagButton.hidden ? [] : [{ icon: "plus", label: tagLabel(), run: tag }]),
       ...(doc?.state && isMarkdown(path) ? [{ icon: source ? "file" : "pencil", label: t(source ? "file.formatted" : "file.edit"), run: () => setSource(!source) }] : []),
       ...(doc?.state && (doc.dirty || doc.gone) && !doc.theirs ? [{ icon: "save", label: t("file.save"), run: save }] : []),
+      ...(doc?.info?.program && !doc.gone && !error ? [{ icon: "laptop", label: t("file.launch"), run: launch }] : []),
       ...(doc?.info?.full ? [{ icon: "copy", label: t("file.copyPath"), run: async () => toast(t(await copy(doc.info.full) ? "toast.copied" : "toast.noCopy")) }] : []),
     ],
     // Goes to a line, shown as source.

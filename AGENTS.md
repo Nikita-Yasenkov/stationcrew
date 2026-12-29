@@ -16,7 +16,7 @@ Runs a team of coding agents (Claude Code, Codex, Cursor) on the user's own comp
 
 - `/` serves the workspace in `stationcrew/static/app/`; `/old` serves the previous page, `next.html`, until it is removed; `/classic` serves `index.html`.
 - `tokens.css`, `icons.svg` and `strings.json` in `static/app/` are copies from `design/`; never edit them. New texts go in `strings-extra.json`.
-- `static/app/lib/codemirror.js` is built from `tools/codemirror/` (`npm ci && npm run build`); never edit it by hand.
+- `static/app/lib/codemirror.js` is built from `tools/codemirror/` and `static/app/lib/pdfjs/` from `tools/pdfjs/` (`npm ci && npm run build`); never edit them by hand.
 - Adding a provider? `PROVIDERS` in `stationcrew/agents.py` is only the start: also update the runtime branches there, the `CREATE` parser in `commands.py`, the branches in `mcps.py`, `skills.py` and `browser.py`, plus `RUNTIME` and the runtime pickers in `next.html`.
 
 ## Running and verifying

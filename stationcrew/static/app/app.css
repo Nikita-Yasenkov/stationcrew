@@ -304,7 +304,8 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 /* work panes */
 .work { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .grip { flex: none; position: relative; background: var(--line); touch-action: none; }
-.grip::after { content: ""; position: absolute; z-index: 5; inset: -4px; }
+.grip::after { content: ""; position: absolute; z-index: 5; inset: 0 -4px; }   /* only sideways, or the page could scroll */
+.grip.h::after { inset: -4px 0; }
 .grip:hover, .grip:focus-visible { background: var(--run); outline: 0; }
 .grip.v { width: 5px; cursor: col-resize; }
 .grip.h { height: 5px; cursor: row-resize; }
@@ -410,6 +411,28 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .file:focus-visible { outline-offset: -2px; }
 .file img { display: block; max-width: 100%; margin: 16px auto; }
 .doc { padding: 16px; max-width: 792px; }
+/* a PDF */
+.pdf { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.pdf-tools { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 5px 12px 5px 16px; border-bottom: 1px solid var(--line); }
+.pdf-tools .in { height: 28px; }
+.pdf-tools .in.num { width: 48px; text-align: center; }
+.pdf-tools .ib { font-size: 18px; }
+.pdf-tools .ib.scale { width: auto; min-width: 48px; padding: 0 4px; font-size: inherit; font-variant-numeric: tabular-nums; }
+.pdf-find { flex: 1 1 200px; }
+.pdf-find .in { flex: 1 1 100px; min-width: 0; max-width: 260px; }
+.stage { flex: 1; min-height: 0; position: relative; background: var(--chrome); }
+.pages { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; }
+.pages:focus-visible { outline-offset: -2px; }
+/* PDF.js counts the edge of a page outside of its width. */
+:where(.pdfViewer, .pdfViewer *) { box-sizing: content-box; }
+.pdf-over { position: absolute; inset: 0; overflow: auto; background: var(--bg); }
+.pdf-over form { max-width: 360px; margin: 32px auto; padding: 0 16px; }
+@media (max-width: 599.98px) {
+  .pdf-tools { padding-inline: 8px; }
+  .pdf-tools .in { height: 40px; font-size: 16px; }
+  .pdf-find .in { max-width: none; }
+  .pdf-tools > .tb { display: none; }   /* it is in the menu too */
+}
 .code { flex: 1; min-width: 0; min-height: 0; overflow: hidden; position: relative; }
 .code:has(.cm-focused)::after { content: ""; position: absolute; z-index: 300; inset: 0; border: 2px solid var(--run); pointer-events: none; }
 .bars .row { flex-wrap: wrap; }

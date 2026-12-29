@@ -13,6 +13,7 @@ from typing import Any
 
 from . import agents
 from . import edits
+from . import programs
 from . import team
 
 TEXT_LIMIT = 1_000_000
@@ -33,6 +34,7 @@ IMAGES = {
     ".ico": "image/x-icon",
     ".svg": "image/svg+xml",
 }
+PDF = "application/pdf"
 
 
 class FileError(Exception):
@@ -338,7 +340,7 @@ def open_path(root: str, path: str, seen: float = 0, exact: bool = False, group:
     if exact and not full.exists():
         return {"kind": "gone", "name": full.name, "full": str(full), "edit": edits.load(full)}
     relative = "" if full == base else full.relative_to(base).as_posix()
-    out: dict[str, Any] = {"root": str(base), "path": relative, "full": str(full), "name": full.name, "inside": base == _root(root)}
+    out: dict[str, Any] = {"root": str(base), "path": relative, "full": str(full), "name": full.name, "inside": base == _root(root), "program": programs.kind(full)}
     if full.is_dir():
         return {**out, "kind": "dir"}
     try:
@@ -348,6 +350,8 @@ def open_path(root: str, path: str, seen: float = 0, exact: bool = False, group:
             return {**out, "same": True}
         if full.suffix.lower() in IMAGES:
             return {**out, "kind": "image"}
+        if full.suffix.lower() == ".pdf":
+            return {**out, "kind": "pdf"}
         with full.open("rb") as fh:
             raw = fh.read(TEXT_LIMIT)
     except OSError as exc:
@@ -358,6 +362,20 @@ def open_path(root: str, path: str, seen: float = 0, exact: bool = False, group:
     cut = stat.st_size > TEXT_LIMIT
     out.update(kind="text", text=text.replace("\r\n", "\n"), cut=cut, version=_version(raw), locked=cut or not written)
     return {**out, "edit": edits.load(full), "by": _who(full)}
+
+
+def pdf(root: str, path: str, seen: float) -> Path:
+    """A PDF is read in parts. Parts of two versions don't fit together, so seen says which one is being read."""
+    full = _inside(_root(root), path)
+    if full.suffix.lower() != ".pdf" or not full.is_file():
+        raise FileError("That is not a PDF.")
+    if full.stat().st_mtime != seen:
+        raise FileError("This PDF has changed.")
+    return full
+
+
+def launch(root: str, path: str) -> None:
+    programs.open_file(_exact(root, path)[1])
 
 
 def image(root: str, path: str) -> tuple[Path, str]:

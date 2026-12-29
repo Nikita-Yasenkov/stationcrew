@@ -25,6 +25,7 @@ from . import files
 from . import launch
 from . import security
 from . import mcps
+from . import programs
 from . import providers
 from . import runs
 from . import skills
@@ -36,6 +37,8 @@ ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 # Windows lets other programs change this type, and browsers refuse scripts with a wrong one.
 mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")
+mimetypes.add_type("application/wasm", ".wasm")
 
 
 def page_version() -> str:
@@ -284,6 +287,7 @@ def get_agents() -> dict:
 @app.exception_handler(skills.SkillError)
 @app.exception_handler(mcps.McpError)
 @app.exception_handler(files.FileError)
+@app.exception_handler(programs.ProgramError)
 @app.exception_handler(terminals.TerminalError)
 def user_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
@@ -563,6 +567,22 @@ def get_chat_attachment(chat_id: str, name: str) -> FileResponse:
 def get_file_image(root: str, path: str) -> FileResponse:
     full, kind = files.image(root, path)
     return FileResponse(full, media_type=kind, headers=SANDBOX)
+
+
+@app.get("/api/files/pdf")
+def get_file_pdf(root: str, path: str, v: float) -> FileResponse:
+    return FileResponse(files.pdf(root, path, v), media_type=files.PDF, headers=SANDBOX)
+
+
+class LaunchBody(BaseModel):
+    root: str
+    path: str = Field(min_length=1)
+
+
+@app.post("/api/files/launch")
+def post_launch(body: LaunchBody) -> dict:
+    files.launch(body.root, body.path)
+    return {"ok": True}
 
 
 @app.get("/api/catalog")
