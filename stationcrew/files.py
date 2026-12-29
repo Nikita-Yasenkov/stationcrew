@@ -51,6 +51,11 @@ def _root(root: str) -> Path:
     return path.resolve()
 
 
+def folder(root: str) -> Path:
+    """One of the user's folders. Fails for any other."""
+    return _root(root)
+
+
 def _inside(root: Path, path: str) -> Path:
     full = (root / path).resolve()
     if not full.is_relative_to(root):

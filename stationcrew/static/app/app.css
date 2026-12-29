@@ -54,7 +54,9 @@ svg { width: 17px; height: 17px; flex: none; display: block; fill: none; stroke:
 .top { display: flex; align-items: center; gap: 8px; min-height: 46px; flex: none; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--chrome); }
 .pick { display: flex; align-items: center; gap: 8px; height: var(--h); padding: 0 8px; font-weight: 500; }
 .pick { border: 0; border-radius: 6px; background: none; }
-.pick.project { max-width: 240px; flex: none; }
+.pick { min-width: 0; }
+.pick.project { max-width: 240px; flex: 0 1 auto; min-width: 90px; }
+.top .row, .top > .ib { flex: none; }
 .pick:disabled svg:last-child { display: none; }
 .pick:hover { background: var(--hover); }
 .pick[aria-expanded=true] { background: var(--on); }
@@ -391,6 +393,15 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
   .addr .in { height: 40px; }
   .leave, .fill:has(canvas:focus) .leave { display: none; }
 }
+
+/* terminals */
+.term { flex: 1; min-height: 0; padding: 8px 4px 4px 12px; position: relative; overflow: hidden; background: var(--bg); }
+.term:focus-within::after { content: ""; position: absolute; z-index: 20; inset: 0; border: 2px solid var(--run); pointer-events: none; }
+.term .pad { position: absolute; inset: 0; background: var(--bg); }
+.screen { height: 100%; }
+.leaving { display: none; }
+.fill:has(.screen :focus) .leaving { display: block; }
+@media (max-width: 599.98px) { .fill:has(.screen :focus) .leaving { display: none; } }
 
 /* Team, Connections and Settings */
 .head { flex: none; min-height: 54px; padding: 8px 10px 8px 16px; display: flex; align-items: center; gap: 8px; }

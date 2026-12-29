@@ -6,7 +6,7 @@ import asyncio
 import mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
@@ -25,6 +25,7 @@ from . import mcps
 from . import providers
 from . import runs
 from . import skills
+from . import terminals
 from . import views
 
 ROOT = Path(__file__).resolve().parent
@@ -36,9 +37,11 @@ mimetypes.add_type("text/javascript", ".js")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.browser = browser.Browser()
+    app.state.terminals = terminals.Terminals()
     agents.backfill_timeline()
     agents.resume_loop()
     yield
+    await app.state.terminals.stop()
     await app.state.browser.stop()
 
 
@@ -212,6 +215,7 @@ def get_agents() -> dict:
 @app.exception_handler(skills.SkillError)
 @app.exception_handler(mcps.McpError)
 @app.exception_handler(files.FileError)
+@app.exception_handler(terminals.TerminalError)
 def user_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
@@ -689,6 +693,84 @@ def respawn_agent(name: str) -> dict:
         return {"agent": agents.snapshot_agent(name)}
     except agents.AgentError as exc:
         raise api_error(exc) from exc
+
+
+# --- terminals ---
+
+
+class TerminalBody(BaseModel):
+    root: str = ""
+
+
+@app.get("/api/terminals")
+async def get_terminals() -> dict:
+    return {"terminals": app.state.terminals.listed(), **terminals.about()}
+
+
+@app.post("/api/terminals")
+async def post_terminal(body: TerminalBody) -> dict:
+    return {"id": app.state.terminals.create(body.root).id}
+
+
+@app.post("/api/terminals/{terminal_id}/{action}")
+async def post_terminal_action(terminal_id: str, action: Literal["close", "keep"]) -> dict:
+    getattr(app.state.terminals, action)(terminal_id)
+    return {"ok": True}
+
+
+@app.websocket("/api/terminals/{terminal_id}")
+async def live_terminal(socket: WebSocket, terminal_id: str) -> None:
+    """A terminal in the page: its output one way, the user's keys the other."""
+    if not security.socket_allowed(socket):
+        await socket.close(1008)
+        return
+    await socket.accept()
+    try:
+        terminal = app.state.terminals.get(terminal_id)
+    except terminals.TerminalError:
+        await socket.close(4404)
+        return
+    viewer = terminals.Viewer()
+    terminal.viewers.append(viewer)
+
+    async def show() -> None:
+        while terminal_id in app.state.terminals.all:
+            viewer.wake.clear()
+            for message in terminal.take(viewer):
+                await socket.send_json(message)
+            await viewer.wake.wait()
+        await socket.close(4404)
+
+    async def listen() -> None:
+        while True:
+            data = await socket.receive_json()
+            try:
+                if "text" in data:
+                    if terminal.accepts(str(data["text"]), viewer):
+                        await asyncio.to_thread(terminal.write, str(data["text"]))
+                elif "cols" in data:
+                    terminal.size(data["cols"], data["rows"])
+                    # Started with the right size. One that ended stays that way until the user starts it.
+                    if data.get("start") or terminal.code is None:
+                        await asyncio.to_thread(terminal.start)
+                elif "seen" in data:
+                    viewer.kept_up += int(data["seen"])
+                    viewer.wake.set()
+            except terminals.TerminalError as exc:
+                await socket.send_json({"error": str(exc)})
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass  # Not something our page sends.
+
+    jobs = [asyncio.create_task(job()) for job in (show, listen)]
+    try:
+        done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+        for job in done:
+            if not isinstance(job.exception(), (WebSocketDisconnect, RuntimeError, type(None))):
+                raise job.exception()
+    finally:
+        for job in jobs:
+            job.cancel()
+        terminal.viewers.remove(viewer)
 
 
 # --- the browser ---

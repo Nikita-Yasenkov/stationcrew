@@ -6,6 +6,7 @@ import { crewView } from "./crew.js";
 import { runView } from "./run-view.js";
 import { filesView, fileView } from "./files.js";
 import { webView } from "./web.js";
+import { terminalView, terminalName, terminalsOf, loadTerminals, newTerminal, closeTerminal } from "./terminal.js";
 import { toast } from "./toast.js";
 import { ask } from "./dialog.js";
 import { docOf, readDoc, saveDoc, discard, unsaved, fileMarks } from "./docs.js";
@@ -16,6 +17,7 @@ function infoOf(tab) {
   const rest = restOf(tab), chat = t("app.thisChat");
   if (kindOf(tab) === "run") return { icon: "scroll-text", label: agentName(rest), scope: chat };
   if (kindOf(tab) === "file") return { icon: rest ? "file-code" : "files", label: rest ? leaf(rest) : t("top.files"), title: rest, scope: t("app.project") };
+  if (kindOf(tab) === "term") return { icon: "terminal", label: terminalName(rest), scope: t("app.project") };
   return kindOf(tab) === "web" ? { icon: "globe", label: t("top.browser"), scope: chat } : { icon: "activity", label: t("top.crew"), scope: chat };
 }
 const FIRST = { crew: "crew", web: "web", file: "file:" };   // what a tool button opens
@@ -54,7 +56,7 @@ export function grip({ vertical, label, key, normal, limits, apply }) {
 }
 
 export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
-  let id = "", layout = { wide: false, panes: [] }, context = null, views = new Map();
+  let id = "", project = "", layout = { wide: false, panes: [] }, context = null, views = new Map();
   const away = new Map();   // the tabs a tool button put away, for each chat and tool
   const node = el("section", { class: "work", "aria-label": t("app.work") });
   const panes = [makePane(0), makePane(1)];
@@ -71,14 +73,23 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
   }
   const edit = () => structuredClone(layout);
   const placeOf = (tab) => { for (const [i, pane] of layout.panes.entries()) if (pane.tabs.includes(tab)) return [i, pane.tabs.indexOf(tab)]; return null; };
+  // Terminals open in the lower pane and everything else above, once there is both and room for it.
+  function paneFor(next, tab) {
+    const term = kindOf(tab) === "term", { panes: all } = next, one = all.length === 1 && !narrow();
+    if (!all.length) all.push({ tabs: [], on: 0 });
+    else if (one && term && all[0].tabs.some((item) => kindOf(item) !== "term")) all.push({ tabs: [], on: 0 });
+    else if (one && !term && all[0].tabs.every((item) => kindOf(item) === "term")) all.unshift({ tabs: [], on: 0 });
+    return term ? all.length - 1 : 0;
+  }
   function open(tab) {
     const next = edit(), empty = kindOf(tab) === "file" && !placeOf(tab) && placeOf("file:"), at = empty || placeOf(tab);
     if (empty) next.panes[at[0]].tabs[at[1]] = tab;   // the picked file takes the place of the tree
     if (at) next.panes[at[0]].on = at[1];
-    else { if (!next.panes.length) next.panes.push({ tabs: [], on: 0 }); next.panes[0].on = next.panes[0].tabs.push(tab) - 1; }
-    change(next, { pane: at ? at[0] : 0 });
+    const i = at ? at[0] : paneFor(next, tab);
+    if (!at) next.panes[i].on = next.panes[i].tabs.push(tab) - 1;
+    change(next, { pane: i });
   }
-  const root = () => context?.chat.project || "";
+  const root = () => project;
   // A file with unsaved text asks first. Resolves to false when it stays open.
   async function mayClose(tab) {
     const path = restOf(tab);
@@ -100,6 +111,28 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
     pane.tabs.splice(j, 1);
     if (j < pane.on || pane.on === pane.tabs.length) pane.on -= 1;
     change(next, { pane: i });
+    if (kindOf(tab) === "term") {
+      try {
+        const { name, undo } = await closeTerminal(restOf(tab));
+        toast(t("toast.term", { name }), async () => { try { await undo(); if (id === chat) showTerminal(tab); } catch (error) { toast(error.message); } });
+      } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
+    }
+  }
+  function showTerminal(tab) { open(tab); viewOf(tab).focus(); }
+  async function addTerminal() {
+    const chat = id;
+    try { const made = await newTerminal(project); if (id === chat) showTerminal(`term:${made}`); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
+  }
+  // The project's terminals, or a first one.
+  async function bringTerminals() {
+    const chat = id, here = () => layout.panes.flatMap((pane) => pane.tabs).filter((tab) => kindOf(tab) === "term");
+    const last = here().at(-1) || away.get(`${id} term`)?.on;
+    await loadTerminals();
+    if (id !== chat) return;
+    const tabs = terminalsOf(project).map((item) => `term:${item}`);
+    if (!tabs.length) { await addTerminal(); return; }
+    for (const tab of tabs) if (!placeOf(tab)) open(tab);
+    showTerminal(tabs.includes(last) ? last : tabs.at(-1));
   }
   function split(i) {
     const next = edit(), pane = next.panes[i], [tab] = pane.tabs.splice(pane.on, 1);
@@ -124,14 +157,15 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
     change(next);
   }
   function bring(kind) {
+    if (kind === "term") { bringTerminals(); return; }
     const key = `${id} ${kind}`, old = away.get(key), here = layout.panes.flatMap((pane) => pane.tabs).filter((tab) => kindOf(tab) === kind);
     if (here.length || !old) { open(here.at(-1) || FIRST[kind]); return; }
     away.delete(key);
     const next = edit();
-    if (!next.panes.length) next.panes.push({ tabs: [], on: 0 });
-    next.panes[0].tabs.push(...old.tabs);
-    next.panes[0].on = next.panes[0].tabs.indexOf(old.on);
-    change(next, { pane: 0 });
+    const i = paneFor(next, old.tabs[0]);
+    next.panes[i].tabs.push(...old.tabs);
+    next.panes[i].on = next.panes[i].tabs.indexOf(old.on);
+    change(next, { pane: i });
   }
   // Leaves out tabs without showing it as a change the user made.
   function keepOnly(exists) {
@@ -162,7 +196,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
   /* drawing */
   function viewOf(tab) {
     const kind = kindOf(tab), rest = restOf(tab);
-    if (!views.has(tab)) views.set(tab, kind === "run" ? runView(rest) : kind === "web" ? webView() : kind === "file" ? (rest ? fileView(rest, { onOpen: onFile }) : filesView({ onOpen: onFile })) : crewView({ onOpen: (who) => open(`run:${who}`), onStop }));
+    if (!views.has(tab)) views.set(tab, kind === "run" ? runView(rest) : kind === "web" ? webView() : kind === "term" ? terminalView(rest, { onNew: addTerminal, onGone: loadTerminals }) : kind === "file" ? (rest ? fileView(rest, { onOpen: onFile }) : filesView({ onOpen: onFile })) : crewView({ onOpen: (who) => open(`run:${who}`), onStop }));
     return views.get(tab);
   }
   function drop(tab) { views.get(tab)?.end?.(); views.delete(tab); }
@@ -192,6 +226,8 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
     return {
       node: pane,
       focus: () => list.querySelector("[aria-selected=true]")?.focus(),
+      // Coming from another area goes straight into a terminal.
+      enter() { const pane = layout.panes[i], view = viewOf(pane.tabs[pane.on]); if (kindOf(pane.tabs[pane.on]) === "term") view.focus(); else this.focus(); },
       draw() {
         const state = layout.panes[i];
         pane.hidden = !state;
@@ -236,7 +272,8 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
     },
     toggleWide() { if (layout.panes.length) change({ ...edit(), wide: !layout.wide }, { pane: 0 }); },
     // Loads the arrangement of a chat, without the tabs of things that no longer exist.
-    use(next, exists) {
+    use(next, exists, folder) {
+      project = folder || "";
       const other = next !== id;
       if (other) { for (const tab of [...views.keys()]) drop(tab); id = next; layout = layoutOf(id); }
       keepOnly(exists);
@@ -247,6 +284,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile }) {
     // While the work side is hidden, nothing needs to keep up.
     rest() { for (const view of views.values()) view.rest?.(); },
     has: () => layout.panes.length > 0,
+    addTerminal,
     wide: () => layout.wide,
     showing: (kind) => layout.panes.some((pane) => kindOf(pane.tabs[pane.on]) === kind),
     areas: () => panes.filter((pane) => !pane.node.hidden && pane.node.offsetParent),

@@ -10,6 +10,7 @@ import { loadModels, presets } from "./models.js";
 import { crewOf } from "./crew.js";
 import { dock } from "./dock.js";
 import { loadViews, sendViews, forgetView } from "./views.js";
+import { loadTerminals, terminalsOf, watchTerminals, appKey } from "./terminal.js";
 import { workArea, grip } from "./work.js";
 import { manageArea, PAGES } from "./manage.js";
 import { ask, sheet, dialogOpen } from "./dialog.js";
@@ -24,6 +25,7 @@ const $ = (id) => document.getElementById(id), root = document.documentElement;
 const wide = matchMedia("(min-width: 1000px)");
 let chats = [], folder = null, loaded = false, floating = false;
 let bar, list, view, log, box, needs, work, manage, docked, chatSize, wantCard = "", side = "chat";   // side: what a narrow window shows
+let terminalsLoaded = false;
 let talk = null, newModels = {};   // the open chat with its events; the models picked for the next new chat
 let down, startCommand = "stationcrew", places = { folders: [], nearby: [] };
 
@@ -83,7 +85,7 @@ function place() {
   drawList();
 }
 async function openRun(who, back) { if (await manage.close()) { side = "work"; work.openRun(who, back); } }
-const TOOLS = { file: ["files", "top.files"], web: ["globe", "top.browser"], crew: ["activity", "top.crew"] };
+const TOOLS = { file: ["files", "top.files"], web: ["globe", "top.browser"], term: ["terminal", "top.terminal"], crew: ["activity", "top.crew"] };
 async function openTool(kind) {
   if (!talkReady() || !await manage.close()) return;
   side = "work";
@@ -132,7 +134,8 @@ function toChat() {
   if (wide.matches && !manage.area() && work.wide()) work.toggleWide(); else draw();
   box.focus(true);
 }
-const tabExists = (tab) => ["crew", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
+const TOOL_KEYS = { file: () => keys("E", true), term: () => keys("J") };
+const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(openChat()?.project).includes(tab.slice(5)) || !terminalsLoaded) : ["crew", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
 
 /* ---------- menus ---------- */
 let sideBefore = "chat";   // where a narrow window goes back to
@@ -152,7 +155,7 @@ function themes() {
 }
 function keyRows() {
   return [
-    ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["top.files", keys("E", true)], ["key.save", keys("S")], ["chat.stop", keys(".", true)], ["set.keys", keys("/")],
+    ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["top.files", keys("E", true)], ["top.terminal", keys("J")], ["key.save", keys("S")], ["chat.stop", keys(".", true)], ["set.keys", keys("/")],
     ["key.areas", "F6"], ["key.areasBack", MAC ? "⇧F6" : "Shift+F6"], ["chat.send", MAC ? "Return" : "Enter"], ["key.line", MAC ? "⇧Return" : "Shift+Enter"],
     ["chat.commands", "/"], ["key.menu", MAC ? t("key.more") : "Shift+F10"], ["key.close", "Esc"], ["key.leaveEditor", "Esc, Tab"], ["key.leave", MAC ? "⇧Esc" : "Shift+Esc"],
   ].map(([label, combo]) => [t(label), combo]);
@@ -170,7 +173,8 @@ function palette() {
     { icon: "message-circle-question-mark", label: t("pal.next"), keys: keys("."), run: nextNeed },
     ...(chat?.working ? [{ icon: "circle-stop", label: t("chat.stop"), keys: keys(".", true), run: () => stop(chat) }] : []),
     { icon: "panel-left", label: t("pal.list"), keys: keys("B"), run: () => foldList(!listShown()) },
-    ...(chat ? Object.entries(TOOLS).map(([kind, [name, label]]) => ({ icon: name, label: t(label), keys: kind === "file" ? keys("E", true) : "", run: () => openTool(kind) })) : []),
+    ...(chat ? Object.entries(TOOLS).map(([kind, [name, label]]) => ({ icon: name, label: t(label), keys: TOOL_KEYS[kind]?.() || "", run: () => openTool(kind) })) : []),
+    ...(chat ? [{ icon: "plus", label: t("term.new"), run: async () => { if (talkReady() && await manage.close()) { side = "work"; work.addTerminal(); } } }] : []),
     ...(chat && workShown() && !manage.area() && work.showing("file") ? [{ icon: "save", label: t("key.save"), keys: keys("S"), run: () => work.saveFile() }] : []),
     ...(chat && work.has() && wide.matches && !manage.area() ? [{ icon: "maximize-2", label: t("pal.wide"), run: () => work.toggleWide() }] : []),
     ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? leaf(item.project) : "", run: go(item.id) })),
@@ -324,7 +328,7 @@ function build() {
   const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette);
   const back = iconButton("message-square", t("top.back"), toChat, { "aria-pressed": "false" });
   const toolButtons = Object.entries(TOOLS).map(([kind, [name, label]]) => Object.assign(iconButton(name, t(label), () => toggleTool(kind), { "aria-pressed": "false" }), { kind }));
-  toolButtons[0].title += ` (${keys("E", true)})`;
+  for (const button of toolButtons) if (TOOL_KEYS[button.kind]) button.title += ` (${TOOL_KEYS[button.kind]()})`;
   const tools = el("div", { class: "row tooling", role: "group", "aria-label": t("app.tools") }, back, ...toolButtons);
   bar = { back, toolButtons, tools, chat: chatButton, fold, project: projectButton, projectName, chatName };
   $("top").append(fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, search, settings, tools);
@@ -361,7 +365,7 @@ function draw() {
   bar.chat.disabled = !chat;
   view.start.draw(!chat, where);
   const ready = talkReady();
-  if (ready && work.use(chat.id, tabExists)) dropGone(chat);
+  if (ready && work.use(chat.id, tabExists, chat.project)) dropGone(chat);
   const dockIt = isDocked();
   work.node.hidden = !workShown() || !!manage.area();
   manage.node.hidden = !workShown() || !manage.area();
@@ -470,7 +474,7 @@ async function check() {
 
 // F6 walks through the areas that are on screen.
 function moveArea(step) {
-  const areas = floating ? [] : [[$("body").querySelector(".chat"), () => box.focus(true)], ...(manage.area() ? (workShown() ? [[manage.node, manage.focus]] : []) : work.areas().map((pane) => [pane.node, pane.focus]))];
+  const areas = floating ? [] : [[$("body").querySelector(".chat"), () => box.focus(true)], ...(manage.area() ? (workShown() ? [[manage.node, manage.focus]] : []) : work.areas().map((pane) => [pane.node, () => pane.enter()]))];
   if (listShown()) areas.push([$("chats"), () => ($("chats").querySelector("[aria-current]") || list.find).focus()]);
   const now = areas.findIndex(([node]) => node.contains(document.activeElement));
   areas[now < 0 ? 0 : (now + step + areas.length) % areas.length][1]();
@@ -479,6 +483,7 @@ function moveArea(step) {
 await loadTexts();
 const edits = loadEdits();
 watchDocs(() => draw());
+watchTerminals(() => { terminalsLoaded = true; draw(); });
 // Links to a chat on the old page.
 if (/^#chat\//.test(location.hash)) history.replaceState(null, "", location.hash.replace("#", "#/"));
 build();
@@ -495,6 +500,7 @@ function followPath(e) {
 }
 addEventListener("click", followPath);
 addEventListener("keydown", (e) => {
+  if (e.target.closest?.(".screen") && !appKey(e)) return;   // the shell's own keys
   const mod = MAC ? e.metaKey : e.ctrlKey, saving = mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s";
   if (saving) e.preventDefault();   // never the browser's own window for saving the page
   if (dialogOpen()) return;
@@ -513,6 +519,10 @@ addEventListener("keydown", (e) => {
     e.preventDefault();
     closeMenu();
     ({ k: palette, ".": nextNeed, "/": showKeys })[e.key.toLowerCase()]();
+  } else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "j") {
+    e.preventDefault();
+    closeMenu(false);
+    toggleTool("term");
   } else if (e.key === "F6" && !mod && !e.altKey) {
     e.preventDefault();
     closeMenu(false);
@@ -523,6 +533,7 @@ addEventListener("keydown", (e) => {
     foldList(!listShown());
   }
 });
+await loadTerminals();
 await tick();
 box.focus();
 loadModels(draw);

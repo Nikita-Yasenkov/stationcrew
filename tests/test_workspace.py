@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -32,6 +33,7 @@ from stationcrew import providers  # noqa: E402
 from stationcrew import security  # noqa: E402
 from stationcrew import server  # noqa: E402
 from stationcrew import team as crew  # noqa: E402
+from stationcrew import terminals  # noqa: E402
 from stationcrew import views  # noqa: E402
 from tests.test_browser import has_browser  # noqa: E402
 
@@ -1211,6 +1213,68 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until(f"{self.BARS}[0]?.startsWith('This file can only be read here')")
         await self.write_here("x")
         self.assertEqual(await self.js(self.TEXT), "caf\ufffd\n")
+
+    async def test_terminals(self) -> None:
+        root = self.shop()
+        shared = server.app.state.terminals
+        # One without a prompt of its own, so that the user's settings don't matter.
+        shell = [shutil.which("powershell"), "-NoLogo", "-NoProfile"] if sys.platform == "win32" else ["/bin/sh"]
+        patch = mock.patch.object(terminals, "shell", return_value=shell)
+        patch.start()
+        self.addCleanup(patch.stop)
+        text = "[...document.querySelectorAll('.screen')].find(e => e.offsetParent)?.querySelector('.xterm-rows')?.innerText.replaceAll('\\xa0', ' ')"
+        inside = "!!document.activeElement.closest('.screen')"
+        await self.size(1440)
+        await self.open("1")
+        await self.browser.press(self.tab, "Control+Shift+E")
+        await self.row("one.txt")
+        await self.until(self.CODE)
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.browser.press(self.tab, "Control+j")
+        # It opens in the lower pane, in the project's folder, ready to type.
+        await self.until(f"{text}?.includes('my shop')" if sys.platform == "win32" else f"{text}?.trim()", 20)
+        self.assertEqual(await self.js(self.TABS), ["one.txt*", "Terminal*"])
+        self.assertTrue(await self.js(inside + " && !!document.activeElement.closest('.pane.two')"))
+        await self.type("echo he''llo; echo $((40+2))" if sys.platform != "win32" else "echo he''llo; echo $(40+2)")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{text}.includes('hello') && /^42/m.test({text})")
+        # The shell gets the keys the page uses elsewhere. F6 and the Ctrl+Shift shortcuts still work.
+        for key in ("Control+k", "Control+b", "Control+s", "Control+q", "Control+j"):
+            await self.browser.press(self.tab, key)
+        self.assertTrue(await self.js(inside + " && !document.querySelector('.pal') && document.documentElement.dataset.list === 'open'"))
+        await self.browser.press(self.tab, "F6")
+        self.assertFalse(await self.js(inside))
+        # It goes on while another chat is open, and comes back as it was.
+        await self.open("2")
+        await self.open("1")
+        await self.until(f"{text}?.includes('hello')")
+        self.assertEqual(len(shared.listed()), 1)
+        # A second one, closed and brought back.
+        await self.js("[...document.querySelectorAll('.own [aria-label=\"New terminal\"]')].find(e => e.offsetParent).click()")
+        await self.until(f"{self.TABS}.join() === 'one.txt*,Terminal,Terminal 2*' && {inside}")
+        await self.until("document.querySelectorAll('.screen').length === 2")
+        end = time.monotonic() + 10
+        while sum(item["alive"] for item in shared.listed()) != 2 and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        await self.js("[...document.querySelectorAll('[aria-label=\"Close Terminal 2\"]')][0].click()")
+        await self.until("document.querySelector('.toast')?.innerText.includes('Closed Terminal 2')")
+        self.assertEqual(len(shared.listed()), 1)
+        await self.js("document.querySelector('.toast .tb').click()")
+        await self.until(f"{self.TABS}.join() === 'one.txt*,Terminal,Terminal 2*'")
+        self.assertEqual([item["alive"] for item in shared.listed()], [True, True])
+        # When the shell ends, it can be started again.
+        await self.until(inside)
+        await self.type("exit 3")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("[...document.querySelectorAll('.foot')].some(e => e.offsetParent && e.innerText.includes('The shell ended (code 3)'))", 15)
+        await self.js("[...document.querySelectorAll('.foot button')].find(e => e.offsetParent && e.innerText === 'Start again').click()")
+        await self.until("[...document.querySelectorAll('.foot')].some(e => e.offsetParent && e.innerText.includes('You are typing'))", 15)
+        # The button puts them away and brings them back, still running.
+        shown = self.TABS.replace("[role=tab]')]", "[role=tab]')].filter(e => e.offsetParent)")
+        for tabs in (["one.txt*"], ["one.txt*", "Terminal", "Terminal 2*"]):
+            await self.js("document.querySelector('.tooling [aria-label=Terminal]').click()")
+            await self.until(f"JSON.stringify({shown}) === {json.dumps(json.dumps(tabs, separators=(',', ':')))}")
+        self.assertEqual([item["alive"] for item in shared.listed()], [True, True])
 
     async def test_using_a_live_page(self) -> None:
         class Site(BaseHTTPRequestHandler):
