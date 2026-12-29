@@ -1,24 +1,27 @@
 // The cards for things that wait for the user: an agent's question, and work that failed.
 import { t, el, icon, iconButton, setText, agentName } from "./util.js";
+import { suggest } from "./suggest.js";
+import { tagging } from "./tags.js";
 import { markdown } from "./markdown.js";
 import { silentText, signText, pageText } from "./status.js";
 import { NAMES, offerOf } from "./models.js";
 import { signInTo, waits } from "./providers.js";
 
 // onAnswer(text, question) returns true once the answer is sent.
-export function questionCard({ who, text, options = [], asked, chat, onAnswer }) {
+export function questionCard({ who, text, options = [], asked, chat, onAnswer, place }) {
   const agent = agentName(who), row = el("div", { class: "row wrap" });
   const card = el("section", { class: "card", "data-who": who, "aria-label": t("ask.title", { agent }) + (chat ? `: ${chat.title}` : "") },
     el("h3", {}, icon("message-circle-question-mark"), el("span", { class: "grow" }, t("ask.title", { agent }))),
     chat ? el("a", { class: "where", href: `#/chat/${encodeURIComponent(chat.id)}` }, chat.title) : null, markdown(text), row);
   let sending = false;
-  async function answer(value) {
+  async function answer(value, files = []) {
     if (sending || !value.trim()) return;
     sending = true;
-    for (const part of row.querySelectorAll("button, input")) part.disabled = true;
-    if (await onAnswer(value.trim(), { who, asked })) return;
+    const lock = (off) => { for (const part of row.querySelectorAll("button, input")) part.disabled = off; };
+    lock(true);
+    if (await onAnswer(value.trim(), { who, asked }, files)) return;
     sending = false;
-    for (const part of row.querySelectorAll("button, input")) part.disabled = false;
+    lock(false);
   }
   function choices(focus) {
     const write = iconButton("pencil", t("ask.write"), writing, { class: "ib box" });
@@ -28,13 +31,18 @@ export function questionCard({ who, text, options = [], asked, chat, onAnswer })
     if (focus) row.lastElementChild.focus();
   }
   function writing() {
+    let files = [];
     const field = el("input", { class: "in", type: "text", "aria-label": t("ask.box"), placeholder: t("ask.box"), autocomplete: "off" });
-    const form = el("form", { class: "row grow", onsubmit: (e) => { e.preventDefault(); answer(field.value); }, onkeydown: (e) => {
+    const tags = tagging({ field, place, get: () => files, set: (next) => { files = next; }, redraw: () => list.draw() });
+    const list = suggest({ field, label: t("tag.suggest"), sources: [tags.source], onUse() {} });
+    field.addEventListener("keydown", (e) => { if (!e.isComposing) list.key(e); });
+    const form = el("form", { class: "reply", onsubmit: async (e) => { e.preventDefault(); if (field.value.trim() && !sending && await tags.ready()) answer(field.value, files.map((file) => file.path)); }, onkeydown: (e) => {
+      if (e.defaultPrevented) return;
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
       e.stopPropagation();   // closes only the answer, not the list around it
       choices(true);
-    } }, field, el("button", { type: "submit", class: "ib go", "aria-label": t("ask.send"), title: t("ask.send") }, icon("arrow-up")), iconButton("x", t("app.cancel"), () => choices(true)));
+    } }, tags.node, el("div", { class: "row" }, field, el("button", { type: "submit", class: "ib go", "aria-label": t("ask.send"), title: t("ask.send") }, icon("arrow-up")), iconButton("x", t("app.cancel"), () => choices(true))), list.list);
     row.replaceChildren(form);
     field.focus();
   }

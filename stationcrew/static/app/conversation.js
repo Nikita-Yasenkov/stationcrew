@@ -3,6 +3,7 @@ import { t, el, icon, iconButton, setText, setAttr, arrange, clock, agentName, p
 import { markdown } from "./markdown.js";
 import { questionCard, failureCard, jobCard, silentCard, signCard, pageCard } from "./cards.js";
 import { showStatus, endOf, questions, silent, signs, pagesOf } from "./status.js";
+import { sentTags } from "./tags.js";
 import { turnsOf, worthShowing, timeBar } from "./times.js";
 
 // Turns the saved events into what is shown: messages, and one group of runs for agents that worked together.
@@ -43,6 +44,7 @@ export function itemsOf(events, chat) {
       if (run) run.end = "ok";
     }
     const item = { key: `event-${e.n}`, type: e.kind, who: e.who, text: e.text };
+    if (e.kind === "user" || e.kind === "answer") item.tags = e.files;
     if (e.kind === "ask") Object.assign(item, { question: e.question, options: e.options });
     if (e.kind === "user" && before?.kind === "ask") item.told = before.who;
     if (e.kind === "answer") item.told = e.to;
@@ -109,20 +111,20 @@ function makeRuns(actions) {
     }));
   } });
 }
-function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap, onHand, onShow }) {
+function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap, onHand, onShow, place }) {
   const who = (name) => el("span", { class: "sr" }, name + ": ");
-  if (item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })));
-  if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text);
+  if (item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })), sentTags(item.tags));
+  if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text, sentTags(item.tags));
   if (item.type === "job") return jobCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "silent") return silentCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "sign") return signCard({ ...item, onSwap, onOpen: () => onOpenRun(item.who[0]) });
   if (item.type === "page") return pageCard({ who: item.who, onHand, onShow });
   if (item.type === "note") return el("p", { class: "mute" }, item.text);
   if (item.type === "stopped") {
-    if (item.end !== "fail") return el("p", { class: "said" }, icon("circle-stop"), el("span", {}, item.text), item.resume ? el("button", { type: "button", class: "tb small", onclick: () => onAnswer(t("job.goOn")) }, t("toast.resume")) : null);
-    return failureCard({ text: item.text, onRetry: item.retry && (() => onAnswer(item.retry)), onOpen: () => onOpenRun(item.failed || "master") });
+    if (item.end !== "fail") return el("p", { class: "said" }, icon("circle-stop"), el("span", {}, item.text), item.resume ? el("button", { type: "button", class: "tb small", onclick: () => onAnswer(t("job.goOn"), {}, [], true) }, t("toast.resume")) : null);
+    return failureCard({ text: item.text, onRetry: item.retry && (() => onAnswer(item.retry, {}, [], true)), onOpen: () => onOpenRun(item.failed || "master") });
   }
-  if (item.waiting) return questionCard({ who: item.who, text: item.question || item.text, options: item.options, asked: item.asked, onAnswer });
+  if (item.waiting) return questionCard({ who: item.who, text: item.question || item.text, options: item.options, asked: item.asked, onAnswer, place });
   return el("div", { class: "ai" }, item.who === "master" ? who(agentName(item.who)) : el("b", {}, agentName(item.who)), markdown(item.text));
 }
 

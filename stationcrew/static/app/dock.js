@@ -3,7 +3,7 @@ import { t, el, icon, setText, agentName, plain } from "./util.js";
 import { questionCard } from "./cards.js";
 import { showStatus, chatStatus, questions, held, silent, silentText, signs, signText, pagesOf, pageText } from "./status.js";
 
-export function dock({ onAnswer, onOpen }) {
+export function dock({ onAnswer, onOpen, place }) {
   const status = el("span", { class: "st", role: "img" }), text = el("span", { class: "el grow" });
   const line = el("button", { type: "button", class: "last", title: t("dock.open"), onclick: onOpen }, status, text, el("span", { class: "sr" }, t("dock.open")), icon("chevron-up"));
   const node = el("div", { class: "docked", hidden: true }, line);
@@ -19,7 +19,7 @@ export function dock({ onAnswer, onOpen }) {
       const [question] = questions(chat), next = question ? `${chat.id} ${question.asked || chat.count}` : "";
       if (next !== key) {
         key = next;
-        card = next ? questionCard({ ...question, onAnswer }) : null;
+        card = next ? questionCard({ ...question, onAnswer, place }) : null;
         node.replaceChildren(card || line);
       }
       showStatus(status, chatStatus(chat));

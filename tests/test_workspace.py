@@ -33,6 +33,7 @@ from stationcrew import paths  # noqa: E402
 from stationcrew import providers  # noqa: E402
 from stationcrew import security  # noqa: E402
 from stationcrew import server  # noqa: E402
+from stationcrew import tags  # noqa: E402
 from stationcrew import team as crew  # noqa: E402
 from stationcrew import terminals  # noqa: E402
 from stationcrew import views  # noqa: E402
@@ -105,6 +106,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         use_home(self, Path(tmp.name) / "home")
         self.sent: list[tuple[str | None, str]] = []
         self.started_with: dict[str, Any] = {}
+        self.tagged: list[list[str]] = []
         self.jobs: dict[str, list[dict[str, Any]]] = {}
         self.acted: list[tuple[str, ...]] = []
         self.send_error = ""
@@ -195,13 +197,15 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             chats.update_chat(number, count=len(rows), read=len(rows), last_kind=events[-1][0], last_text=events[-1][2])
 
-    def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "") -> dict[str, Any]:
+    def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "", files: list[str] | None = None, again: bool = False) -> dict[str, Any]:
         if self.send_error:
             raise agents.AgentError(self.send_error)
         self.sent.append((number, message))
         self.started_with = {"project": project, "models": models}
+        self.tagged.append([*(files or []), *(["again"] if again else [])])
         number = number or chats.create_chat(message, project)["id"]
-        chats.append_event(number, "user", "you", message)
+        folders = agents.chat_folders(chats.get_chat(number)) if files else []
+        chats.append_event(number, "user", "you", message, **agents.shown_tags(agents.check_tags(folders, files)))
         self.working[number] = {"who": "master", "since": datetime.now(timezone.utc).isoformat(), "note": "", "queued": False, "all": [{"who": "master"}]}
         return chats.get_chat(number)
 
@@ -264,6 +268,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
     async def size(self, width: int, height: int = 800) -> None:
         await self.browser.cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, self.tab.session)
         await self.until(f"innerWidth === {width}")
+        # The page reacts to the new size only when it draws. A click before that would be undone.
+        await self.js("(() => { const page = document.body; delete page.dataset.drawn; requestAnimationFrame(() => requestAnimationFrame(() => { page.dataset.drawn = 'yes'; })); })()")
+        await self.until("document.body.dataset.drawn")
 
     async def test_chats_are_grouped_and_updated_in_place(self) -> None:
         self.assertEqual(await self.js("[...document.querySelectorAll('.grp')].map(e => e.innerText.trim())"), ["shop", "docs", "No project"])
@@ -850,6 +857,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelector('.log .card.fail button').click()")
         await self.until("!document.querySelector('.log .card.fail button')")
         self.assertEqual(self.sent, [("3", "Try again"), ("5", "Quick question")])
+        self.assertEqual(self.tagged, [["again"], ["again"]])  # what was tagged goes along
 
     async def test_news_is_said_once_and_together(self) -> None:
         await self.open("3")
@@ -996,7 +1004,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_agents_ask_while_another_works(self) -> None:
         self.agents_can()
-        def answered(number: str, alias: str, text: str, asked: int) -> None:
+        def answered(number: str, alias: str, text: str, asked: int, files: list[str]) -> None:
             if self.send_error:
                 raise agents.AgentError(self.send_error)
             self.acted.append(("answer", number, alias, text, asked))
@@ -1447,6 +1455,131 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.chats = [{**item, "project": str(web), "group": "p1"} if item["id"] == "1" else {**item, "project": str(api)} if item["id"] == "2" else item for item in self.chats]
         await self.size(1440)
         return web, api
+
+    OPTIONS = "[...document.querySelectorAll('.slash:not([hidden]) [role=option]')].map(e => [...e.querySelectorAll('b, span')].map(p => p.textContent).join(' ') + (e.getAttribute('aria-selected') === 'true' ? '*' : ''))"
+    LABELS = "[...document.querySelectorAll('.comp .ref')].map(e => e.querySelector('a').textContent + (e.classList.contains('gone') ? '!' : ''))"
+
+    async def test_drafts_from_before_tags_are_kept(self) -> None:
+        # One in this browser that never reached the server, one on the server.
+        await self.browser.navigate(self.tab, f"{self.address}static/app/strings.json")
+        await self.js("localStorage.setItem('stationcrew.drafts', JSON.stringify({ 3: 'Old draft' })); localStorage.removeItem('stationcrew.draftTags')")
+        views.save("2", draft="From the server")
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, f"{self.address}#/chat/3")
+        await self.until("document.querySelector('textarea')?.value === 'Old draft'")
+        await self.open("2")
+        self.assertEqual(await self.js("document.querySelector('textarea').value"), "From the server")
+        self.assertEqual(await self.js(self.LABELS), [])
+
+    async def test_tagging_files_with_the_keyboard(self) -> None:
+        web, api = await self.shops()
+        (web / "a big file.md").write_text("Big\n", encoding="utf-8")
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.js("document.querySelector('textarea').focus()")  # by itself only where there is a mouse
+        await self.type("Compare @sam")
+        await self.until(f"{self.OPTIONS}.length === 2")
+        self.assertEqual(await self.js(self.OPTIONS), ["same.ts web/src*", "same.ts api/src"])
+        await self.browser.press(self.tab, "ArrowDown")
+        await self.browser.press(self.tab, "Enter")
+        self.assertEqual(await self.js(f"[document.querySelector('textarea').value, document.querySelectorAll('.slash:not([hidden])').length, {self.LABELS}]"), ["Compare same.ts ", 0, ["same.tsapi/src"]])
+        # Enter right after the last letter picks the file. It must not send half a name.
+        await self.type("with @big")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.LABELS}.length === 2")
+        await self.type("and @docs-that-do-not-exist me@example.com")
+        self.assertEqual(await self.js(self.OPTIONS), [])
+        self.assertEqual(self.sent, [])
+        text = "Compare same.ts with a big file.md and @docs-that-do-not-exist me@example.com"
+        await self.wait_for(lambda: len((views.load().get("1") or {}).get("tags") or []) == 2)
+        # They stay with the draft, also in another browser.
+        await self.js("localStorage.clear()")
+        await self.reload()
+        await self.until(f"{self.LABELS}.length === 2 && document.querySelector('textarea').value === {json.dumps(text)}")
+        await self.open("2")
+        self.assertEqual(await self.js(self.LABELS), [])
+        await self.open("1")
+        await self.js("document.querySelector('textarea').focus()")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelectorAll('.me .ref').length === 2")
+        self.assertEqual((self.sent, self.tagged), ([("1", text)], [[str(api / "src" / "same.ts"), str(web / "a big file.md")]]))
+        self.assertEqual(await self.js(f"[{self.LABELS}, document.querySelector('textarea').value]"), [[], ""])
+        # In the sent message they open the file.
+        await self.js("document.querySelector('.me .ref a').focus()")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.CODE}?.innerText.includes('api code')")
+
+    async def test_a_tagged_file_that_is_gone_or_not_saved(self) -> None:
+        web, api = await self.shops()
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.js("document.querySelector('.comp .at').click()")
+        await self.until(f"{self.OPTIONS}.length > 4")
+        await self.type("main")
+        await self.until(f"{self.OPTIONS}.join() === 'main.go api*'")
+        await self.js("document.querySelector('.slash [role=option]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }))")
+        await self.type("and @api")
+        await self.until(f"{self.OPTIONS}[0] === 'api*'")
+        await self.browser.press(self.tab, "Enter")
+        self.assertEqual(await self.js(self.LABELS), ["main.goapi", "api"])
+        (api / "main.go").rename(api / "other.go")
+        patch = mock.patch.object(tags, "AGAIN", 0)  # The test is faster than anyone who adds a file and then tags it.
+        patch.start()
+        self.addCleanup(patch.stop)
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.LABELS}[0].endsWith('!') && document.querySelector('.comp .wrong').innerText.includes('Remove it')")
+        self.assertEqual(self.sent, [])
+        await self.js("document.querySelector('.comp .ref button').click()")
+        self.assertEqual(await self.js(f"[{self.LABELS}, document.activeElement.tagName, document.querySelector('.comp .wrong').innerText]"), [["api"], "TEXTAREA", ""])
+        # A file with unsaved text.
+        await self.js("document.querySelector('.comp .ref a').click()")
+        await self.row("other.go")
+        await self.until(f"{self.CODE}")
+        await self.js("[...document.querySelectorAll('.cm-content')].find(e => e.offsetParent).focus()")
+        await self.type("NEW ")
+        await self.until(f"{self.BARS}.length")
+        await self.js("document.querySelector('textarea').focus()")
+        await self.type("@other")
+        await self.until(f"{self.OPTIONS}.length === 1")
+        await self.browser.press(self.tab, "Enter")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('dialog[open]')?.innerText.includes('api/other.go')")
+        await self.browser.press(self.tab, "Escape")
+        await self.until("!document.querySelector('dialog[open]')")
+        self.assertEqual((self.sent, (api / "other.go").read_text(encoding="utf-8")), ([], "go\n"))
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('dialog[open]')")
+        await self.js("document.querySelector('dialog[open] [type=submit]').click()")
+        await self.until("document.querySelectorAll('.me .ref').length === 2")
+        self.assertEqual((api / "other.go").read_text(encoding="utf-8"), "NEW go\n")
+        self.assertEqual(self.tagged, [[str(api), str(api / "other.go")]])
+
+    async def test_tagging_in_an_answer(self) -> None:
+        web, api = await self.shops()
+        answered: list[tuple[Any, ...]] = []
+        def answer(number: str, who: str, text: str, asked: int, files: list[str]) -> None:
+            answered.append((number, who, text, files))
+            chats.append_event(number, "answer", "you", text, to=who, **agents.shown_tags(agents.check_tags(agents.chat_folders(chats.get_chat(number)), files)))
+            self.jobs[number] = []
+        patch = mock.patch.object(agents, "answer_job", side_effect=answer)
+        patch.start()
+        self.addCleanup(patch.stop)
+        n = chats.append_event("1", "ask", "tester", "Which file?", question="Which file?", options=[])["n"]
+        self.jobs["1"] = [{"who": "tester", "state": "asking", "question": "Which file?", "options": [], "asked": n, "text": "Test"}]
+        await self.reload()
+        await self.until("document.querySelector('.log .card button')")
+        await self.js("document.querySelector('.log .card button').click()")
+        await self.type("This @main")
+        await self.until(f"{self.OPTIONS}.length === 1")
+        # Escape closes the list first, and then the answer.
+        await self.browser.press(self.tab, "Escape")
+        self.assertEqual(await self.js(f"[{self.OPTIONS}.length, document.activeElement.value]"), [0, "This @main"])
+        await self.type(".")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('.card .ref a')?.textContent === 'main.goapi'")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('.said .ref')")
+        self.assertEqual(answered, [("1", "tester", "This main.go", [str(api / "main.go")])])
 
     async def reload(self) -> None:
         await self.browser.navigate(self.tab, "about:blank")

@@ -26,6 +26,7 @@ from . import mcps
 from . import providers
 from . import runs
 from . import skills
+from . import tags
 from . import terminals
 from . import views
 
@@ -88,6 +89,8 @@ class CreateAgentBody(BaseModel):
 
 class SendBody(BaseModel):
     message: str = Field(min_length=1)
+    files: list[str] = []  # Full paths the user tagged.
+    again: bool = False  # Go on with the last request, with what was tagged for it.
 
 
 class MemoryBody(BaseModel):
@@ -114,6 +117,7 @@ class AgentBody(BaseModel):
     to: str = Field("", max_length=80)
     text: str = Field("", max_length=100_000)
     asked: int = 0
+    files: list[str] = []
 
 
 class NameBody(BaseModel):
@@ -157,9 +161,16 @@ class LayoutBody(BaseModel):
     root: str | None = None  # The folder that the paths in the tabs start from.
 
 
+class TagItem(BaseModel):
+    path: str
+    name: str
+    dir: bool = False
+
+
 class ViewBody(BaseModel):
     layout: LayoutBody | None = None
     draft: str | None = None
+    tags: list[TagItem] | None = None
 
 
 class CommandsBody(BaseModel):
@@ -286,7 +297,7 @@ def get_start() -> dict:
 
 @app.post("/api/chats")
 def post_chat(body: NewChatBody) -> dict:
-    return {"chat": agents.send_chat(None, body.message, body.project, body.models, body.group)}
+    return {"chat": agents.send_chat(None, body.message, body.project, body.models, body.group, files=body.files)}
 
 
 @app.get("/api/folders")
@@ -363,7 +374,7 @@ def post_view(chat_id: str, body: ViewBody) -> dict:
 
 @app.post("/api/chats/{chat_id}/send")
 def post_chat_message(chat_id: str, body: SendBody) -> dict:
-    return {"chat": agents.send_chat(chat_id, body.message)}
+    return {"chat": agents.send_chat(chat_id, body.message, files=body.files, again=body.again)}
 
 
 @app.post("/api/chats/{chat_id}/stop")
@@ -382,7 +393,7 @@ def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", 
         agents.swap_provider(chat_id, alias, body.to)
         return {"ok": True}
     if action == "answer":
-        agents.answer_job(chat_id, alias, body.text, body.asked)
+        agents.answer_job(chat_id, alias, body.text, body.asked, body.files)
         return {"ok": True}
     {"stop": agents.stop_job, "resume": agents.resume_job, "skip": agents.skip_job, "restart": agents.restart_agent, "wait": agents.keep_waiting}[action](chat_id, alias)
     return {"ok": True}
@@ -468,6 +479,22 @@ def post_missing_files(body: MissingBody) -> dict:
 @app.get("/api/files/search")
 def get_file_search(root: str, q: str) -> dict:
     return files.search(root, q)
+
+
+@app.get("/api/tags")
+def get_tags(root: str, q: str = "", group: str = "") -> dict:
+    return {"items": tags.search(files.folders_of(root, group), q)}
+
+
+class TagsBody(BaseModel):
+    root: str
+    group: str = ""
+    paths: list[str]
+
+
+@app.post("/api/tags/missing")
+def post_missing_tags(body: TagsBody) -> dict:
+    return {"missing": tags.missing(files.folders_of(body.root, body.group), body.paths)}
 
 
 @app.get("/api/files/image")

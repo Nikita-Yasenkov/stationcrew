@@ -42,6 +42,8 @@ const several = (id) => projects.find((item) => item.id === id);
 const nameOf = (id, path) => several(id)?.name || leaf(path) || t("list.noProject");
 const groupNow = () => { const chat = openChat(), id = chat ? chat.group : group; return several(id) ? id : ""; };
 
+// Where a message looks for files to tag.
+const placeOf = (chat = openChat()) => chat ? { root: chat.project || "", group: several(chat.group) ? chat.group : "" } : { root: folder || "", group: groupNow() };
 // The folders of a chat, the main one first.
 function foldersOf(chat) {
   const all = several(chat.group)?.folders || [];
@@ -182,7 +184,7 @@ function keyRows() {
   return [
     ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["top.files", keys("E", true)], ["top.terminal", keys("J")], ["key.save", keys("S")], ["chat.stop", keys(".", true)], ["set.keys", keys("/")],
     ["key.areas", "F6"], ["key.areasBack", MAC ? "⇧F6" : "Shift+F6"], ["chat.send", MAC ? "Return" : "Enter"], ["key.line", MAC ? "⇧Return" : "Shift+Enter"],
-    ["chat.commands", "/"], ["key.menu", MAC ? t("key.more") : "Shift+F10"], ["key.close", "Esc"], ["key.leaveEditor", "Esc, Tab"], ["key.leave", MAC ? "⇧Esc" : "Shift+Esc"],
+    ["chat.commands", "/"], ["tag.add", "@"], ["key.menu", MAC ? t("key.more") : "Shift+F10"], ["key.close", "Esc"], ["key.leaveEditor", "Esc, Tab"], ["key.leave", MAC ? "⇧Esc" : "Shift+Esc"],
   ].map(([label, combo]) => [t(label), combo]);
 }
 function showKeys() {
@@ -328,12 +330,12 @@ function chatMenu(chat, button, at) {
 }
 
 /* ---------- sending ---------- */
-async function send(text) {
+async function send(text, files) {
   const chat = openChat();
   return run(async () => {
-    if (chat) await api(`chats/${chat.id}/send`, { message: text });
+    if (chat) await api(`chats/${chat.id}/send`, { message: text, files });
     else {
-      const made = (await api("chats", { message: text, project: folder, group: groupNow(), models: newModels })).chat;
+      const made = (await api("chats", { message: text, files, project: folder, group: groupNow(), models: newModels })).chat;
       newModels = {};
       if (!openId()) { await tick(true); location.hash = `#/chat/${made.id}`; }
     }
@@ -343,17 +345,18 @@ async function send(text) {
 }
 // Returns true once it is sent, from the open chat or from the list of chats that need the user.
 // question.asked is set for an agent's question. Everything else is a message to the master.
-async function answer(chat, question, text) {
+// again: the message goes on with the last request, with everything that was tagged for it.
+async function answer(chat, question, text, files = [], again = false) {
   const agent = agentName(question.who || chat.last_who), here = chat.id === openId();
   const sent = await run(async () => {
-    try { await (question.asked ? api(`chats/${chat.id}/agents/${encodeURIComponent(question.who)}/answer`, { text, asked: question.asked }) : api(`chats/${chat.id}/send`, { message: text })); } finally { await tick(true); }
+    try { await (question.asked ? api(`chats/${chat.id}/agents/${encodeURIComponent(question.who)}/answer`, { text, files, asked: question.asked }) : api(`chats/${chat.id}/send`, { message: text, files, again })); } finally { await tick(true); }
   });
   if (sent && here) { say(t("say.sent", { agent })); log.toEnd(); }
   else if (sent) toast(t("toast.answered", { agent, chat: chat.title }));
   return sent;
 }
-async function answerHere(text, question = {}) {
-  const sent = await answer(openChat(), question, text);
+async function answerHere(text, question = {}, files = [], again = false) {
+  const sent = await answer(openChat(), question, text, files, again);
   if (sent) box.focus(true);
   return sent;
 }
@@ -363,7 +366,7 @@ async function stop(chat) {
   if (!chat || !busy(chat)) return;
   const team = chat.working?.all || chat.jobs;
   // Here a message to the master is what makes the team go on.
-  const resume = async () => { if (await run(async () => { await api(`chats/${chat.id}/send`, { message: t("job.goOn") }); await tick(true); }) && chat.id === openId()) log.toEnd(); };
+  const resume = async () => { if (await run(async () => { await api(`chats/${chat.id}/send`, { message: t("job.goOn"), again: true }); await tick(true); }) && chat.id === openId()) log.toEnd(); };
   if (await run(async () => { await api(`chats/${chat.id}/stop`, {}); await tick(true); }))
     toast(team.length > 1 ? t("toast.stoppedMany", { n: team.length }) : t("toast.stopped", { agent: agentName(team[0].who) }), resume, "toast.resume");
 }
@@ -433,7 +436,7 @@ function build() {
   const projectButton = el("button", { type: "button", class: "pick project", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => menuOpen() ? closeMenu() : projectMenu() }, icon("folder"), projectName, icon("chevron-down"));
   const settings = el("span", { class: "row settings", role: "group", "aria-label": t("app.manage") }, ...manageButtons());
   const chatButton = el("button", { type: "button", class: "pick", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => chatMenu(openChat(), chatButton) }, icon("message-square"), chatName, icon("chevron-down"));
-  needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true), onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage });
+  needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true), onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, place: placeOf });
   const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette);
   const back = iconButton("message-square", t("top.back"), toChat, { "aria-pressed": "false" });
   const toolButtons = Object.entries(TOOLS).map(([kind, [name, label]]) => Object.assign(iconButton(name, t(label), () => toggleTool(kind), { "aria-pressed": "false" }), { kind }));
@@ -445,8 +448,8 @@ function build() {
   const start = startView({ onChoose: pickFolder, onProject: newProject, onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };
   down = downScreen({ onTry: () => tick(true) });
-  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage });
-  docked = dock({ onAnswer: answerHere, onOpen: toChat });
+  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, place: () => placeOf() });
+  docked = dock({ onAnswer: answerHere, onOpen: toChat, place: () => placeOf() });
   work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onAct: act, onGive: giveMenu, onQuestion: (who) => { if (isDocked() || !wide.matches) toChat(); log.focusCard(who); }, onFile: (path) => work.openFile(path) });
   manage = manageArea({ onChange: () => {
     const left = !manage.area() && manage.node.contains(document.activeElement);
@@ -458,7 +461,7 @@ function build() {
   // The work side keeps at least 500 pixels.
   chatSize = grip({ vertical: true, label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
   toastFocus(() => box.focus(true));
-  box = composer({ onSend: send, onStop: () => stop(openChat()), getModel, setModel, getTeam });
+  box = composer({ onSend: send, onStop: () => stop(openChat()), getModel, setModel, getTeam, place: () => placeOf() });
   chatPart.append(start.node, name, log.node, docked.node, box.node);
   body.append(chatPart, chatSize.node, work.node, manage.node);
   $("veil").addEventListener("click", () => foldList(false));

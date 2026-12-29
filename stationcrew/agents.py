@@ -20,6 +20,7 @@ from typing import Any, NamedTuple
 from . import chats
 from . import views
 from . import commands
+from . import tags
 from . import team
 from .paths import CONFIG_PATH, ROOT, STATE_DIR, read_file
 
@@ -1126,7 +1127,8 @@ def last_tool(name: str) -> str:
 
 
 def flatten_prompt(text: str) -> str:
-    return " ".join(text.split())
+    """The same text without line breaks. Other spaces stay, because they can be part of a file's name."""
+    return re.sub(r"\s*[\r\n]\s*", " ", text).strip()
 
 
 def skill_roots() -> list[tuple[Path, set[str]]]:
@@ -1938,7 +1940,7 @@ def parse_orchestrator_reply(text: str) -> dict[str, str] | None:
     return commands.parse_reply(text)
 
 
-def start_loop(orchestrator: str, goal: str, run: str | None = None) -> str:
+def start_loop(orchestrator: str, goal: str, run: str | None = None, files: list[dict[str, Any]] | None = None) -> str:
     with LOOP_LOCK:
         loop_id = next_loop_id()
         save_loop(
@@ -1958,6 +1960,7 @@ def start_loop(orchestrator: str, goal: str, run: str | None = None) -> str:
                 "paused_continue": None,
                 "run": run,
                 "chat": require_agent(orchestrator).get("chat"),
+                "files": files or [],  # What the user tagged. Every agent that works on this gets it.
             }
         )
     log_loop(orchestrator, f"LOOP started: {goal}")
@@ -2018,10 +2021,11 @@ def apply_pending_interrupt(loop_id: str | None = None) -> None:
         stop_loop(str(exc), current_id)
 
 
-def interrupt_loop(message: str, loop_id: str | None = None) -> None:
+def interrupt_loop(message: str, loop_id: str | None = None, files: list[dict[str, Any]] | None = None) -> None:
     message = message.strip()
     if not message:
         raise AgentError("message is empty")
+    message += tags.text(files)
     loop = next((item for item in active_loops() if loop_id is None or str(item.get("id")) == loop_id), None)
     if not loop:
         raise AgentError("handoff loop is not running")
@@ -2031,6 +2035,7 @@ def interrupt_loop(message: str, loop_id: str | None = None) -> None:
             raise AgentError("handoff loop is not running")
         queued = str(current.get("pending_user") or "").strip()
         current["pending_user"] = f"{queued}\n\n{message}" if queued else message
+        current["files"] = tags.merge(current.get("files"), files)
         save_loop(current)
         # Only a paused request has nobody at work on it. Otherwise the message is read at the next step.
         idle = not current.get("awaiting_reply") and bool(current.get("paused_continue"))
@@ -2305,11 +2310,13 @@ def shown_folder(job: dict[str, Any]) -> dict[str, str]:
 
 def start_jobs(loop_id: str, work: list[tuple[str, str, str, dict[str, str] | None]]) -> None:
     """Give each agent its task: (agent, what the chat shows, the full message, its folder in a project with several)."""
-    jobs = {name: {"task": task, "shown": shown, "folder": place, "run": new_run(), "state": "working", "result": None} for name, shown, task, place in work}
     with LOOP_LOCK:
         loop = find_loop(loop_id)
         if not loop or not loop.get("active"):
             return
+        # The master can forget to name what the user tagged, so every agent is told.
+        tagged = tags.text(loop.get("files"))
+        jobs = {name: {"task": task + tagged, "shown": shown, "folder": place, "run": new_run(), "state": "working", "result": None} for name, shown, task, place in work}
         hops = int(loop.get("hops") or 0) + len(jobs)
         # Record everyone first: a quick agent may finish before the last one has started.
         loop.update(hops=hops, waiting_on=None, run=None, jobs=jobs, awaiting_reply=True, status="running")
@@ -2659,23 +2666,26 @@ def swap_provider(chat_id: str, alias: str, provider: str) -> None:
     go_on_signed_in(set(), chat_id)
 
 
-def answer_job(chat_id: str, alias: str, text: str, asked: int) -> None:
+def answer_job(chat_id: str, alias: str, text: str, asked: int, files: list[str] | None = None) -> None:
     """The user's answer starts the agent's next turn. Asked is the question it belongs to, in case two pages answer."""
     text = text.strip()
     if not text:
         raise AgentError("message is empty")
+    tagged = check_tags(chat_folders(chats.get_chat(chat_id)), files)
     with LOOP_LOCK:
         loop, name = open_job(chat_id, alias, "asking")
         job = loop["jobs"][name]
         if job["asked"] != asked:
             raise AgentError("This question was already answered.")
         question = "\n".join([job["question"], *(f"- {option}" for option in job["options"])])
-        told, task = f"Your question:\n{question}\n\nTheir answer:\n{text}", job["task"]
+        full = text + tags.text(tagged)
+        told, task = f"Your question:\n{question}\n\nTheir answer:\n{full}", job["task"]
         job.update(state="working", run=new_run(), result=None, partial="", question="", options=[])
         # Whoever goes on with this task later must know it too.
-        job["task"] = f"{task}\n\nThe user was asked about this task:\n{question}\n\nThe user answered:\n{text}"
+        job["task"] = f"{task}\n\nThe user was asked about this task:\n{question}\n\nThe user answered:\n{full}"
+        loop["files"] = tags.merge(loop.get("files"), tagged)
         save_loop(loop)
-        chats.append_event(chat_id, "answer", "you", text, to=alias)
+        chats.append_event(chat_id, "answer", "you", text, to=alias, **shown_tags(tagged))
         chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_folder(job))
         chats.mark_read(chat_id, asked)
     begin_again(loop, name, f"The user answered your question.\n\n{told}\n\nGo on with your task:\n{task}")
@@ -2777,7 +2787,7 @@ def resume_loop() -> None:
             continue_loop(str(loop["paused_continue"]), force=True)
 
 
-def send_message(name: str, prompt: str, *, source: str = "user", run: str | None = None) -> None:
+def send_message(name: str, prompt: str, *, source: str = "user", run: str | None = None, files: list[dict[str, Any]] | None = None) -> None:
     agent = require_agent(name)
     if not prompt.strip():
         raise AgentError("message is empty")
@@ -2807,7 +2817,7 @@ def send_message(name: str, prompt: str, *, source: str = "user", run: str | Non
         state["run"] = run
         write_state(name, state)
     if source in {"user", "master"} and is_orchestrator(agent):
-        started_loop_id = start_loop(name, prompt, run)
+        started_loop_id = start_loop(name, prompt, run, files)
     try:
         worker = threading.Thread(target=guarded_turn, args=(name, prompt, run, WORKERS.get(name)), daemon=True)
         WORKERS[name] = worker
@@ -3044,18 +3054,33 @@ def set_chat_models(chat_id: str | None, wanted: dict[str, str | dict[str, str]]
 
 
 def send_chat(
-    chat_id: str | None, message: str, project: str | None = None, models: dict[str, str | dict[str, str]] | None = None, group: str = ""
+    chat_id: str | None,
+    message: str,
+    project: str | None = None,
+    models: dict[str, str | dict[str, str]] | None = None,
+    group: str = "",
+    files: list[str] | None = None,
+    again: bool = False,
 ) -> dict[str, Any]:
-    """Send to a chat, or start a new one when chat_id is None."""
+    """Send to a chat, or start a new one when chat_id is None.
+
+    files are the paths the user tagged. With again, the message goes on with the last request, and so do its tags.
+    """
     message = message.strip()
     if not message:
         raise AgentError("message is empty")
     with CHAT_LOCK:
         loop = chat_loop(chat_id) if chat_id else None
+        folders = chat_folders(chats.get_chat(chat_id)) if chat_id else []
+        tagged = check_tags(folders, files) if chat_id else []
+        if again and not loop:
+            tagged = tags.merge(tags.check(folders, request_tags(chat_id, again=True), skip_missing=True), tagged)
+        # An answer to the master goes on with the request it asked about.
+        earlier = tags.check(folders, request_tags(chat_id), skip_missing=True) if chat_id and not loop else []
         if loop:
-            chats.append_event(chat_id, "user", "you", message)
+            chats.append_event(chat_id, "user", "you", message, **shown_tags(tagged))
             try:
-                interrupt_loop(message, str(loop["id"]))
+                interrupt_loop(message, str(loop["id"]), tagged)
                 return chats.get_chat(chat_id)
             except AgentError:
                 pass  # It ended just now, so this message starts the next request.
@@ -3071,6 +3096,7 @@ def send_chat(
                 project = main_folder(group)
             folder = str(check_folder(project)) if project else default_folder()
             chosen = set_chat_models(None, models or {})
+            tagged = check_tags(chat_folders({"project": folder, "group": group}), files)
             chat = chats.create_chat(message, folder, group)
             if chosen:
                 chats.update_chat(chat["id"], models=chosen)
@@ -3080,12 +3106,41 @@ def send_chat(
                 raise AgentError("There is no master agent. Add one with the role orchestrator.")
             master = add_chat_member(chat["id"], "master", require_agent(preset)["runtime"], preset=preset)
         if not loop:
-            chats.append_event(chat["id"], "user", "you", message)
+            chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged))
         try:
-            send_message(master, message, source="master")
+            send_message(master, message + tags.text(tagged), source="master", files=tags.merge(earlier, tagged))
         except AgentError as exc:
             chats.append_event(chat["id"], "stopped", "controller", str(exc), outcome="failed")
         return chats.get_chat(chat["id"])
+
+
+def check_tags(folders: list[dict[str, Any]], paths: list[str] | None) -> list[dict[str, Any]]:
+    try:
+        return tags.check(folders, paths or [])
+    except tags.TagError as exc:
+        raise AgentError(str(exc)) from exc
+
+
+def shown_tags(tagged: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the chat's events keep about the files the user tagged."""
+    return {"files": tagged} if tagged else {}
+
+
+def request_tags(chat_id: str | None, *, again: bool = False) -> list[str]:
+    """The paths tagged for the last request, if it still goes on: the master asked something, or, with again, it was stopped."""
+    events = [item for item in chats.read_events(chat_id) if item["kind"] != "note"] if chat_id else []
+    if again:
+        while events and events[-1]["kind"] == "stopped":
+            events.pop()
+    elif not events or (events[-1]["kind"], events[-1]["who"]) != ("ask", "master"):
+        return []
+    found: list[str] = []
+    for item in reversed(events):
+        if item["kind"] in {"reply", "stopped"}:
+            break
+        if item["kind"] in {"user", "answer"}:
+            found = [file["path"] for file in item.get("files") or []] + found
+    return found
 
 
 def check_folder(path: str) -> Path:

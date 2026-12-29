@@ -134,14 +134,26 @@ def locate(root: str, path: str) -> tuple[Path, Path]:
     raise FileError(f"{path} was not found in {base.name}.")
 
 
+def _project(root: str, group: str) -> dict[str, Any] | None:
+    """The named project, if this folder is one of its own."""
+    project = agents.find_project(agents.load_config(), group)
+    return project if project and any(os.path.normcase(item["path"]) == os.path.normcase(root) for item in project["folders"]) else None
+
+
+def folders_of(root: str, group: str) -> list[dict[str, Any]]:
+    """Every folder of the project the user looks at, the main one first."""
+    _root(root)
+    return agents.chat_folders({"project": root, "group": group if _project(root, group) else ""})
+
+
 def find(root: str, path: str, group: str) -> list[tuple[Path, Path]]:
     """Like locate, but in every folder of a named project, and with all files the path could mean."""
-    main, wanted = _root(root), Path(path)
+    wanted = Path(path)
     if wanted.is_absolute() or path.replace("\\", "/").startswith("//") or team.OLD_TEAM_FOLDER in wanted.parts:
         return [locate(root, path)]
-    project = agents.find_project(agents.load_config(), group)
+    main, project = _root(root), _project(root, group)
     bases = [main]
-    if project and any(os.path.normcase(item["path"]) == os.path.normcase(root) for item in project["folders"]):
+    if project:
         bases += [found for item in project["folders"] if (found := Path(item["path"]).resolve()) != main and found.is_dir()]
     found: list[tuple[Path, Path]] = []
     tail = "/" + wanted.as_posix().strip("/").lower()
