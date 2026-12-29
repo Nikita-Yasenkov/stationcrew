@@ -13,7 +13,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import chats
 from . import commands
@@ -32,7 +32,24 @@ CHAT_LOCK = threading.Lock()
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$")
 CURSOR_MODELS: dict[str, Any] = {}
-RUNTIMES = {"claude", "codex", "cursor"}
+
+
+class Provider(NamedTuple):
+    id: str
+    name: str
+    install: str
+
+
+# In the order setup offers them.
+PROVIDERS = [
+    Provider("claude", "Claude Code", "https://code.claude.com/docs/en/setup"),
+    Provider("codex", "Codex", "https://developers.openai.com/codex/cli"),
+    Provider("cursor", "Cursor", "https://cursor.com/cli"),
+]
+RUNTIMES = {provider.id for provider in PROVIDERS}
+# Claude Code uses the nearest lower level when a model lacks one. Codex lists its own per model.
+CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+EFFORT_RE = re.compile(r"^[a-z]{1,20}$")
 MAX_LOOP_HOPS = 24
 MAX_LOOPS = 4
 # Agents one chat can run at the same time.
@@ -75,14 +92,20 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
 
 
+def sample_config() -> dict[str, Any]:
+    """The settings a new user starts with: the default team."""
+    return json.loads(Path(__file__).with_name("agents.example.json").read_text(encoding="utf-8"))
+
+
 def load_config() -> dict[str, Any]:
     if not CONFIG_PATH.exists():
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(Path(__file__).with_name("agents.example.json"), CONFIG_PATH)
+        # Any command can get here first. The mark keeps setup for the next start of the browser UI.
+        save_config({"setup": "pending", **sample_config()})
     return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 
 
 def save_config(cfg: dict[str, Any]) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(cfg, indent=2) + "\n"
     last_error: Exception | None = None
     for _ in range(8):
@@ -175,6 +198,7 @@ def agent_configs() -> dict[str, dict[str, Any]]:
             "instructions": next((entry["instructions"] for entry in chain if entry.get("instructions")), ""),
             # A model name only means something to the CLI it belongs to.
             "model": next((e["model"] for e in chain if e.get("model") and e["runtime"] == item["runtime"]), ""),
+            "effort": next((e["effort"] for e in chain if e.get("effort") and e["runtime"] == item["runtime"]), ""),
             "parallel": runs_in_parallel(role) if parallel is None else bool(parallel),
             "cwd": agent_cwd(item, project),
             "killed": bool(item.get("killed")),
@@ -351,8 +375,10 @@ def which_runtime(runtime: str) -> str:
     local_app = os.environ.get("LOCALAPPDATA")
     if runtime == "cursor" and local_app:
         extra.append(str(Path(local_app) / "cursor-agent"))
-    if runtime == "claude" and local_app:
-        extra.extend(str(path) for path in Path(local_app).glob("fnm_multishells/*"))
+    if runtime in {"claude", "codex"}:
+        # fnm only puts its Node programs on the PATH of terminals it set up. This folder is always there.
+        homes = [os.environ.get("FNM_DIR"), *(str(Path(base) / "fnm") for base in (os.environ.get("APPDATA"), local_app) if base)]
+        extra.extend(str(Path(home) / "aliases" / "default") for home in homes if home)
     search_path = os.pathsep.join(extra + [os.environ.get("PATH", "")])
     names = {
         "claude": ["claude.cmd", "claude.exe", "claude"],
@@ -487,6 +513,51 @@ def check_model(model: str | None) -> str:
     return model
 
 
+def check_effort(runtime: str, effort: str | None) -> str:
+    effort = (effort or "").strip()
+    if not effort:
+        return ""
+    if runtime == "cursor":
+        raise AgentError("Cursor has no separate effort setting. Choose a model with the effort in its name.")
+    if not EFFORT_RE.match(effort) or (runtime == "claude" and effort not in CLAUDE_EFFORTS):
+        raise AgentError(f"not a valid effort: {effort}")
+    return effort
+
+
+def codex_models() -> list[dict[str, Any]]:
+    """The models Codex offers, from the list it keeps itself."""
+    try:
+        cache = json.loads((Path.home() / ".codex" / "models_cache.json").read_text(encoding="utf-8"))
+        return [
+            {
+                "id": item["slug"],
+                "label": item.get("display_name") or item["slug"],
+                "efforts": [level["effort"] for level in item.get("supported_reasoning_levels") or []],
+                "effort": item.get("default_reasoning_level") or "",
+            }
+            for item in cache["models"]
+            if item.get("visibility") == "list"
+        ]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def default_effort(runtime: str, model: str) -> str:
+    """What to say to a resumed session that should go back to the default. Only Codex sessions keep an effort."""
+    if runtime != "codex":
+        return ""
+    try:
+        config = (Path.home() / ".codex" / "config.toml").read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        config = ""
+    top = re.split(r"^\s*\[", config, maxsplit=1, flags=re.MULTILINE)[0]
+    own = re.search(r"^\s*model_reasoning_effort\s*=\s*[\"']([a-z]+)[\"']", top, re.MULTILINE)
+    if own:
+        return own[1]
+    models = codex_models()
+    return next((item["effort"] for item in models if item["id"] == model), models[0]["effort"] if models else "")
+
+
 def default_model(runtime: str) -> str:
     """What the CLI uses when no model is given, as far as its settings say."""
     if runtime == "claude":
@@ -500,20 +571,16 @@ def default_model(runtime: str) -> str:
 
 def list_models(runtime: str) -> dict[str, Any]:
     """Models to offer for a runtime. Codex and Cursor report their own."""
-    models: list[dict[str, str]] = []
+    models: list[dict[str, Any]] = []
+    efforts: list[str] = []  # For the default model and names typed by hand.
     if runtime == "claude":
+        efforts = CLAUDE_EFFORTS
         # Aliases: each one follows the newest version.
         models = [{"id": name, "label": name.capitalize()} for name in ("opus", "sonnet", "haiku", "fable")]
     elif runtime == "codex":
-        try:
-            cache = json.loads((Path.home() / ".codex" / "models_cache.json").read_text(encoding="utf-8"))
-            models = [
-                {"id": item["slug"], "label": item.get("display_name") or item["slug"]}
-                for item in cache["models"]
-                if item.get("visibility") == "list"
-            ]
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+        models = codex_models()
+        if models:
+            efforts = [level for level in models[0]["efforts"] if all(level in item["efforts"] for item in models)]
     elif runtime == "cursor":
         saved = CURSOR_MODELS.get("models")
         if not saved or time.monotonic() - CURSOR_MODELS["at"] > 3600:
@@ -540,22 +607,29 @@ def list_models(runtime: str) -> dict[str, Any]:
                 CURSOR_MODELS.update(models=saved, at=time.monotonic())
         models = saved
     else:
-        raise AgentError("runtime must be claude, codex, or cursor")
+        raise AgentError("provider must be claude, codex, or cursor")
     try:
         which_runtime(runtime)
         available = True
     except AgentError:
         available = False
-    return {"models": models, "default": default_model(runtime), "available": available}
+    return {"models": models, "default": default_model(runtime), "available": available, "efforts": efforts}
 
 
 def with_model(agent: dict[str, Any]) -> dict[str, Any]:
-    """The agent as its next turn runs: a chat's own app and model win over the agent's usual ones."""
+    """The agent as its next turn runs: a chat's own provider and model win over the agent's usual ones."""
     if agent.get("chat"):
         choice = (chats.get_chat(agent["chat"]).get("models") or {}).get(agent["copy_of"] or agent["alias"])
         if choice:
-            return {**agent, "runtime": choice["runtime"], "model": choice["model"]}
-    return {**agent, "model": agent.get("model") or ""}
+            # What the chat leaves open follows the agent's usual settings, which only fit its own provider.
+            usual = agent if choice["runtime"] == agent["runtime"] else {}
+            return {
+                **agent,
+                "runtime": choice["runtime"],
+                "model": choice["model"] or usual.get("model") or "",
+                "effort": choice.get("effort") or usual.get("effort") or "",
+            }
+    return {**agent, "model": agent.get("model") or "", "effort": agent.get("effort") or ""}
 
 
 def model_for(agent: dict[str, Any]) -> str:
@@ -563,11 +637,11 @@ def model_for(agent: dict[str, Any]) -> str:
 
 
 def session_for(agent: dict[str, Any], state: dict[str, Any], runtime: str) -> tuple[str | None, bool]:
-    """The session to resume, and whether the agent has to catch up because it moved to another app."""
+    """The session to resume, and whether the agent has to catch up because it moved to another provider."""
     session_id = state.get("session_id")
     if not session_id:
         return None, bool(state.get("switched"))
-    # Sessions saved before chats could choose an app belong to the agent's own one.
+    # Sessions saved before chats could choose a provider belong to the agent's own one.
     if (state.get("session_runtime") or agent["runtime"]) != runtime:
         return None, True
     return session_id, False
@@ -585,7 +659,7 @@ def build_command(agent: dict[str, Any], prompt: str, session_id: str | None) ->
     runtime = agent["runtime"]
     binary = which_runtime(runtime)
     cwd = str(agent["cwd"])
-    model = agent.get("model")
+    model, effort = agent.get("model"), agent.get("effort")
     mcp_args = [*mcps.launch_args(runtime), *browser.launch_args(agent)]
     if runtime == "claude":
         cmd = [
@@ -599,6 +673,8 @@ def build_command(agent: dict[str, Any], prompt: str, session_id: str | None) ->
         ]
         if model:
             cmd.extend(["--model", model])
+        if effort:
+            cmd.extend(["--effort", effort])
         if session_id:
             cmd.extend(["--resume", session_id])
         cmd.append("-p")
@@ -618,6 +694,8 @@ def build_command(agent: dict[str, Any], prompt: str, session_id: str | None) ->
         ]
         if model:
             cmd.extend(["--model", model])
+        if effort:
+            cmd.extend(["-c", f"model_reasoning_effort={effort}"])
         if session_id:
             cmd.extend(["resume", session_id, prompt])
         else:
@@ -738,7 +816,10 @@ def run_turn(name: str, prompt: str) -> None:
     if not model and session_id and state.get("model"):
         # A resumed session keeps its last model, so going back to the default must be said.
         model = default_model(agent["runtime"])
-    agent = {**agent, "model": model}
+    effort = agent["effort"]
+    if not effort and session_id and state.get("effort"):
+        effort = default_effort(agent["runtime"], model)
+    agent = {**agent, "model": model, "effort": effort}
     wrapped = role_prompt(agent, prompt)
     # claude.cmd goes through cmd.exe, which cuts off at 8191 characters, so Claude reads stdin.
     piped = wrapped if agent["runtime"] == "claude" else None
@@ -779,6 +860,7 @@ def run_turn(name: str, prompt: str) -> None:
         state["session_runtime"] = agent["runtime"]
         state["switched"] = switched
         state["model"] = model or None
+        state["effort"] = effort or None
         state["last_message"] = prompt
         state["last_error"] = None
         # Otherwise a failed turn would be read as a repeat of the previous reply.
@@ -962,6 +1044,16 @@ def find_orchestrator() -> str | None:
     return None
 
 
+def default_provider(master: dict[str, Any] | None = None) -> str:
+    """The provider for agents created without one: the user's default, or else the master's."""
+    chosen = load_config().get("default_provider")
+    if chosen in RUNTIMES:
+        return chosen
+    if master is None and (name := find_orchestrator()):
+        master = require_agent(name)
+    return with_model(master)["runtime"] if master else PROVIDERS[0].id
+
+
 def agent_is_busy(name: str) -> bool:
     state = refresh_liveness(name, read_state(name))
     return state.get("status") == "busy"
@@ -1001,6 +1093,7 @@ def spawn_clone(source_name: str) -> str:
             source.get("role") or "assistant",
             source.get("instructions") or "",
             model=source.get("model") or "",
+            effort=source.get("effort") or "",
         )
         log_loop(source_name, f"SPAWN {candidate} from {source_name}")
         return candidate
@@ -1084,7 +1177,7 @@ def execute_command(parsed: dict[str, str], *, source: str = "loop") -> str:
     if kind == "create":
         if not agent:
             raise AgentError(f"{command} needs an agent name")
-        runtime = (parsed.get("runtime") or "claude").strip().lower() or "claude"
+        runtime = (parsed.get("runtime") or "").strip().lower() or default_provider()
         role = (parsed.get("role") or agent).strip() or agent
         instructions = (parsed.get("instructions") or text).strip()
         try:
@@ -1236,6 +1329,12 @@ def roster_text(chat_id: str | None = None) -> str:
     return ", ".join(names) if names else "none"
 
 
+def live_with_role(roster: dict[str, dict[str, Any]], role: str) -> str | None:
+    """The agent with this name, or else the first whose role mentions it."""
+    live = {alias: agent for alias, agent in roster.items() if not agent.get("killed")}
+    return role if role in live else next((alias for alias, agent in live.items() if role in agent["role"].lower()), None)
+
+
 def role_prompt(agent: dict[str, Any], prompt: str) -> str:
     instructions = flatten_prompt(agent.get("instructions") or "")
     extra = f" Role instructions: {instructions}" if instructions else ""
@@ -1246,8 +1345,10 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
         skill_text = f" Available skills: {names}. Use a skill when the task matches it."
     protocol = ""
     if is_orchestrator(agent):
+        roster = chat_roster(agent["chat"]) if agent.get("chat") else team_agents()
         protocol = (
-            f" Live agents: {roster_text(agent.get('chat'))}. {commands.protocol_text()} "
+            f" Live agents: {roster_text(agent.get('chat'))}. "
+            f"{commands.protocol_text(live_with_role(roster, 'tester'), live_with_role(roster, 'implementer'))} "
             "If a needed role is missing, CREATE that agent first. "
             "If a needed agent is busy, still hand off to that role; the controller will spawn another agent."
         )
@@ -1282,7 +1383,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
             )
     if agent.get("chat") and agent.get("switched"):
         protocol += (
-            " You were moved to another app during this chat, so you do not remember it. "
+            " You were moved to another provider during this chat, so you do not remember it. "
             f"Read its history first: {chats._events_path(agent['chat'])}."
         )
     if agent.get("chat"):
@@ -2138,11 +2239,12 @@ def run_chat_command(chat_id: str, parsed: dict[str, str]) -> str:
         team.write_memory(text, project)
         result = "Team memory saved."
     elif kind == "create":
-        runtime = (parsed.get("runtime") or "claude").lower()
+        master = next((agent for agent in chat_members(chat_id).values() if is_orchestrator(agent)), None)
+        runtime = (parsed.get("runtime") or default_provider(master)).lower()
         if alias in chat_roster(chat_id):
             return f"{alias} is already available. Hand off to it."
         if not NAME_RE.match(alias) or runtime not in RUNTIMES:
-            return "CREATE needs a simple lower-case name and RUNTIME: claude, codex or cursor."
+            return "CREATE needs a simple lower-case name. RUNTIME: is optional and can be claude, codex or cursor."
         role = parsed.get("role") or alias
         if role.strip().lower() == "orchestrator" or alias == "orchestrator":
             return "A chat has one master. Create a different role."
@@ -2199,9 +2301,9 @@ def chat_loop(chat_id: str) -> dict[str, Any] | None:
 
 
 def set_chat_models(chat_id: str | None, wanted: dict[str, str | dict[str, str]]) -> dict[str, dict[str, str]]:
-    """Choose models for one chat, as a name or as {runtime, model} to use another app.
+    """Choose models for one chat, as a name or as {runtime, model, effort} to use another provider.
 
-    An empty model means the app's default, or the agent's usual model if it is the agent's own app.
+    An empty model or effort means the provider's default, or the agent's usual one if it is the agent's own provider.
     """
     known = chat_roster(chat_id) if chat_id else {item["name"]: item for item in presets() if not is_orchestrator(item)}
     master = find_orchestrator()
@@ -2216,12 +2318,13 @@ def set_chat_models(chat_id: str | None, wanted: dict[str, str | dict[str, str]]
         choice = choice if isinstance(choice, dict) else {"model": choice}
         runtime, model = choice.get("runtime") or usual, check_model(choice.get("model"))
         if runtime not in RUNTIMES:
-            raise AgentError("runtime must be claude, codex, or cursor")
+            raise AgentError("provider must be claude, codex, or cursor")
+        effort = check_effort(runtime, choice.get("effort"))
         if runtime != usual:
             which_runtime(runtime)
         models.pop(alias, None)
-        if model or runtime != usual:
-            models[alias] = {"runtime": runtime, "model": model}
+        if model or effort or runtime != usual:
+            models[alias] = {"runtime": runtime, "model": model, **({"effort": effort} if effort else {})}
     if chat_id:
         chats.update_chat(chat_id, models=models)
     return models
@@ -2407,7 +2510,7 @@ def list_chats() -> list[dict[str, Any]]:
 def chat_detail(chat_id: str) -> dict[str, Any]:
     chat = chat_status(chats.get_chat(chat_id), active_loops())
     members = [
-        {"alias": item["alias"], "role": item["role"], "runtime": item["runtime"], "model": item["model"], "copy_of": item["copy_of"]}
+        {"alias": item["alias"], "role": item["role"], "runtime": item["runtime"], "model": item["model"], "effort": item["effort"], "copy_of": item["copy_of"]}
         for item in chat_members(chat_id).values()
     ]
     return {"chat": chat, "events": chats.read_events(chat_id), "members": members}
@@ -2415,19 +2518,21 @@ def chat_detail(chat_id: str) -> dict[str, Any]:
 
 def preset_view(agent: dict[str, Any]) -> dict[str, Any]:
     return {
-        **{key: agent[key] for key in ("name", "runtime", "role", "instructions", "model", "parallel")},
+        **{key: agent[key] for key in ("name", "runtime", "role", "instructions", "model", "effort", "parallel")},
         "master": agent["name"] == find_orchestrator(),
     }
 
 
 def save_preset(
-    name: str, runtime: str, role: str, instructions: str, model: str | None = None, parallel: bool | None = None
+    name: str, runtime: str, role: str, instructions: str, model: str | None = None, parallel: bool | None = None, effort: str | None = None
 ) -> dict[str, Any]:
-    """model=None keeps the current model, unless it belongs to another runtime."""
+    """None keeps the current model or effort, unless it belongs to another runtime."""
     if model is not None:
         model = check_model(model)
     if runtime not in RUNTIMES:
-        raise AgentError("runtime must be claude, codex, or cursor")
+        raise AgentError("provider must be claude, codex, or cursor")
+    if effort is not None:
+        effort = check_effort(runtime, effort)
     if not role.strip():
         raise AgentError("role is required")
     if name not in team_agents():
@@ -2444,6 +2549,8 @@ def save_preset(
         item.update(runtime=runtime, role=role.strip(), instructions=instructions.strip())
         if model is not None or changed:
             item["model"] = model or ""
+        if effort is not None or changed:
+            item["effort"] = effort or ""
         if parallel is not None:
             item["parallel"] = parallel
         save_config(cfg)
@@ -2692,6 +2799,7 @@ def create_agent(
     instructions: str = "",
     *,
     model: str = "",
+    effort: str = "",
     parallel: bool | None = None,
     start: bool = True,
 ) -> dict[str, Any]:
@@ -2702,10 +2810,10 @@ def create_agent(
     if not NAME_RE.match(name):
         raise AgentError("name must start with a letter and use only a-z, 0-9, _ or -")
     if runtime not in RUNTIMES:
-        raise AgentError("runtime must be claude, codex, or cursor")
+        raise AgentError("provider must be claude, codex, or cursor")
     if not role:
         raise AgentError("role is required")
-    model = check_model(model)
+    model, effort = check_model(model), check_effort(runtime, effort)
     which_runtime(runtime)
     with CONFIG_LOCK:
         cfg = load_config()
@@ -2717,6 +2825,7 @@ def create_agent(
             existing["role"] = role
             existing["instructions"] = instructions
             existing["model"] = model
+            existing["effort"] = effort
             existing["parallel"] = parallel
             existing["killed"] = False
             save_config(cfg)
@@ -2728,6 +2837,7 @@ def create_agent(
                     "role": role,
                     "instructions": instructions,
                     "model": model,
+                    "effort": effort,
                     "parallel": parallel,
                     "cwd": f"workspace/{name}",
                 }

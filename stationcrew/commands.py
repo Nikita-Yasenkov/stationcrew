@@ -76,7 +76,10 @@ DEFAULT_COMMANDS: list[dict[str, Any]] = [
         "name": "CREATE",
         "action": "create",
         "usage": "CREATE <agent>",
-        "help": "Create and start a new agent. Put RUNTIME:, ROLE:, and INSTRUCTIONS: on the next lines.",
+        "help": (
+            "Create and start a new agent. Put ROLE: and INSTRUCTIONS: on the next lines. "
+            "RUNTIME: claude, codex or cursor is optional; without it, the agent uses the default provider."
+        ),
         "enabled": True,
     },
     {
@@ -129,6 +132,8 @@ DEFAULT_COMMANDS: list[dict[str, Any]] = [
         "enabled": True,
     },
 ]
+# Saved commands include the help text. This older default asked for a RUNTIME: line every time.
+OLD_CREATE_HELP = "Create and start a new agent. Put RUNTIME:, ROLE:, and INSTRUCTIONS: on the next lines."
 
 
 class CommandError(Exception):
@@ -171,6 +176,9 @@ def load_commands() -> list[dict[str, Any]]:
     if not raw:
         return [dict(item) for item in DEFAULT_COMMANDS]
     commands = [normalize_command(item) for item in raw]
+    for item in commands:
+        if item["help"] == OLD_CREATE_HELP:
+            item["help"] = next(default["help"] for default in DEFAULT_COMMANDS if default["name"] == "CREATE")
     names = [item["name"] for item in commands]
     if len(names) != len(set(names)):
         raise CommandError("command names must be unique")
@@ -237,7 +245,8 @@ def command_names() -> str:
     return ", ".join(names) if names else "none"
 
 
-def protocol_text() -> str:
+def protocol_text(tester: str | None = None, implementer: str | None = None) -> str:
+    """How the master gives commands. The bug cycle is explained only if two different agents can take part."""
     lines = [
         "Controller commands: reply with exactly one enabled command.",
         "The controller executes the command. You do not kill or start processes yourself.",
@@ -248,8 +257,9 @@ def protocol_text() -> str:
     lines.append("Hand off only to live agent names. If the needed role is missing, CREATE that agent first.")
     lines.append("You can edit your own capabilities: COMMANDS lists them, SETCOMMAND adds or changes a command, UPDATE changes an agent role or instructions, MEMORY reads or writes team memory.")
     lines.append("After a child RESULT arrives, choose the next command.")
-    lines.append("If tester reports STATUS: fix_requested, hand off implementer.")
-    lines.append("If implementer reports STATUS: fix_done, hand off tester to retest.")
+    if tester and implementer and tester != implementer:
+        lines.append(f"If {tester} reports STATUS: fix_requested, hand off {implementer}.")
+        lines.append(f"If {implementer} reports STATUS: fix_done, hand off {tester} to retest.")
     return " ".join(lines)
 
 

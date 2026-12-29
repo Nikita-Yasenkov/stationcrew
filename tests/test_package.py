@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import stationcrew  # noqa: E402
-from stationcrew import agents, cli, paths, upgrade  # noqa: E402
+from stationcrew import agents, cli, paths, setup_flow, upgrade  # noqa: E402
 
 
 class PackageTests(unittest.TestCase):
@@ -83,15 +83,19 @@ class PackageTests(unittest.TestCase):
 
     def test_first_run_uses_the_current_folder_but_never_the_home_folder(self) -> None:
         self.addCleanup(os.chdir, os.getcwd())
+        for name, value in (("find_providers", ["claude"]), ("interactive", False)):
+            patch = mock.patch.object(setup_flow, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
         for folder, project in ((self.work, str(self.work)), (self.work.parent, None)):
             (self.home / "agents.json").unlink(missing_ok=True)
             os.chdir(folder)
             with mock.patch.object(Path, "home", return_value=self.work.parent):
-                cli.first_project()
+                setup_flow.first_run(cli.first_project())
             self.assertEqual(self.settings().get("project"), project)
             self.assertIn("orchestrator", [item["name"] for item in self.settings()["agents"]])
         os.chdir(self.work)
-        cli.first_project()
+        setup_flow.first_run(cli.first_project())
         self.assertIsNone(self.settings().get("project"))
 
 
@@ -100,7 +104,7 @@ class PortTests(unittest.TestCase):
         with socket.socket() as busy:
             busy.bind(("127.0.0.1", 0))
             busy.listen()
-            with mock.patch.object(cli, "first_project") as started, self.assertRaisesRegex(SystemExit, "in use"):
+            with mock.patch.object(setup_flow, "first_run") as started, self.assertRaisesRegex(SystemExit, "in use"):
                 cli.serve(["--port", str(busy.getsockname()[1])])
         started.assert_not_called()
 

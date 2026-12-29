@@ -246,6 +246,7 @@ body.files.wide main { visibility: hidden; }
 .where span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .where::after { content: ""; flex: none; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); }
 .folders { position: absolute; inset: auto auto calc(100% + 6px) 0; width: min(460px, 100%); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 4px; box-shadow: 0 8px 24px #0002; z-index: 4; }
+#models { width: min(680px, 100%); }
 .folders .field { margin: 4px; width: calc(100% - 8px); }
 .folders h2 { font-size: 13px; font-weight: 600; color: var(--soft); padding: 10px 10px 2px; }
 .folders #folderRows { max-height: 300px; overflow: auto; }
@@ -255,7 +256,7 @@ body.files.wide main { visibility: hidden; }
 .folders .pickf span { display: block; font-size: 13px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folders .pin { flex: none; padding: 7px 10px; font-size: 13px; color: var(--soft); }
 .folders .pin:hover { color: var(--ink); text-decoration: underline; }
-.mrow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr); align-items: center; gap: 8px; padding: 3px 10px; }
+.mrow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1fr); align-items: center; gap: 8px; padding: 3px 10px; }
 .mrow b { overflow-wrap: anywhere; }
 .folders .mrow .field { margin: 0; width: 100%; padding: 6px 8px; }
 #modelRows { max-height: 340px; overflow: auto; padding-bottom: 6px; }
@@ -290,6 +291,8 @@ dialog h2 { font-size: 19px; }
   .view.split .panel { border: 0; padding: 16px 14px 24px; }
   .view.split.picked .slist, .view.split:not(.picked) .panel { display: none; }
   .panel .back { display: inline-block; }
+  .mrow { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding: 8px 10px; }
+  .mrow b { grid-column: 1 / -1; }
   .chathead { padding: 8px 14px; flex-wrap: wrap; }
   .send { padding: 0 14px 14px; }
   .send textarea, .field { font-size: 16px; }
@@ -326,7 +329,7 @@ dialog h2 { font-size: 19px; }
   <form class="send" id="send"><div class="box">
     <div class="slash" id="slash" hidden></div>
     <div class="folders" id="folders" role="group" aria-label="Folders" hidden><input class="field" type="search" id="folderFilter" placeholder="Find a folder" aria-label="Find a folder" /><div id="folderRows"></div><button type="button" class="other" data-do="otherFolder">Other folder…</button></div>
-    <div class="folders" id="models" role="group" aria-label="Models for this chat" hidden><p class="small soft" style="padding:8px 10px 6px">For this chat only. An agent that changes app starts a new session and rereads this chat first. Set usual models on the Agents page.</p><div id="modelRows"></div></div>
+    <div class="folders" id="models" role="group" aria-label="Models for this chat" hidden><p class="small soft" style="padding:8px 10px 6px">For this chat only. An agent that changes provider starts a new session and rereads this chat first. Set usual models on the Agents page.</p><div id="modelRows"></div></div>
     <textarea id="msg" rows="1" aria-label="Message"></textarea>
     <div class="under"><button class="where" type="button" id="where" aria-expanded="false" aria-controls="folders"><span id="whereName"></span></button><button class="where" type="button" id="which" aria-expanded="false" aria-controls="models" title="Change models for this chat" hidden><span id="whichName"></span></button><span class="hint" id="hint"></span><button class="btn bad" type="button" id="stop" hidden>Stop</button><button class="btn main" id="sendBtn">Send</button></div>
   </div></form>
@@ -353,7 +356,7 @@ dialog h2 { font-size: 19px; }
   <h2 id="addTitle">Add agent</h2>
   <div class="two"><label>Name<input class="field" name="name" id="addName" required maxlength="24" pattern="[A-Za-z][A-Za-z0-9_\-]*" placeholder="designer" /></label>
   <label>Runs on<select class="field" name="runtime" id="addRuntime"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="cursor">Cursor</option></select></label></div>
-  <label id="addModelBox" hidden>Model<span id="addModel"></span></label>
+  <div class="two"><label id="addModelBox" hidden>Model<span id="addModel"></span></label><label data-effortbox id="addEffort" hidden></label></div>
   <label>Role<input class="field" name="role" id="addRole" required maxlength="80" placeholder="UI designer" /></label>
   <label class="check"><input type="checkbox" name="parallel" /><div>Can run in parallel <span>Lets the master run this agent at the same time as others, or several copies of it. Leave it off for agents that edit project files, because they share one folder.</span></div></label>
   <label>Instructions<textarea class="field" name="instructions" id="addInstructions" rows="6" placeholder="What it should do, what it shouldn't, and what to report back."></textarea></label>
@@ -375,7 +378,7 @@ dialog h2 { font-size: 19px; }
   <label><span id="mcpFieldsName"></span><textarea class="field" name="fields" rows="3" spellcheck="false" autocomplete="off"></textarea></label>
   <fieldset style="border:0;padding:0;margin:0"><legend>Add to</legend><div class="row" style="gap:16px">
     <label class="check"><input type="checkbox" name="runtimes" value="claude" checked /><div>Claude Code</div></label><label class="check"><input type="checkbox" name="runtimes" value="codex" /><div>Codex</div></label><label class="check"><input type="checkbox" name="runtimes" value="cursor" /><div>Cursor</div></label></div></fieldset>
-  <p class="small soft">It's saved in each app's own settings, keys included, so you can use it there too. Only add servers you trust.</p>
+  <p class="small soft">It's saved in each provider's own settings, keys included, so you can use it there too. Only add servers you trust.</p>
   <div id="mcpError" role="alert" style="color:var(--bad)"></div>
   <div class="row" style="justify-content:flex-end"><button class="btn" type="button" data-close>Cancel</button><button class="btn main" id="mcpAddBtn">Add server</button></div>
 </form></dialog>
@@ -715,8 +718,23 @@ function modelField(runtime, value, none, attrs) {
   const all = value && !known.some((m) => m.id === value) ? [...known, { id: value, label: value }] : known;
   return `<select class="field" ${attrs} data-models><option value="">${esc(none)}</option>${all.map((m) => `<option value="${esc(m.id)}" ${m.id === value ? "selected" : ""}>${esc(m.label)}</option>`).join("")}<option value="+">Other model…</option></select>`;
 }
+// Effort levels depend on the provider and sometimes the model. Cursor's are part of its model names.
+const EFFORT = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
+const effortName = (e) => EFFORT[e] || e[0].toUpperCase() + e.slice(1);
+const effortsOf = (runtime, model) => cliModels[runtime]?.models.find((m) => m.id === model)?.efforts || cliModels[runtime]?.efforts || [];
+function effortField(runtime, model, value, none, attrs) {
+  const levels = effortsOf(runtime, model), all = value && !levels.includes(value) ? [...levels, value] : levels;
+  return all.length ? `<select class="field" ${attrs}><option value="">${esc(none)}</option>${all.map((e) => `<option value="${esc(e)}" ${e === value ? "selected" : ""}>${esc(effortName(e))}</option>`).join("")}</select>` : "";
+}
+// In the agent forms, the levels follow the chosen provider and model.
+function drawEffort(form, value) {
+  const box = form.querySelector("[data-effortbox]"); if (!box) return;
+  const model = form.elements.model?.value || "", runtime = form.elements.runtime.value, keep = value ?? form.elements.effort?.value ?? "";
+  const field = effortField(runtime, model, effortsOf(runtime, model).includes(keep) ? keep : "", "Default effort", 'name="effort"');
+  box.hidden = !field; box.innerHTML = field ? `Effort${field}` : "";
+}
 const defaultText = (runtime) => `Default${usual(runtime) ? ` (${usual(runtime)})` : ""}`;
-const drawAddModel = () => { const rt = $("addRuntime").value; $("addModel").innerHTML = modelField(rt, "", defaultText(rt), 'name="model"'); };
+const drawAddModel = () => { const rt = $("addRuntime").value; $("addModel").innerHTML = modelField(rt, "", defaultText(rt), 'name="model"'); drawEffort($("addForm"), ""); };
 // Everyone this chat can use, with the model each one will run on next.
 function chatAgents() {
   const members = go.kind === "chat" ? talk?.members || [] : [], own = go.kind === "chat" ? talk?.chat.models || {} : {};
@@ -725,33 +743,36 @@ function chatAgents() {
   return [...rows].sort((a, b) => (b[0] === "master") - (a[0] === "master")).map(([alias, a]) => {
     const saved = (go.kind === "chat" ? own : newModels)[alias], choice = typeof saved === "string" ? { model: saved } : saved || {};   // older pages saved only a name
     const runtime = choice.runtime || a.runtime, pick = choice.model || "";
+    const usualEffort = runtime === a.runtime ? a.effort || "" : "", effortPick = choice.effort || "", effort = effortPick || usualEffort;
     const base = runtime === a.runtime && a.model ? modelLabel(runtime, a.model) : usual(runtime);
-    return { alias, runtime, own: a.runtime, pick, base, now: pick ? modelLabel(runtime, pick) : base || (runtime === a.runtime ? "" : RUNTIME[runtime]) };
+    return { alias, runtime, own: a.runtime, pick, base, effortPick, usualEffort, effort, model: pick || (runtime === a.runtime ? a.model || "" : ""), now: pick ? modelLabel(runtime, pick) : base || (runtime === a.runtime ? "" : RUNTIME[runtime]) };
   });
 }
 function drawModels() {
   $("modelRows").innerHTML = chatAgents().map((a) => {
     const who = esc(name(a.alias)), first = a.runtime === a.own ? "Usual" : "Default";
-    // A controller that hasn't been restarted doesn't say which apps work, and can't switch them.
+    // A controller that hasn't been restarted doesn't say which providers work, and can't switch them.
     const apps = Object.keys(RUNTIME).filter((r) => r === a.runtime || r === a.own || cliModels[r]?.available);
-    return `<div class="mrow"><b>${who}</b><select class="field" data-app="${esc(a.alias)}" aria-label="App for ${who}" ${cliModels[a.own]?.available === undefined ? "disabled" : ""}>${apps.map((r) => `<option value="${r}" ${r === a.runtime ? "selected" : ""}>${RUNTIME[r]}</option>`).join("")}</select>${modelField(a.runtime, a.pick, `${first}${a.base ? ` (${a.base})` : ""}`, `data-for="${esc(a.alias)}" aria-label="Model for ${who}"`)}</div>`;
+    return `<div class="mrow"><b>${who}</b><select class="field" data-app="${esc(a.alias)}" aria-label="Provider for ${who}" ${cliModels[a.own]?.available === undefined ? "disabled" : ""}>${apps.map((r) => `<option value="${r}" ${r === a.runtime ? "selected" : ""}>${RUNTIME[r]}</option>`).join("")}</select>${modelField(a.runtime, a.pick, `${first}${a.base ? ` (${a.base})` : ""}`, `data-for="${esc(a.alias)}" aria-label="Model for ${who}"`)}${effortField(a.runtime, a.model, a.effortPick, a.usualEffort ? `Usual (${effortName(a.usualEffort)})` : "Default effort", `data-effort="${esc(a.alias)}" aria-label="Effort for ${who}"`) || "<span></span>"}</div>`;
   }).join("");
 }
 function showModels(open) {
   $("models").hidden = !open; $("which").setAttribute("aria-expanded", open);
   if (open) { showFolders(false); drawModels(); $("modelRows").querySelector(".field")?.focus(); }
 }
-async function pickModel(alias, model, runtime) {
+async function pickModel(alias, model, runtime, effort = "") {
+  const levels = effortsOf(runtime, model);
+  if (effort && levels.length && !levels.includes(effort)) effort = "";   // the new model doesn't have this level
   if (go.kind === "chat") {
-    const id = go.id, d = await api(`chats/${id}/model`, { agent: alias, model, runtime });
+    const id = go.id, d = await api(`chats/${id}/model`, { agent: alias, model, runtime, effort });
     if (talk?.chat.id === id) talk.chat.models = d.models;
   } else {
-    if (model || runtime !== chatAgents().find((x) => x.alias === alias)?.own) newModels[alias] = { runtime, model }; else delete newModels[alias];
+    if (model || effort || runtime !== chatAgents().find((x) => x.alias === alias)?.own) newModels[alias] = { runtime, model, effort }; else delete newModels[alias];
     keepNewModels();
   }
   draw(); if (alias === "master") loadSkills();
   const a = chatAgents().find((x) => x.alias === alias), busy = go.kind === "chat" && (talk?.chat.working?.all || [talk?.chat.working]).some((x) => x?.who === alias);
-  toast(`${name(alias)} uses ${a?.now || "its default model"} ${busy ? "after its current turn" : go.kind === "chat" ? "from its next turn" : "in this new chat"}.`);
+  toast(`${name(alias)} uses ${a?.now || "its default model"}${a?.effort ? ` with ${effortName(a.effort).toLowerCase()} effort` : ""} ${busy ? "after its current turn" : go.kind === "chat" ? "from its next turn" : "in this new chat"}.`);
 }
 
 /* ---------- agents page ---------- */
@@ -767,6 +788,7 @@ function drawAgents() {
     <form class="form" data-preset="${esc(p.name)}"><div class="two"><label>Role<input class="field" id="pr${i}" name="role" maxlength="80" required value="${esc(p.role)}" ${p.master ? "readonly" : ""} /></label>
     <label>Runs on<select class="field" id="pt${i}" name="runtime">${Object.entries(RUNTIME).map(([k, v]) => `<option value="${k}" ${k === p.runtime ? "selected" : ""}>${v}</option>`).join("")}</select></label></div>
     ${p.model === undefined ? "" : `<label>Model<span data-modelbox>${modelField(p.runtime, p.model, defaultText(p.runtime), 'name="model"')}</span></label>`}
+    ${p.effort === undefined ? "" : ((field) => `<label data-effortbox ${field ? "" : "hidden"}>${field ? `Effort${field}` : ""}</label>`)(effortField(p.runtime, p.model, p.effort, "Default effort", 'name="effort"'))}
     ${p.master || p.parallel === undefined ? "" : `<label class="check"><input type="checkbox" name="parallel" ${p.parallel ? "checked" : ""} /><div>Can run in parallel <span>Lets the master run this agent at the same time as others, or several copies of it. Leave it off for agents that edit project files, because they share one folder.</span></div></label>`}
     <label>Instructions<textarea class="field" id="pi${i}" name="instructions" rows="9">${esc(p.instructions)}</textarea></label>
     <div class="row"><button class="btn main">Save</button>${p.master ? "" : `<button class="btn bad" type="button" data-do="remove" data-id="${esc(p.name)}">Remove</button>`}</div></form></details>`;
@@ -950,7 +972,7 @@ function draw() {
   $("whereName").textContent = leaf(folderNow()); $("where").disabled = Boolean(c?.working);
   $("where").title = c?.working ? "Stop the chat or wait to change its folder" : folderNow() || "Choose a folder";
   const master = chatAgents()[0];
-  $("which").hidden = !master || !cliModels[master.runtime]; $("whichName").textContent = master?.now || "Default model";
+  $("which").hidden = !master || !cliModels[master.runtime]; $("whichName").textContent = (master?.now || "Default model") + (master?.effort ? `, ${effortName(master.effort).toLowerCase()} effort` : "");
   $("stop").hidden = !c?.working; $("sendBtn").disabled = sending;
   if (!["chat", "new"].includes(go.kind)) { $("jump").hidden = true; return; }
   const html = go.kind === "new" ? newHtml() : chatOpen ? chatHtml() : "";
@@ -1290,8 +1312,13 @@ document.addEventListener("change", (e) => {
     try { await pickModel(el.dataset.app, "", el.value); }
     finally { drawModels(); $("modelRows").querySelector(`[data-app="${CSS.escape(el.dataset.app)}"]`)?.focus(); }
   });
-  else if (el.dataset.for) run(() => pickModel(el.dataset.for, el.value.trim(), el.closest(".mrow").querySelector("[data-app]").value));
+  else if (el.dataset.for || el.dataset.effort) run(async () => {
+    const row = el.closest(".mrow"), alias = el.dataset.for || el.dataset.effort, by = el.dataset.for ? "for" : "effort";
+    try { await pickModel(alias, row.querySelector("[data-for]").value.trim(), row.querySelector("[data-app]").value, row.querySelector("[data-effort]")?.value || ""); }
+    finally { drawModels(); $("modelRows").querySelector(`[data-${by}="${CSS.escape(alias)}"]`)?.focus(); }
+  });
   else if (form && el.name === "runtime" && form.querySelector("[data-modelbox]")) form.querySelector("[data-modelbox]").innerHTML = modelField(el.value, "", defaultText(el.value), 'name="model"');
+  if (["runtime", "model"].includes(el.name) && el.closest("[data-preset], #addForm")) drawEffort(el.form);
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("folders").hidden) { showFolders(false); $("where").focus(); } });
 $("menu").onclick = () => document.body.classList.toggle("menu");
