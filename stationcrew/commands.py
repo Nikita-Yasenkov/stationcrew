@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .paths import CONFIG_PATH
+from .paths import CONFIG_PATH, read_file
 
 NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 AGENT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -143,7 +143,7 @@ class CommandError(Exception):
 def _load_config() -> dict[str, Any]:
     if not CONFIG_PATH.exists():
         return {}
-    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    return json.loads(read_file(CONFIG_PATH))
 
 
 def _save_config(cfg: dict[str, Any]) -> None:

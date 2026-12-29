@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .paths import CONFIG_PATH, ROOT, STATE_DIR
+from .paths import CONFIG_PATH, ROOT, STATE_DIR, read_file
 
 TIMELINE_PATH = STATE_DIR / "timeline.jsonl"
 TEAM_LOCK = threading.Lock()
@@ -31,7 +31,7 @@ def current_project() -> Path | None:
     if not CONFIG_PATH.exists():
         return None
     try:
-        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("project")
+        raw = json.loads(read_file(CONFIG_PATH)).get("project")
     except (OSError, json.JSONDecodeError):
         return None
     if not raw:
