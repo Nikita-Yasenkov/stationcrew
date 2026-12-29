@@ -1,0 +1,33 @@
+// A question in the middle of the page. Resolves to null when cancelled, otherwise to the text typed (or "").
+import { t, el } from "./util.js";
+
+export const dialogOpen = () => !!document.querySelector("dialog[open]");
+// A window with something to read.
+export function sheet(title, body) {
+  const box = el("dialog", { class: "dlg", "aria-labelledby": "dialog-title", onclose: () => box.remove() },
+    el("form", { method: "dialog" }, el("h2", { id: "dialog-title" }, title), body, el("div", { class: "row end" }, el("button", { class: "tb", autofocus: true }, t("pane.close")))));
+  document.body.append(box);
+  box.showModal();
+}
+export function ask({ title, body, yes, bad, label, value }) {
+  return new Promise((resolve) => {
+    let answer = null;
+    const field = label && el("input", { class: "in", type: "text", id: "dialog-field", value, required: true, maxlength: 120, autocomplete: "off" });
+    const form = el("form", { onsubmit: (e) => {
+      e.preventDefault();
+      if (field && !field.value.trim()) return;
+      answer = field ? field.value.trim() : "";
+      box.close();
+    } },
+    el("h2", { id: "dialog-title" }, title),
+    body ? el("p", {}, body) : null,
+    field ? el("div", { class: "f" }, el("label", { for: "dialog-field" }, label), field) : null,
+    el("div", { class: "row end" },
+      el("button", { type: "button", class: "tb", autofocus: !field, onclick: () => box.close() }, t("app.cancel")),
+      el("button", { type: "submit", class: `tb ${bad ? "bad" : "pri"}` }, yes)));
+    const box = el("dialog", { class: "dlg", "aria-labelledby": "dialog-title", onclose: () => { box.remove(); resolve(answer); } }, form);
+    document.body.append(box);
+    box.showModal();
+    if (field) { field.focus(); field.select(); }
+  });
+}

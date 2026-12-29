@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -22,6 +23,8 @@ from . import skills
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
+# Windows lets other programs change this type, and browsers refuse scripts with a wrong one.
+mimetypes.add_type("text/javascript", ".js")
 
 
 @asynccontextmanager
@@ -35,6 +38,18 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="stationcrew", lifespan=lifespan)
 app.middleware("http")(security.guard)
+
+
+class PageFiles(StaticFiles):
+    """The workspace is many files. Browsers must ask for changes, or an update could mix old and new ones."""
+
+    def file_response(self, *args, **kwargs) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/static/app", PageFiles(directory=STATIC / "app"), name="app")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
@@ -137,6 +152,13 @@ def api_error(exc: agents.AgentError) -> HTTPException:
 @app.get("/")
 def index() -> FileResponse:
     return FileResponse(STATIC / "next.html")
+
+
+@app.get("/workspace")
+def workspace() -> FileResponse:
+    """The new page, built step by step. It will replace the one at /."""
+    policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    return FileResponse(STATIC / "app" / "index.html", headers={"Content-Security-Policy": policy, "Cache-Control": "no-cache"})
 
 
 @app.get("/classic")
@@ -250,6 +272,15 @@ def post_chat_archive(chat_id: str, body: FlagBody) -> dict:
     return {"chat": chats.update_chat(chat_id, archived=body.value)}
 
 
+@app.post("/api/chats/{chat_id}/delete")
+async def post_chat_delete(chat_id: str) -> dict:
+    await asyncio.to_thread(agents.delete_chat, chat_id)
+    if hasattr(app.state, "browser"):
+        for tab in [tab for tab in app.state.browser.tabs.values() if tab.chat == chat_id]:
+            await app.state.browser.close_tab(tab)
+    return {"ok": True}
+
+
 @app.get("/api/files")
 def get_files(root: str, path: str = "") -> dict:
     return files.list_dir(root, path)
@@ -356,7 +387,7 @@ def post_preset_remove(name: str, body: FlagBody) -> dict:
 
 @app.post("/api/loop/stop")
 def stop_loop() -> dict:
-    agents.stop_loop("stopped from UI")
+    agents.stop_loop("stopped from UI", outcome="stopped")
     return {"loop": agents.loop_snapshot()}
 
 

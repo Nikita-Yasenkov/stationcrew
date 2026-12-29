@@ -1,0 +1,49 @@
+// The cards for things that wait for the user: an agent's question, and work that failed.
+import { t, el, icon, iconButton, agentName } from "./util.js";
+import { markdown } from "./markdown.js";
+
+// onAnswer(text) returns true once the answer is sent.
+export function questionCard({ who, text, options = [], chat, onAnswer }) {
+  const agent = agentName(who), row = el("div", { class: "row wrap" });
+  const card = el("section", { class: "card", "aria-label": t("ask.title", { agent }) + (chat ? `: ${chat.title}` : "") },
+    el("h3", {}, icon("message-circle-question-mark"), el("span", { class: "grow" }, t("ask.title", { agent }))),
+    chat ? el("a", { class: "where", href: `#/chat/${encodeURIComponent(chat.id)}` }, chat.title) : null, markdown(text), row);
+  let sending = false;
+  async function answer(value) {
+    if (sending || !value.trim()) return;
+    sending = true;
+    for (const part of row.querySelectorAll("button, input")) part.disabled = true;
+    if (await onAnswer(value.trim())) return;
+    sending = false;
+    for (const part of row.querySelectorAll("button, input")) part.disabled = false;
+  }
+  function choices(focus) {
+    const write = iconButton("pencil", t("ask.write"), writing, { class: "ib box" });
+    row.replaceChildren(...(options.length
+      ? [...options.map((option, i) => el("button", { type: "button", class: `tb long ${i ? "" : "pri"}`, onclick: () => answer(option) }, option)), write]
+      : [el("button", { type: "button", class: "tb pri", onclick: writing }, icon("pencil"), t("ask.write"))]));
+    if (focus) row.lastElementChild.focus();
+  }
+  function writing() {
+    const field = el("input", { class: "in", type: "text", "aria-label": t("ask.box"), placeholder: t("ask.box"), autocomplete: "off" });
+    const form = el("form", { class: "row grow", onsubmit: (e) => { e.preventDefault(); answer(field.value); }, onkeydown: (e) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      e.stopPropagation();   // closes only the answer, not the list around it
+      choices(true);
+    } }, field, el("button", { type: "submit", class: "ib go", "aria-label": t("ask.send"), title: t("ask.send") }, icon("arrow-up")), iconButton("x", t("app.cancel"), () => choices(true)));
+    row.replaceChildren(form);
+    field.focus();
+  }
+  choices(false);
+  return card;
+}
+
+export function failureCard({ text, chat, onRetry }) {
+  return el("section", { class: "card fail", "aria-label": t("chat.failed") + (chat ? `: ${chat.title}` : "") },
+    el("h3", {}, icon("triangle-alert"), t("chat.failed")),
+    chat ? el("b", {}, chat.title) : null,
+    markdown(text),
+    onRetry ? el("div", { class: "row wrap" }, el("button", { type: "button", class: "tb pri", onclick: async (e) => { const button = e.currentTarget; button.disabled = true; if (!await onRetry()) button.disabled = false; } }, t("fail.retry"))) : null,
+    chat ? el("div", { class: "row wrap" }, el("a", { class: "tb", href: `#/chat/${encodeURIComponent(chat.id)}` }, t("dock.open"))) : null);
+}

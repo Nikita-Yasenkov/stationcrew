@@ -1,0 +1,349 @@
+// The workspace: top bar, chat list and the open chat.
+import { t, el, icon, iconButton, api, save, keys, MAC, leaf, agentName, plain, loadTexts, setText, setAttr, clock } from "./util.js";
+import { openMenu, closeMenu, menuOpen } from "./menu.js";
+import { chatList } from "./chat-list.js";
+import { conversation } from "./conversation.js";
+import { composer } from "./composer.js";
+import { loadModels } from "./models.js";
+import { ask, sheet, dialogOpen } from "./dialog.js";
+import { needsButton } from "./needs.js";
+import { openPalette } from "./palette.js";
+import { toast, toastFocus } from "./toast.js";
+import { say, sayNow } from "./say.js";
+import { asking, needsYou, endOf } from "./status.js";
+
+const $ = (id) => document.getElementById(id), root = document.documentElement;
+const wide = matchMedia("(min-width: 1000px)");
+let chats = [], folder = null, loaded = false, floating = false;
+let bar, list, view, log, box, needs, wantCard = "";
+let talk = null, newModel = null;   // the open chat with its events; the model picked for the next new chat
+
+const openId = () => decodeURIComponent(location.hash.match(/^#\/chat\/([^/]+)$/)?.[1] || "");
+const openChat = () => chats.find((chat) => chat.id === openId());
+const project = () => { const chat = openChat(); return chat ? chat.project : folder; };
+
+/* ---------- notices: one line under the top bar ---------- */
+let lost = "", problem = "";
+function drawNotice() {
+  const text = lost || problem, box = $("notice");
+  if (box.dataset.text === text) return;
+  box.dataset.text = text;
+  box.hidden = !text;
+  box.replaceChildren(...(text ? [icon("triangle-alert"), el("span", { class: "grow" }, text)] : []));
+  if (text && !lost) box.append(iconButton("x", t("toast.dismiss"), () => { problem = ""; drawNotice(); }));
+}
+async function run(work) {
+  problem = "";
+  let done = false;
+  try { await work(); done = true; } catch (error) { problem = error instanceof TypeError ? t("down.title") : error.message; }
+  drawNotice();
+  return done;
+}
+
+/* ---------- folding the chat list ---------- */
+const listShown = () => wide.matches ? root.dataset.list === "open" : floating;
+function drawList() {
+  root.dataset.over = String(floating);
+  $("veil").hidden = !floating;
+  $("body").inert = floating;
+  setAttr(bar.fold, "aria-expanded", listShown());
+}
+function foldList(show, focus = true) {
+  const inside = $("chats").contains(document.activeElement);
+  if (wide.matches) { root.dataset.list = show ? "open" : "closed"; save("list", show); }
+  else floating = show;
+  drawList();
+  if (show && !wide.matches && focus) list.find.focus();
+  else if (!show && inside && focus) bar.fold.focus();
+}
+
+/* ---------- menus ---------- */
+function themeMenu(button) {
+  openMenu(button, [...themes(), "-", { icon: "keyboard", label: t("set.keys"), run: showKeys }], t("top.settings"));
+}
+function themes() {
+  const now = root.dataset.theme || "";
+  const pick = (value) => () => { if (value) root.dataset.theme = value; else delete root.dataset.theme; save("theme", value); };
+  return [["", "sun-moon", "set.system"], ["light", "sun", "set.light"], ["dark", "moon", "set.dark"]]
+    .map(([value, name, label]) => ({ icon: name, label: t("app.theme", { theme: t(label) }), checked: now === value, run: pick(value) }));
+}
+function showKeys() {
+  const rows = [
+    ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["chat.stop", keys(".", true)], ["set.keys", keys("/")],
+    ["key.areas", "F6"], ["key.areasBack", MAC ? "⇧F6" : "Shift+F6"], ["chat.send", MAC ? "Return" : "Enter"], ["key.line", MAC ? "⇧Return" : "Shift+Enter"],
+    ["chat.commands", "/"], ["key.menu", MAC ? t("key.more") : "Shift+F10"], ["key.close", "Esc"],
+  ];
+  sheet(t("set.keys"), el("dl", { class: "keys" }, ...rows.flatMap(([label, combo]) => [el("dt", {}, t(label)), el("dd", {}, el("kbd", {}, combo))])));
+}
+function palette() {
+  if (!loaded) return;
+  const folders = [...new Set([folder, ...chats.map((chat) => chat.project)].filter(Boolean))];
+  const chat = openChat(), go = (id) => () => { if (openId() === id) box.focus(); else location.hash = `#/chat/${id}`; };
+  openPalette([
+    { icon: "plus", label: t("list.new"), run: newChat },
+    { icon: "message-circle-question-mark", label: t("pal.next"), keys: keys("."), run: nextNeed },
+    ...(chat?.working ? [{ icon: "circle-stop", label: t("chat.stop"), keys: keys(".", true), run: () => stop(chat) }] : []),
+    { icon: "panel-left", label: t("pal.list"), keys: keys("B"), run: () => foldList(!listShown()) },
+    ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? leaf(item.project) : "", run: go(item.id) })),
+    ...folders.map((path) => ({ icon: "folder", label: t("app.newIn", { project: leaf(path) }), hint: path, run: () => run(() => useFolder(path)) })),
+    { icon: "folder-open", label: t("project.open"), run: pickFolder },
+    ...themes(),
+    { icon: "keyboard", label: t("set.keys"), keys: keys("/"), run: showKeys },
+  ]);
+}
+// Goes to the next chat that needs the user, and to its first button.
+function nextNeed() {
+  const waiting = chats.filter(needsYou);
+  if (!waiting.length) { toast(t("say.none")); return; }
+  const next = waiting[(waiting.findIndex((chat) => chat.id === openId()) + 1) % waiting.length];
+  wantCard = next.id;
+  if (next.id === openId()) draw(); else location.hash = `#/chat/${next.id}`;
+}
+async function useFolder(path) {
+  folder = (await api("folders/default", { path })).folder;
+  newChat();
+  draw();
+}
+async function pickFolder() {
+  problem = t("project.choosing");
+  drawNotice();
+  await run(async () => {
+    const { path } = await api("folders/pick", {});
+    if (path) await useFolder(path);
+  });
+}
+async function projectMenu() {
+  await run(async () => {
+    const { folders } = await api("folders"), here = project();
+    openMenu(bar.project, [
+      ...folders.map((item) => ({ icon: "folder", label: leaf(item.path), title: item.path, checked: item.path === here, off: !item.exists, run: () => run(() => useFolder(item.path)) })),
+      ...(folders.length ? ["-"] : []),
+      { icon: "folder-open", label: t("project.open"), run: pickFolder },
+    ], t("top.project", { project: leaf(here) || t("list.noProject") }));
+  });
+}
+
+function chatMenu(chat, button, at) {
+  if (!chat) return;
+  const act = (path, body) => () => run(async () => { await api(`chats/${chat.id}/${path}`, body); await tick(true); });
+  openMenu(button, [
+    { icon: "pencil", label: t("list.rename"), run: async () => {
+      const title = await ask({ title: t("list.renameTitle"), label: t("list.name"), value: chat.title, yes: t("list.rename") });
+      if (title && title !== chat.title && await act("title", { title })()) toast(t("toast.renamed", { name: title }), act("title", { title: chat.title }));
+    } },
+    { icon: "circle-stop", label: t("list.stop"), off: !chat.working, run: () => stop(chat) },
+    { icon: "box", label: t(chat.archived ? "list.unarchive" : "list.archive"), run: async () => {
+      const was = chat.archived;
+      if (await act("archive", { value: !was })()) toast(t(was ? "toast.unarchived" : "toast.archived", { name: chat.title }), act("archive", { value: was }));
+    } },
+    "-",
+    { icon: "trash-2", label: t("list.delete"), bad: true, run: async () => {
+      const yes = await ask({ title: t("var.deleteTitle", { name: chat.title }), body: t("list.deleteBody"), yes: t("list.delete"), bad: true });
+      if (yes !== null && await act("delete", {})()) { box.forget(chat.id); toast(t("toast.deleted", { name: chat.title })); }
+    } },
+  ], t("list.more", { chat: chat.title }), at);
+}
+
+/* ---------- sending ---------- */
+async function send(text) {
+  const chat = openChat();
+  return run(async () => {
+    if (chat) await api(`chats/${chat.id}/send`, { message: text });
+    else {
+      const made = (await api("chats", { message: text, project: folder, models: newModel ? { master: newModel } : {} })).chat;
+      newModel = null;
+      if (!openId()) { await tick(true); location.hash = `#/chat/${made.id}`; }
+    }
+    await tick(true);
+    log.toEnd();
+  });
+}
+// Returns true once it is sent, from the open chat or from the list of chats that need the user.
+async function answer(chat, text) {
+  const agent = agentName(chat.last_who), here = chat.id === openId();
+  const sent = await run(async () => { await api(`chats/${chat.id}/send`, { message: text }); await tick(true); });
+  if (sent && here) { say(t("say.sent", { agent })); log.toEnd(); }
+  else if (sent) toast(t("toast.answered", { agent, chat: chat.title }));
+  return sent;
+}
+async function answerHere(text) {
+  const sent = await answer(openChat(), text);
+  if (sent) box.focus(true);
+  return sent;
+}
+async function stop(chat) {
+  const team = chat?.working?.all || [];
+  if (!chat?.working) return;
+  if (await run(async () => { await api(`chats/${chat.id}/stop`, {}); await tick(true); }))
+    toast(team.length > 1 ? t("toast.stoppedMany", { n: team.length }) : t("toast.stopped", { agent: agentName(chat.working.who) }));
+}
+function getModel() {
+  const chat = openChat(), saved = chat ? chat.models?.master : newModel;
+  return { choice: typeof saved === "string" ? { model: saved } : saved, own: chat && talk?.chat.id === chat.id ? talk.members.find((member) => member.alias === "master") : null };
+}
+const setModel = (choice) => {
+  const chat = openChat();
+  if (!chat) { newModel = choice; return; }
+  return run(async () => { chat.models = (await api(`chats/${chat.id}/model`, { agent: "master", ...choice })).models; });
+};
+
+/* ---------- drawing ---------- */
+function build() {
+  const fold = iconButton("panel-left", `${t("top.list")} (${keys("B")})`, () => foldList(!listShown()), { "aria-controls": "chats" });
+  const projectName = el("span", { class: "el" }), chatName = el("span", { class: "el" });
+  const projectButton = el("button", { type: "button", class: "pick project", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => menuOpen() ? closeMenu() : projectMenu() }, icon("folder"), projectName, icon("chevron-down"));
+  const settings = iconButton("settings", t("top.settings"), (e) => themeMenu(e.currentTarget), { class: "ib settings", "aria-haspopup": "menu", "aria-expanded": "false" });
+  const chatButton = el("button", { type: "button", class: "pick", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => chatMenu(openChat(), chatButton) }, icon("message-square"), chatName, icon("chevron-down"));
+  needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true) });
+  const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette);
+  bar = { chat: chatButton, fold, project: projectButton, projectName, chatName };
+  $("top").append(fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, search, settings);
+  list = chatList($("chats"), { onNew: newChat, onSettings: themeMenu, onMenu: chatMenu });
+  const title = el("h1");
+  const choose = el("button", { type: "button", class: "tb pri", onclick: pickFolder }, icon("folder-open"), t("first.choose"));
+  const ideas = el("div", { class: "row" }, ...["chat.start1", "chat.start2", "chat.start3"].map((key) => el("button", { type: "button", class: "tb", onclick: () => box.seed(t(key)) }, t(key))));
+  const start = el("section", { class: "start" }, title, choose, ideas), name = el("h1", { class: "sr" });
+  view = { title, choose, ideas, start, name };
+  log = conversation({ onAnswer: answerHere });
+  toastFocus(() => box.focus(true));
+  box = composer({ onSend: send, onStop: () => stop(openChat()), getModel, setModel });
+  $("body").append(start, name, log.node, box.node);
+  $("veil").addEventListener("click", () => foldList(false));
+}
+function draw() {
+  if (!loaded) return;
+  const chat = openChat(), where = project(), name = leaf(where) || t("list.noProject");
+  setText(bar.projectName, name);
+  setAttr(bar.project, "aria-label", t("top.project", { project: name }));
+  setAttr(bar.project, "title", where || name);
+  setText(bar.chatName, chat ? chat.title : t("list.new"));
+  setAttr(bar.chat, "aria-label", t("top.chat", { chat: chat ? chat.title : t("list.new") }));
+  bar.chat.disabled = !chat;
+  view.start.hidden = !!chat;
+  view.name.hidden = log.node.hidden = !chat;
+  setText(view.name, chat ? chat.title : "");
+  setText(view.title, where ? t("chat.start", { project: name }) : t("first.title"));
+  view.choose.hidden = !!where;
+  view.ideas.hidden = !where;
+  // Until its messages arrive, a chat is empty: never show another chat's messages under its name.
+  if (chat) log.draw(chat, talk?.chat.id === chat.id ? talk.events : null);
+  box.open(chat ? chat.id : "new");
+  box.draw(!!chat?.working);
+  document.title = `${chat ? chat.title : t("list.new")} – stationcrew`;
+  list.update(chats, chat?.id || "");
+  needs.draw(chats);
+  if (chat && wantCard === chat.id && talk?.chat.id === chat.id) { wantCard = ""; if (!log.focusCard()) box.focus(); }
+}
+
+/* ---------- saying what happened ---------- */
+let known = null;   // chat -> how far it was when last looked at
+function announce() {
+  const before = known;
+  known = new Map(chats.map((chat) => [chat.id, { count: chat.count, updated: chat.updated }]));
+  if (!before) return;
+  for (const chat of chats) {
+    const old = before.get(chat.id) || { count: 0, updated: "" }, here = talk?.chat.id === chat.id;
+    if (chat.count <= old.count) continue;
+    // The open chat has every event. For the others, the list has the latest one.
+    const news = here ? talk.events.filter((e) => e.n > old.count) : chat.updated === old.updated ? []
+      : [{ kind: chat.last_kind, who: chat.last_who, text: chat.last_text, outcome: chat.last_outcome }];
+    for (const e of news) {
+      const agent = agentName(e.who), values = { agent, chat: chat.title };
+      const failed = (e.kind === "result" || e.kind === "stopped") && endOf(e.kind, e.outcome, e.text) === "fail";
+      if (failed) sayNow(t("say.fail", { ...values, reason: plain(e.text) }));
+      else if (e.kind === "ask") sayNow(t("say.ask", { ...values, question: plain(e.question || e.text) }));
+      else if (e.kind === "result") say(t("say.finished", values));
+      else if (e.kind === "reply") say(t("say.reply", values) + (here ? `: ${plain(e.text)}` : ""));
+    }
+  }
+}
+function newChat() {
+  if (location.hash === "#/new") opened(); else location.hash = "#/new";
+}
+function opened() {
+  closeMenu(false);
+  if (floating) foldList(false, false);
+  if (wantCard !== openId()) wantCard = "";
+  if (!wantCard) box.focus();
+  draw();
+  tick(true);
+}
+
+/* ---------- keeping up with the server ---------- */
+let current = null, failures = 0;
+// One check at a time. After an action, wait for the running check and then look again.
+async function tick(again = false) {
+  if (current) { if (!again) return current; await current; if (current) return current; }
+  current = check().finally(() => { current = null; });
+  return current;
+}
+async function loadTalk() {
+  const chat = openChat();
+  if (!chat) { talk = null; return; }
+  if (talk?.chat.id !== chat.id || talk.chat.count !== chat.count) talk = await api(`chats/${chat.id}`);
+  if (chat.unread && !document.hidden && document.hasFocus()) {
+    await api(`chats/${chat.id}/read`, { upto: talk.chat.count });
+    chat.unread = 0;
+  }
+}
+async function check() {
+  try {
+    const data = await api("chats");
+    chats = data.chats;
+    folder = data.folder;
+    loaded = true;
+    failures = 0;
+    lost = "";
+    if (openId() && !openChat()) location.replace("#/new");
+    await loadTalk();
+    announce();
+    draw();
+  } catch (error) {
+    failures += 1;
+    if (error.status === 401) lost = t("app.signedOut");
+    else if (error instanceof TypeError) { if (failures > 1) lost = t("down.title"); }
+    else { console.error(error); lost = error.message; }
+  }
+  drawNotice();
+}
+
+// F6 walks through the areas that are on screen.
+function moveArea(step) {
+  const areas = [["body", () => box.focus(true)], ["chats", () => ($("chats").querySelector("[aria-current]") || list.find).focus()]]
+    .filter(([id]) => id === "chats" ? listShown() : !floating);
+  const now = areas.findIndex(([id]) => $(id).contains(document.activeElement));
+  areas[now < 0 ? 0 : (now + step + areas.length) % areas.length][1]();
+}
+
+await loadTexts();
+build();
+drawList();
+wide.addEventListener("change", () => { closeMenu(false); floating = false; drawList(); });
+addEventListener("hashchange", opened);
+addEventListener("keydown", (e) => {
+  if (dialogOpen()) return;
+  const mod = MAC ? e.metaKey : e.ctrlKey;
+  if (e.key === "Escape") {
+    if (menuOpen()) { e.preventDefault(); closeMenu(); } else if (floating) { e.preventDefault(); foldList(false); }
+  } else if (mod && e.shiftKey && !e.altKey && e.code === "Period") {
+    e.preventDefault();
+    stop(openChat());
+  } else if (mod && !e.shiftKey && !e.altKey && ["k", ".", "/"].includes(e.key.toLowerCase())) {
+    e.preventDefault();
+    closeMenu();
+    ({ k: palette, ".": nextNeed, "/": showKeys })[e.key.toLowerCase()]();
+  } else if (e.key === "F6" && !mod && !e.altKey) {
+    e.preventDefault();
+    closeMenu(false);
+    moveArea(e.shiftKey ? -1 : 1);
+  } else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+    e.preventDefault();
+    closeMenu(false);
+    foldList(!listShown());
+  }
+});
+await tick();
+box.focus();
+loadModels(draw);
+setInterval(tick, 1500);
+setInterval(() => { for (const node of document.querySelectorAll("[data-since]")) setText(node, clock(node.dataset.since)); }, 1000);

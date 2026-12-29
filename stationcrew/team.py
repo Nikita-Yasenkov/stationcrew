@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from datetime import datetime, timezone
@@ -136,6 +137,24 @@ def append_timeline(kind: str, agent: str | None, text: str, at: str | None = No
     with TEAM_LOCK:
         with TIMELINE_PATH.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def forget_agents(names: set[str]) -> None:
+    """Remove what these agents said from the shared timeline."""
+    with TEAM_LOCK:
+        if not names or not TIMELINE_PATH.exists():
+            return
+        kept = []
+        for line in TIMELINE_PATH.read_text(encoding="utf-8").split("\n"):
+            try:
+                if json.loads(line).get("agent") in names:
+                    continue
+            except (ValueError, AttributeError):
+                pass  # Not ours to judge.
+            kept.append(line)
+        tmp = TIMELINE_PATH.with_suffix(".tmp")
+        tmp.write_text("\n".join(kept), encoding="utf-8")
+        os.replace(tmp, TIMELINE_PATH)
 
 
 def read_timeline(limit: int = 200) -> list[dict[str, Any]]:

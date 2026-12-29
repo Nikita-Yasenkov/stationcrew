@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>stationcrew handoff</title>
+<meta name="claude:search" content="Design handoff for a coding-agent workspace. Developers look up colors, type, spacing, icons, components in every state in light and dark, pane rules, keyboard shortcuts and exact interface text. A plain, sectioned reference page, like a design system or UI specification.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="spec.css">
+</head>
+<body>
+<!-- Icons: Lucide 1.96.0, ISC license -->
+<svg style="display:none" aria-hidden="true">
+<symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></symbol>
+<symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /></symbol>
+<symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14" /> <path d="m12 5 7 7-7 7" /></symbol>
+<symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7" /> <path d="M12 19V5" /></symbol>
+<symbol id="i-bell" viewBox="0 0 24 24"><path d="M10.268 21a2 2 0 0 0 3.464 0" /> <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326" /></symbol>
+<symbol id="i-blocks" viewBox="0 0 24 24"><path d="M10 22V7a1 1 0 0 0-1-1H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5a1 1 0 0 0-1-1H2" /> <rect x="14" y="2" width="8" height="8" rx="1" /></symbol>
+<symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 8V4H8" /> <rect width="16" height="12" x="4" y="8" rx="2" /> <path d="M2 14h2" /> <path d="M20 14h2" /> <path d="M15 13v2" /> <path d="M9 13v2" /></symbol>
+<symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /> <path d="m3.3 7 8.7 5 8.7-5" /> <path d="M12 22V12" /></symbol>
+<symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 18V5" /> <path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4" /> <path d="M17.707 6.294A3 3 0 1 0 12 5a3 3 0 1 0-5.707 1.294" /> <path d="M17.996 5.125a4 4 0 0 1 2.526 5.77" /> <path d="M18 18a4 4 0 0 0 2-7.465" /> <path d="M19.967 17.482a4 4 0 1 1-7.967.517 4 4 0 1 1-7.967-.517" /> <path d="M6 18a4 4 0 0 1-2-7.465" /> <path d="M6.004 5.125a4 4 0 0 0-2.526 5.77" /></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
+<symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+<symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6" /></symbol>
+<symbol id="i-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <path d="m16 9-5.5 5.5L8 12" /></symbol>
+<symbol id="i-circle-stop" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <rect x="9" y="9" width="6" height="6" rx="1" /></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /> <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
+<symbol id="i-corner-down-right" viewBox="0 0 24 24"><path d="m15 10 5 5-5 5" /> <path d="M4 4v7a4 4 0 0 0 4 4h12" /></symbol>
+<symbol id="i-cpu" viewBox="0 0 24 24"><path d="M12 20v2" /> <path d="M12 2v2" /> <path d="M17 20v2" /> <path d="M17 2v2" /> <path d="M2 12h2" /> <path d="M2 17h2" /> <path d="M2 7h2" /> <path d="M20 12h2" /> <path d="M20 17h2" /> <path d="M20 7h2" /> <path d="M7 20v2" /> <path d="M7 2v2" /> <rect x="4" y="4" width="16" height="16" rx="2" /> <rect x="8" y="8" width="8" height="8" rx="1" /></symbol>
+<symbol id="i-crown" viewBox="0 0 24 24"><path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z" /> <path d="M5 21h14" /></symbol>
+<symbol id="i-ellipsis" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1" /> <circle cx="19" cy="12" r="1" /> <circle cx="5" cy="12" r="1" /></symbol>
+<symbol id="i-file-code" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" /> <path d="M14 2v5a1 1 0 0 0 1 1h5" /> <path d="M10 12.5 8 15l2 2.5" /> <path d="m14 12.5 2 2.5-2 2.5" /></symbol>
+<symbol id="i-files" viewBox="0 0 24 24"><path d="M15 2h-4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V8" /> <path d="M16.706 2.706A2.4 2.4 0 0 0 15 2v5a1 1 0 0 0 1 1h5a2.4 2.4 0 0 0-.706-1.706z" /> <path d="M5 7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 1.732-1" /></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></symbol>
+<symbol id="i-folder-open" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /></symbol>
+<symbol id="i-folder-tree" viewBox="0 0 24 24"><path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" /> <path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" /> <path d="M3 5a2 2 0 0 0 2 2h3" /> <path d="M3 3v13a2 2 0 0 0 2 2h3" /></symbol>
+<symbol id="i-gauge" viewBox="0 0 24 24"><path d="m12 14 4-4" /> <path d="M3.34 19a10 10 0 1 1 17.32 0" /></symbol>
+<symbol id="i-git-branch" viewBox="0 0 24 24"><path d="M15 6a9 9 0 0 0-9 9V3" /> <circle cx="18" cy="6" r="3" /> <circle cx="6" cy="18" r="3" /></symbol>
+<symbol id="i-git-fork" viewBox="0 0 24 24"><circle cx="12" cy="18" r="3" /> <circle cx="6" cy="6" r="3" /> <circle cx="18" cy="6" r="3" /> <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" /> <path d="M12 12v3" /></symbol>
+<symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /> <path d="M2 12h20" /></symbol>
+<symbol id="i-key-round" viewBox="0 0 24 24"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" /> <circle cx="16.5" cy="7.5" r=".5" fill="currentColor" /></symbol>
+<symbol id="i-keyboard" viewBox="0 0 24 24"><path d="M10 8h.01" /> <path d="M12 12h.01" /> <path d="M14 8h.01" /> <path d="M16 12h.01" /> <path d="M18 8h.01" /> <path d="M6 8h.01" /> <path d="M7 16h10" /> <path d="M8 12h.01" /> <rect width="20" height="16" x="2" y="4" rx="2" /></symbol>
+<symbol id="i-laptop" viewBox="0 0 24 24"><path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z" /> <path d="M20.054 15.987H3.946" /></symbol>
+<symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" /> <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" /> <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></symbol>
+<symbol id="i-loader-circle" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></symbol>
+<symbol id="i-log-in" viewBox="0 0 24 24"><path d="m10 17 5-5-5-5" /> <path d="M15 12H3" /> <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" /></symbol>
+<symbol id="i-maximize-2" viewBox="0 0 24 24"><path d="M15 3h6v6" /> <path d="m21 3-7 7" /> <path d="m3 21 7-7" /> <path d="M9 21H3v-6" /></symbol>
+<symbol id="i-message-circle-question-mark" viewBox="0 0 24 24"><path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719" /> <path d="M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5" /> <path d="M12 17h.01" /></symbol>
+<symbol id="i-message-square" viewBox="0 0 24 24"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /></symbol>
+<symbol id="i-minimize-2" viewBox="0 0 24 24"><path d="m14 10 7-7" /> <path d="M20 10h-6V4" /> <path d="m3 21 7-7" /> <path d="M4 14h6v6" /></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401" /></symbol>
+<symbol id="i-panel-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /> <path d="M9 3v18" /></symbol>
+<symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551" /></symbol>
+<symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" /> <path d="m15 5 4 4" /></symbol>
+<symbol id="i-plug" viewBox="0 0 24 24"><path d="M12 22v-5" /> <path d="M15 8V2" /> <path d="M17 8a1 1 0 0 1 1 1v4a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1z" /> <path d="M9 8V2" /></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14" /> <path d="M12 5v14" /></symbol>
+<symbol id="i-refresh-ccw-dot" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /> <path d="M3 3v5h5" /> <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" /> <path d="M16 16h5v5" /> <circle cx="12" cy="12" r="1" /></symbol>
+<symbol id="i-refresh-cw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /> <path d="M21 3v5h-5" /> <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /> <path d="M8 16H3v5" /></symbol>
+<symbol id="i-rows-2" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /> <path d="M3 12h18" /></symbol>
+<symbol id="i-save" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" /> <path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" /> <path d="M7 3v4a1 1 0 0 0 1 1h7" /></symbol>
+<symbol id="i-scroll-text" viewBox="0 0 24 24"><path d="M15 12h-5" /> <path d="M15 8h-5" /> <path d="M19 17V5a2 2 0 0 0-2-2H4" /> <path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3" /></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34" /> <circle cx="11" cy="11" r="8" /></symbol>
+<symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2" /> <rect width="20" height="8" x="2" y="14" rx="2" ry="2" /> <line x1="6" x2="6.01" y1="6" y2="6" /> <line x1="6" x2="6.01" y1="18" y2="18" /></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" /> <circle cx="12" cy="12" r="3" /></symbol>
+<symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z" /> <path d="M20 2v4" /> <path d="M22 4h-4" /> <circle cx="4" cy="20" r="2" /></symbol>
+<symbol id="i-square" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /></symbol>
+<symbol id="i-square-slash" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /> <line x1="9" x2="15" y1="15" y2="9" /></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /> <path d="M12 2v2" /> <path d="M12 20v2" /> <path d="m4.93 4.93 1.41 1.41" /> <path d="m17.66 17.66 1.41 1.41" /> <path d="M2 12h2" /> <path d="M20 12h2" /> <path d="m6.34 17.66-1.41 1.41" /> <path d="m19.07 4.93-1.41 1.41" /></symbol>
+<symbol id="i-sun-moon" viewBox="0 0 24 24"><path d="M12 2v2" /> <path d="M14.837 16.385a6 6 0 1 1-7.223-7.222c.624-.147.97.66.715 1.248a4 4 0 0 0 5.26 5.259c.589-.255 1.396.09 1.248.715" /> <path d="M16 12a4 4 0 0 0-4-4" /> <path d="m19 5-1.256 1.256" /> <path d="M20 12h2" /></symbol>
+<symbol id="i-terminal" viewBox="0 0 24 24"><path d="M12 19h8" /> <path d="m4 17 6-6-6-6" /></symbol>
+<symbol id="i-text" viewBox="0 0 24 24"><path d="M21 5H3" /> <path d="M15 12H3" /> <path d="M17 19H3" /></symbol>
+<symbol id="i-trash-2" viewBox="0 0 24 24"><path d="M10 11v6" /> <path d="M14 11v6" /> <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" /> <path d="M3 6h18" /> <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></symbol>
+<symbol id="i-triangle-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" /> <path d="M12 9v4" /> <path d="M12 17h.01" /></symbol>
+<symbol id="i-unplug" viewBox="0 0 24 24"><path d="m19 5 3-3" /> <path d="m2 22 3-3" /> <path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z" /> <path d="M7.5 13.5 10 11" /> <path d="M10.5 16.5 13 14" /> <path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" /></symbol>
+<symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" /> <circle cx="12" cy="7" r="4" /></symbol>
+<symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /> <path d="M16 3.128a4 4 0 0 1 0 7.744" /> <path d="M22 21v-2a4 4 0 0 0-3-3.87" /> <circle cx="9" cy="7" r="4" /></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" /> <path d="m6 6 12 12" /></symbol>
+</svg>
+<div class="pg">
+<header><h1>stationcrew handoff</h1>
+<p>How to build the workspace in plain HTML, CSS and JavaScript. The samples use the prototype’s own stylesheet, <code>app.css</code>. Try the behavior in the <a href="https://claude.ai/artifact/YEspD9vAWG4MFZWpgEqWmK">prototype</a>.</p></header>
+<nav class="jump" aria-label="Sections"><a href="#build">Build</a><a href="#color">Colors</a><a href="#typo">Type and spacing</a><a href="#icon">Icons</a><a href="#comp">Components</a><a href="#pane">Panes</a><a href="#key">Keyboard</a><a href="#aloud">Screen readers</a><a href="#state">States</a><a href="#words">Text</a><a href="#open">Open points</a></nav>
+
+<section class="sec" id="build"><h2>Build</h2>
+<p>No framework is needed. Six libraries are worth adding, because each one replaces months of work or a security risk. Serve them from the local server, not a CDN, so the app works offline.</p>
+<div class="scr"><table class="stk"><thead><tr><th scope="col">Library</th><th scope="col">For</th><th scope="col">Why not by hand</th><th scope="col">License</th></tr></thead><tbody>
+<tr><th scope="row"><code>lucide-static</code> 1.96</th><td>Icons</td><td>One consistent set. Copy only the icons listed below into one SVG file.</td><td>ISC</td></tr>
+<tr><th scope="row"><code>codemirror</code> 6</th><td>Editor</td><td>Large files, undo, search, syntax colors and screen reader support. The prototype’s text box has none of these.</td><td>MIT</td></tr>
+<tr><th scope="row"><code>@codemirror/merge</code></th><td>Compare, changed lines</td><td>Correct line matching. The prototype’s comparison is only good enough for a demo.</td><td>MIT</td></tr>
+<tr><th scope="row"><code>@xterm/xterm</code> 6, <code>@xterm/addon-fit</code></th><td>Terminal</td><td>Escape codes, colors and full-screen programs. Turn on its screen reader mode when the user asks for it.</td><td>MIT</td></tr>
+<tr><th scope="row"><code>marked</code></th><td>Agent replies</td><td>Agents write Markdown.</td><td>MIT</td></tr>
+<tr><th scope="row"><code>dompurify</code></th><td>Agent replies</td><td>Replies can contain text from web pages. Clean the HTML before it enters the page.</td><td>MPL-2.0 or Apache-2.0</td></tr>
+</tbody></table></div>
+<ul class="txt">
+<li><b class="b">Font:</b> Inter, served locally (<code>@fontsource-variable/inter</code>, OFL-1.1), with the system font as fallback.</li>
+<li><b class="b">Browser pane:</b> many sites refuse to load in a frame. Run the page in a browser that the server controls, stream its picture to a <code>&lt;canvas&gt;</code>, and send clicks and keys back. Agents and the user then share one page.</li>
+<li><b class="b">Drawing:</b> the prototype redraws everything on each change. In the app, update only the part that changed. Never replace the editor, terminal or message box while they are in use.</li>
+<li><b class="b">Installed app:</b> a service worker keeps the page, styles, icons and font, so the “not running” screen opens without the server.</li>
+<li><b class="b">Browsers:</b> <code>light-dark()</code> needs Chrome or Edge 123, Safari 17.5 or Firefox 120.</li>
+</ul></section>
+
+<section class="sec" id="color"><h2>Colors</h2><div id="colors"></div>
+<h3>Lowest contrast</h3><div id="contrast"></div>
+<ul class="txt"><li>On a selected row, use <code>--icon</code> instead of <code>--mute</code> for second-level text.</li><li>Don’t put an outlined control on a selected row: <code>--edge</code> falls just under 3:1 there.</li><li>Blue means working or focus. Orange means the user is needed. Never use either for decoration, and never without an icon or a word.</li></ul>
+<div id="tokens"></div></section>
+
+<section class="sec" id="typo"><h2>Type and spacing</h2><p>Size, weight and line height, in Inter. Timers use <code>tabular-nums</code> so they don’t shift.</p><div id="type"></div><h3>Spacing</h3><div id="space"></div><h3>Sizes</h3><div id="sizes"></div></section>
+
+<section class="sec" id="icon"><h2>Icons</h2><p>Lucide, stroke 1.75, round ends, drawn in the text color. Keep each icon to the meaning listed here.</p><h3>Status</h3><div id="icst"></div><h3>Everything else</h3><div id="icons"></div></section>
+
+<section class="sec" id="comp"><h2>Components</h2><div id="cmps"></div></section>
+
+<section class="sec" id="pane"><h2>Panes</h2>
+<div class="dia" role="img" aria-label="Chat list 256 pixels, chat 440 pixels, divider 5 pixels, work takes the rest"><div style="flex:256">Chat list<small>256, folds to 0</small></div><div style="flex:440">Chat<small>440, at least 400</small></div><div style="flex:739;padding:0;align-items:stretch"><div style="flex:1;border:0;border-bottom:1px solid var(--line)">Upper pane<small>the rest, at least 500 wide</small></div><div style="flex:.6;border:0">Lower pane<small>270, at least 120</small></div></div></div>
+<h3>By window width</h3>
+<div class="scr"><table class="stk"><thead><tr><th scope="col">Width</th><th scope="col">Chat list</th><th scope="col">Chat and work</th></tr></thead><tbody>
+<tr><th scope="row">1161 and up</th><td>Beside the chat, foldable</td><td>Side by side</td></tr>
+<tr><th scope="row">1000 to 1160</th><td>Beside the chat; over the page while work is open</td><td>Side by side</td></tr>
+<tr><th scope="row">600 to 999</th><td>Over the page</td><td>One at a time; with work open, chat docks below</td></tr>
+<tr><th scope="row">Under 600</th><td>Over the page</td><td>Same, with tools in a second row and larger targets</td></tr>
+</tbody></table></div>
+<h3>Rules</h3>
+<ul class="txt">
+<li>Chat can’t be closed. Work closes when its last tab closes, and chat then takes the full width, with lines up to 760px.</li>
+<li>Files, browser, crew and full runs open in the upper pane. Terminals open in the lower pane.</li>
+<li>There are two panes at most. The split button disappears when both are open.</li>
+<li>A tool button opens its tool. Pressed again, it puts those tabs away, and the next press brings them back.</li>
+<li>Opening something that is already open goes to its tab. It never opens twice.</li>
+<li>“Full width” puts work above and docks chat below: one status line or the open question, then the message box.</li>
+<li>Team, Connections and Settings cover the work side. Closing them shows the panes as they were.</li>
+<li>Drag a divider, or focus it and use arrow keys. The 5px line has a 13px grab area, so it doesn’t cover the scrollbars. It is the one target under 24px, and the keyboard does the same job.</li>
+<li>Closing a tab with unsaved changes asks first. Closing a pane keeps unsaved text and offers undo.</li>
+</ul>
+<h3>What comes back after a restart</h3>
+<div class="scr"><table class="stk"><thead><tr><th scope="col">Saved</th><th scope="col">For</th><th scope="col">Where</th></tr></thead><tbody>
+<tr><th scope="row">Chat list open, chat width, pane height, theme</th><td>This browser</td><td><code>localStorage</code></td></tr>
+<tr><th scope="row">Open tabs, active tab, split, full width</th><td>Each chat</td><td>Server</td></tr>
+<tr><th scope="row">Message drafts, unsaved file text</th><td>Chat, project</td><td>Server, with a local copy for when it stops</td></tr>
+<tr><th scope="row">Terminal output</th><td>Project, or chat if an agent opened it</td><td>Server. The program itself is gone, so show the old output and a new prompt.</td></tr>
+</tbody></table></div>
+<p>If a saved size no longer fits, use the nearest allowed size and keep the saved one for later. If a file is gone, leave out its tab.</p>
+<div class="pre"><pre tabindex="0" aria-label="layout example">{
+  "chat": "csv",
+  "wide": false,
+  "panes": [
+    { "tabs": ["file:src/export.ts", "crew"], "on": 0 },
+    { "tabs": ["term:tests"], "on": 0 }
+  ]
+}</pre><button type="button" class="ib box" aria-label="Copy layout example" title="Copy" data-copy><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
+</section>
+
+<section class="sec" id="key"><h2>Keyboard</h2><div id="keys"></div><p>None of these is a shortcut that browsers keep for themselves, such as Ctrl+N, Ctrl+T or Ctrl+W. Some have a browser use, so call <code>preventDefault()</code>.</p><h3>Inside a part</h3><div id="keyin"></div></section>
+
+<section class="sec" id="aloud"><h2>Screen readers</h2>
+<ul class="txt">
+<li>Use one polite live region for replies, finished work and results, and one assertive region for questions and failures.</li>
+<li>Say the agent, the chat and the question: “Implementer asks in CSV export: Should the export include refunded orders?” Don’t move focus.</li>
+<li>Don’t read out timers, streaming text or terminal output. Read a reply once, when it is complete.</li>
+<li>If several things finish within 2 seconds, say them as one sentence.</li>
+<li>The message list has <code>role="log"</code> with <code>aria-live="off"</code>, because the regions above do the talking.</li>
+<li>When a control disappears after use, move focus to the next sensible place. After an answer, that is the message box.</li>
+<li>With reduced motion on, the working icon stands still. Its shape and name still say “Working”.</li>
+</ul></section>
+
+<section class="sec" id="state"><h2>States</h2>
+<div class="scr"><table class="stk"><thead><tr><th scope="col">State</th><th scope="col">Shown when</th><th scope="col">What the user can do</th></tr></thead><tbody>
+<tr><th scope="row">First run</th><td>No project has been opened</td><td>Choose a folder or clone. Providers are already being checked below.</td></tr>
+<tr><th scope="row">No provider found</th><td>No provider is ready</td><td>Install or check again. The message box is off and says why.</td></tr>
+<tr><th scope="row">Empty project</th><td>The folder has no files</td><td>Start from one of three goals, or write one</td></tr>
+<tr><th scope="row">Working</th><td>At least one agent runs</td><td>Watch, open a run, stop one, stop all</td></tr>
+<tr><th scope="row">Needs you</th><td>An agent asked a question</td><td>Answer in the chat, the crew, the docked chat or the badge list</td></tr>
+<tr><th scope="row">Failed</th><td>An agent ended with an error</td><td>Try again, give it to another agent, read the run. The card says what happened and whether files changed.</td></tr>
+<tr><th scope="row">Sign-in needed</th><td>A provider signed the user out</td><td>Sign in, or swap provider for this chat. The agent then goes on by itself.</td></tr>
+<tr><th scope="row">Unsaved file</th><td>The text differs from the disk</td><td>Save or discard. The tab shows a dot.</td></tr>
+<tr><th scope="row">File changed while open</th><td>An agent saved a file that has unsaved edits</td><td>Compare, keep mine, use theirs. Never overwrite either version before the user picks.</td></tr>
+<tr><th scope="row">Long lists</th><td>Over about 100 rows</td><td>Search and filters stay in place. Add <code>content-visibility: auto</code> to rows.</td></tr>
+<tr><th scope="row">Server not running</th><td>A connection fails, then again after 2 seconds</td><td>Copy the start command, or try now. The app tries every 5 seconds and returns to the same place.</td></tr>
+</tbody></table></div></section>
+
+<section class="sec" id="words"><h2>Text</h2>
+<p><span id="textn"></span> texts. Words in braces are filled in by the app. Use “1 agent” and “1 line” when the number is one. Show ⌘ in place of Ctrl on macOS.</p>
+<p><button type="button" class="tb" data-copy="text"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg>Copy all as JSON</button></p>
+<div id="text"></div></section>
+
+<section class="sec" id="open" style="padding-bottom:80px"><h2>Open points</h2>
+<ul class="txt">
+<li>The start command. <code>stationcrew start</code> is a placeholder.</li>
+<li>Whether 4 agents at once is the limit for each chat or for the whole app. The design assumes each chat. For the whole app, add a “Waiting for a free agent” status.</li>
+<li>Which install commands to show for each provider. The ones in the prototype need checking against each provider’s own instructions.</li>
+<li>A test with NVDA and VoiceOver. The prototype was checked by keyboard, for names, target sizes and contrast, but not with a screen reader.</li>
+</ul></section>
+</div>
+<div id="live" class="sr" role="status" aria-live="polite"></div>
+<script src="strings.js"></script>
+<script src="spec.js"></script>
+</body>
+</html>

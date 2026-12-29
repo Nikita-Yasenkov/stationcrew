@@ -1,0 +1,32 @@
+// What a chat or an agent run is doing, and how that is shown.
+import { t, icon, setAttr } from "./util.js";
+
+const ICONS = {
+  run: "loader-circle", ask: "message-circle-question-mark", fail: "triangle-alert",
+  stop: "circle-stop", ok: "circle-check", idle: "moon",
+};
+export function showStatus(node, kind) {
+  if (node.kind === kind) return;
+  node.kind = kind;
+  node.className = `st ${kind}`;
+  node.replaceChildren(icon(ICONS[kind]));
+  for (const name of ["aria-label", "title"]) setAttr(node, name, t("st." + kind));
+}
+
+// Runs saved before the server recorded how they ended only have their text.
+export function endOf(kind, outcome, text = "") {
+  if (outcome) return { finished: "ok", failed: "fail" }[outcome] || "stop";
+  if (kind === "stopped") return /^(You stopped this|stopped (from|by)|The controller restarted)/.test(text) || / was (stopped|killed)$/.test(text) ? "stop" : "fail";
+  return /^[a-z][a-z0-9_-]* failed: /.test(text) ? "fail" : "ok";
+}
+
+// Questions in imported history were settled long ago.
+export const asking = (chat) => !chat.working && chat.last_kind === "ask" && chat.count > (chat.imported_count || 0);
+// A failure stops counting once its chat was opened. A question counts until it is answered.
+export const needsYou = (chat) => !chat.archived && (asking(chat) || (chat.unread > 0 && chatStatus(chat) === "fail"));
+export function chatStatus(chat) {
+  if (chat.working) return "run";
+  if (asking(chat)) return "ask";
+  if (chat.last_kind === "stopped") return endOf("stopped", chat.last_outcome, chat.last_text);
+  return chat.unread ? "ok" : "idle";
+}

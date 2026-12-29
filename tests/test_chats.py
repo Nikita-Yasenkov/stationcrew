@@ -309,19 +309,70 @@ class ChatTests(unittest.TestCase):
         self.assertIn("cannot launch", chats.read_events(chat)[-1]["text"])
         self.assertIsNone(agents.chat_loop(chat))
 
-    def test_restart_ends_the_turn_and_hop_limit_does_not_deadlock(self) -> None:
+    def test_restart_ends_the_turn(self) -> None:
         chat = agents.send_chat(None, "Go")["id"]
         self.wait_turns()
         agents.resume_loop()
         self.assertEqual(self.kinds(chat)[-1], ("stopped", "controller"))
-        agents.send_chat(chat, "Carry on")
-        self.wait_turns()
-        agents.save_loop({**agents.chat_loop(chat), "hops": agents.MAX_LOOP_HOPS})
-        worker = threading.Thread(target=self.reply, args=(f"master-c{chat}", "HANDOFF researcher\nTASK: x"), daemon=True)
-        worker.start()
-        worker.join(5)
-        self.assertFalse(worker.is_alive(), "deadlocked at the handoff limit")
-        self.assertIsNone(agents.chat_loop(chat))
+        self.assertEqual(chats.get_chat(chat)["last_outcome"], "interrupted")
+
+    def test_nothing_limits_chats_agents_or_handoffs(self) -> None:
+        ids = [agents.send_chat(None, f"Goal {number}")["id"] for number in range(6)]
+        self.assertEqual(len(agents.active_loops()), 6)
+        chat = ids[0]
+        self.reply(f"master-c{chat}", "\n\n".join(f"HANDOFF researcher\nTASK: Question {number}" for number in range(6)))
+        team_now = [item["who"] for item in agents.chat_detail(chat)["chat"]["working"]["all"]]
+        self.assertEqual(len(team_now), 6)
+        for alias in team_now:
+            self.reply(f"{alias}-c{chat}", "ok")
+        agents.save_loop({**agents.chat_loop(chat), "hops": 500})
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: One more")
+        self.assertEqual(self.turns[-1], (f"researcher-c{chat}", "One more"))
+
+    def test_events_say_how_each_run_ended(self) -> None:
+        chat = agents.send_chat(None, "Compare")["id"]
+        one, two = f"researcher-c{chat}", f"researcher-2-c{chat}"
+        self.reply(f"master-c{chat}", self.PAIR)
+        self.reply(one, "Fine")
+        self.reply(two, "", status="dead", error="limit reached")
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: Again")
+        self.reply(one, "", status="dead", error="crashed")
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: Again")
+        agents.stop_chat(chat)
+        ends = [item.get("outcome") for item in chats.read_events(chat) if item["kind"] in {"result", "stopped"}]
+        self.assertEqual(ends, ["finished", "failed", "failed", "stopped"])
+        self.assertEqual(agents.list_chats()[0]["last_outcome"], "stopped")
+
+    def test_a_question_carries_its_options(self) -> None:
+        chat = agents.send_chat(None, "Export")["id"]
+        self.reply(f"master-c{chat}", "ASK: Include **refunds**?\n\nOPTION: Yes\n- **OPTION:** No, leave them out\nOPTION: Yes")
+        event = chats.read_events(chat)[-1]
+        self.assertEqual((event["kind"], event["question"], event["options"]), ("ask", "Include **refunds**?", ["Yes", "No, leave them out"]))
+        self.assertEqual(event["text"], "Include **refunds**?\n\n- Yes\n- No, leave them out")
+        item = agents.list_chats()[0]
+        self.assertEqual((item["last_text"], item["question"]), ("Include **refunds**?", {"text": event["question"], "options": event["options"]}))
+        agents.send_chat(chat, "Yes")
+        self.assertIsNone(agents.list_chats()[0]["question"])
+        self.reply(f"master-c{chat}", "ASK: Which option: A or B?")
+        self.assertEqual(agents.list_chats()[0]["question"], {"text": "Which option: A or B?", "options": []})
+
+    def test_deleting_a_chat_removes_its_traces_and_keeps_its_number(self) -> None:
+        keep = agents.send_chat(None, "Keep me")["id"]
+        chat = agents.send_chat(None, "Secret plan")["id"]
+        self.reply(f"master-c{chat}", "HANDOFF researcher\nTASK: Secret task")
+        for name in (f"researcher-c{chat}", f"master-c{keep}"):
+            agents.append_log(name, f"[{agents.now_iso()}] YOU: words of {name}")
+        agents.delete_chat(chat)
+        self.assertEqual(self.stopped, [f"researcher-c{chat}"])
+        self.assertEqual([item["id"] for item in agents.list_chats()], [keep])
+        self.assertEqual(set(agents.agent_configs()), {"orchestrator", "researcher", f"master-c{keep}"})
+        left = "".join(path.read_text(encoding="utf-8") for path in agents.STATE_DIR.rglob("*") if path.is_file())
+        self.assertNotIn("Secret", left)
+        self.assertNotIn(f"-c{chat}", left)
+        self.assertIn(f"words of master-c{keep}", left)
+        self.assertEqual(int(agents.send_chat(None, "Next")["id"]), int(chat) + 1)
+        with self.assertRaises(chats.ChatError):
+            agents.delete_chat(chat)
 
     def test_chat_keeps_the_folder_it_started_in(self) -> None:
         chat = agents.send_chat(None, "Go")["id"]
