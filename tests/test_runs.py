@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from stationcrew import agents, chats, runs, security, server, views  # noqa: E402
+from stationcrew import agents, chats, commands, runs, security, server, views  # noqa: E402
 from tests.test_workspace import use_home  # noqa: E402
 
 
@@ -72,6 +72,22 @@ class RunTests(unittest.TestCase):
         old = 'tool: {"readToolCall": {"args": {"path": "C:\\\\work\\\\a.py", "limit": 40}}, "hookAddit'
         self.log(old, old, 'tool: {"awaitToolCall": {"args": {"taskId": "5"')
         self.assertEqual(self.steps(), [("tool", "Read: C:\\work\\a.py"), ("tool", "Await")])
+
+    def test_a_cursor_reply_is_only_its_last_message(self) -> None:
+        said = lambda text: {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}  # noqa: E731
+        first, last = "I'll read the file first.", "HANDOFF tester\nTASK: Check it"
+        for runtime, events, reply in (
+            ("cursor", [said(first), said(last), {"type": "result", "result": first + last}], last),
+            ("cursor", [{"type": "result", "result": last}], last),
+            ("cursor", [said(first), {"type": "result", "result": "Something else"}], "Something else"),
+            ("claude", [said(first), said(last), {"type": "result", "result": last}], last),
+        ):
+            state: dict = {}
+            with mock.patch.object(agents, "append_log"):
+                for event in events:
+                    agents.handle_event("x", runtime, event, state)
+            self.assertEqual(state["last_reply"], reply)
+        self.assertEqual(commands.parse_chat_reply(last)["agent"], "tester")
 
     def test_layouts_and_drafts_are_kept_until_the_chat_is_deleted(self) -> None:
         client = TestClient(server.app, base_url="http://127.0.0.1:8765")

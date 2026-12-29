@@ -1,6 +1,7 @@
 // The user's own terminals. They belong to the project, run on the server, and go on while no page shows them.
 import { t, el, icon, iconButton, setText, setAttr, api, load, save, leaf, copy, MAC } from "./util.js";
 import { toast } from "./toast.js";
+import { fileKey } from "./paths.js";
 
 let all = null, windows = 0;   // the terminals there are; null until the server has said so
 let changed = () => {};
@@ -8,7 +9,12 @@ export const watchTerminals = (run) => { changed = run; };
 export async function loadTerminals() {
   try { ({ terminals: all, windows } = await api("terminals")); changed(); } catch { /* asked again when it is needed */ }
 }
-export const terminalsOf = (root) => (all || []).filter((item) => item.root === (root || "")).map((item) => item.id);
+// Those in any folder of a project, or in the home folder for a chat without one.
+export function terminalsOf(folders) {
+  const roots = folders.length ? folders.map((folder) => fileKey(folder.path)) : [""];
+  return (all || []).filter((item) => roots.includes(item.root && fileKey(item.root))).map((item) => item.id);
+}
+export const terminalRoot = (id) => all?.find((item) => item.id === id)?.root || "";
 export const terminalName = (id) => { const { number } = all?.find((item) => item.id === id) || {}; return number > 1 ? `${t("top.terminal")} ${number}` : t("top.terminal"); };
 export async function newTerminal(root) {
   const { id } = await api("terminals", { root: root || "" });
@@ -157,9 +163,10 @@ export function terminalView(id, { onNew, onGone }) {
       old?.close();
       if (term) { shown.delete(term); term.dispose(); }
     },
-    draw({ chat }) {
-      setText(folder, chat.project ? leaf(chat.project) : t("term.home"));
-      setAttr(folder, "title", chat.project || "");
+    draw({ folders }) {
+      const root = terminalRoot(id);
+      setText(folder, root ? folders.find((item) => fileKey(item.path) === fileKey(root))?.name || leaf(root) : t("term.home"));
+      setAttr(folder, "title", root);
       resize();
     },
   };

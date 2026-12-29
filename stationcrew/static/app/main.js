@@ -160,7 +160,7 @@ function toChat() {
   box.focus(true);
 }
 const TOOL_KEYS = { file: () => keys("E", true), term: () => keys("J") };
-const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(openChat()?.project).includes(tab.slice(5)) || !terminalsLoaded) : ["crew", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
+const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(foldersOf(openChat())).includes(tab.slice(5)) || !terminalsLoaded) : ["crew", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
 
 /* ---------- menus ---------- */
 let sideBefore = "chat";   // where a narrow window goes back to

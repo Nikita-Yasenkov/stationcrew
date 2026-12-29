@@ -1497,7 +1497,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         links = "[...document.querySelectorAll('.log a[data-path]')]"
         await self.js(f"{links}[0].click()")
         await self.until("document.querySelector('dialog h2')?.innerText === 'Which README.md?'")
-        self.assertEqual(await self.js("[...document.querySelectorAll('.choice button')].map(e => e.innerText.trim())"), ["web/README.md", "api/README.md"])
+        self.assertEqual(await self.js("[...document.querySelectorAll('.choice button')].map(e => e.textContent.trim())"), ["web/README.md", "api/README.md"])
         await self.js("[...document.querySelectorAll('dialog button')].at(-1).click()")
         await self.until("!document.querySelector('dialog')")
         self.assertEqual(await self.js(tabs), ["README.md*"])
@@ -1801,6 +1801,60 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await self.js("document.querySelector('.tooling [aria-label=Terminal]').click()")
             await self.until(f"JSON.stringify({shown}) === {json.dumps(json.dumps(tabs, separators=(',', ':')))}")
         self.assertEqual([item["alive"] for item in shared.listed()], [True, True])
+
+    async def test_terminals_in_several_folders(self) -> None:
+        web, api = await self.shops()
+        shell = [shutil.which("powershell"), "-NoLogo", "-NoProfile"] if sys.platform == "win32" else ["/bin/sh"]
+        patch = mock.patch.object(terminals, "shell", return_value=shell)
+        patch.start()
+        self.addCleanup(patch.stop)
+        shared = server.app.state.terminals
+        tabs = "[...document.querySelectorAll('.work:not(.manage) [role=tab]')].map(e => e.innerText.replace(/\\s+/g, ' ').trim() + (e.ariaSelected === 'true' ? '*' : '')).join()"
+        foot = "[...document.querySelectorAll('.note.foot')].find(e => e.offsetParent)?.querySelector('.grow')"
+        text = "[...document.querySelectorAll('.screen')].find(e => e.offsetParent)?.querySelector('.xterm-rows')?.innerText.replaceAll('\\xa0', ' ')"
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.until(f"{tabs} === ''")
+        # It asks for the folder. Cancel opens nothing.
+        await self.browser.press(self.tab, "Control+j")
+        await self.until("document.querySelector('dialog h2')?.innerText === 'Open a terminal in which folder?'")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.choice button')].map(e => e.textContent.trim())"), ["web", "api"])
+        await self.js("[...document.querySelectorAll('dialog button')].at(-1).click()")
+        await self.until("!document.querySelector('dialog')")
+        self.assertEqual(shared.listed(), [])
+        await self.browser.press(self.tab, "Control+j")
+        await self.until("document.querySelector('.choice')")
+        await self.js("[...document.querySelectorAll('.choice button')][1].click()")
+        await self.until(f"{tabs} === 'Terminal api*' && {foot}?.innerText === 'api'")
+        await self.js("[...document.querySelectorAll('.own [aria-label=\"New terminal\"]')].find(e => e.offsetParent).click()")
+        await self.until("document.querySelector('.choice')")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{tabs} === 'Terminal api,Terminal web*' && {foot}.title === {json.dumps(str(web))}")
+        self.assertEqual([item["root"] for item in shared.listed()], [str(api), str(web)])
+        await self.until(f"{text}?.trim()", 20)
+        await self.type("echo in-$((Get-Location | Split-Path -Leaf))" if sys.platform == "win32" else "echo in-$(basename $PWD)")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{text}.includes('in-web')", 20)
+
+        async def restart() -> None:
+            await shared.stop()
+            server.app.state.terminals = terminals.Terminals()
+
+        # After a restart both are back, each with its folder and what it showed.
+        await self.browser.navigate(self.tab, "about:blank")
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(restart(), shared.loop))
+        await self.reload()
+        await self.until(f"{tabs} === 'Terminal api,Terminal web*' && {foot}?.innerText === 'web' && {text}?.trim()", 20)
+        self.assertIn("in-web", "".join(item.text for item in server.app.state.terminals.all.values()))
+        # A chat that only has the second folder shows only that one, and doesn't ask.
+        await self.open("2")
+        await self.browser.press(self.tab, "Control+j")
+        await self.until(f"{tabs} === 'Terminal*' && {foot}?.innerText === 'api'")
+        await self.js("[...document.querySelectorAll('.own [aria-label=\"New terminal\"]')].find(e => e.offsetParent).click()")
+        await self.until(f"{tabs} === 'Terminal,Terminal 2*'")
+        await self.open("1")
+        await self.js("document.querySelector('[aria-label=\"Close Terminal web\"]').click()")
+        await self.until("document.querySelector('.toast')?.innerText.includes('Closed Terminal web')")
 
     async def test_using_a_live_page(self) -> None:
         class Site(BaseHTTPRequestHandler):

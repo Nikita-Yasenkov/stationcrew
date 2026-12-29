@@ -206,6 +206,7 @@
   "term.noScreen": "The terminal could not be loaded. Reload the page to try again.",
   "term.reader": "Screen reader mode",
   "term.wait": "Starting…",
+  "term.where": "Open a terminal in which folder?",
   "time.bar": "How long each agent worked",
   "time.lost": "Cut off",
   "toast.archived": "Archived {name}",

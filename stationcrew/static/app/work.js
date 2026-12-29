@@ -6,9 +6,9 @@ import { crewView } from "./crew.js";
 import { runView } from "./run-view.js";
 import { filesView, fileView } from "./files.js";
 import { webView } from "./web.js";
-import { terminalView, terminalName, terminalsOf, loadTerminals, newTerminal, closeTerminal } from "./terminal.js";
+import { terminalView, terminalName, terminalRoot, terminalsOf, loadTerminals, newTerminal, closeTerminal } from "./terminal.js";
 import { toast } from "./toast.js";
-import { ask } from "./dialog.js";
+import { ask, choose } from "./dialog.js";
 import { docOf, readDoc, saveDoc, discard, unsaved, fileMarks } from "./docs.js";
 import { apart, fileKey, join, placeIn, same, tabPath } from "./paths.js";
 
@@ -124,16 +124,24 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
     if (j < pane.on || pane.on === pane.tabs.length) pane.on -= 1;
     change(next, { pane: i });
     if (kindOf(tab) === "term") {
+      const where = folderOf(tab);
       try {
         const { name, undo } = await closeTerminal(restOf(tab));
-        toast(t("toast.term", { name }), async () => { try { await undo(); if (id === chat) showTerminal(tab); } catch (error) { toast(error.message); } });
+        toast(t("toast.term", { name: where ? `${name} ${where}` : name }), async () => { try { await undo(); if (id === chat) showTerminal(tab); } catch (error) { toast(error.message); } });
       } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
     }
   }
   function showTerminal(tab) { open(tab); viewOf(tab).focus(); }
+  const folderOf = (tab) => (folders.length > 1 && folders.find((folder) => same(folder.path, terminalRoot(restOf(tab))))?.name) || "";
   async function addTerminal() {
-    const chat = id;
-    try { const made = await newTerminal(project); if (id === chat) showTerminal(`term:${made}`); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
+    const chat = id, here = folders.filter((folder) => folder.exists);
+    let root = project;
+    if (folders.length > 1 && here.length) {
+      const picked = here.length === 1 ? here[0] : await choose({ title: t("term.where"), items: here.map(({ path, name }) => ({ icon: "folder", label: name, title: path, path })) });
+      if (!picked || id !== chat) return;
+      root = picked.path;
+    }
+    try { const made = await newTerminal(root); if (id === chat) showTerminal(`term:${made}`); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
   }
   // The project's terminals, or a first one.
   async function bringTerminals() {
@@ -141,7 +149,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
     const last = here().at(-1) || away.get(`${id} term`)?.on;
     await loadTerminals();
     if (id !== chat) return;
-    const tabs = terminalsOf(project).map((item) => `term:${item}`);
+    const tabs = terminalsOf(folders).map((item) => `term:${item}`);
     if (!tabs.length) { await addTerminal(); return; }
     for (const tab of tabs) if (!placeOf(tab)) open(tab);
     showTerminal(tabs.includes(last) ? last : tabs.at(-1));
@@ -229,7 +237,12 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
         e.preventDefault();
         select(tab);
         paneMenu(i, more, e.pointerType || e.clientX || e.clientY ? [e.clientX, e.clientY] : undefined);
-      }, onauxclick: (e) => { if (e.button === 1) close(i, tab); } }, button, shut), { button, marks, nameFile() {
+      }, onauxclick: (e) => { if (e.button === 1) close(i, tab); } }, button, shut), { button, marks, nameTerminal() {
+        const name = folderOf(tab);
+        setText(where, name);
+        setAttr(button, "title", `${info.label} · ${name ? terminalRoot(restOf(tab)) : info.scope}`);
+        for (const key of ["aria-label", "title"]) setAttr(shut, key, `${t("pane.close")} ${info.label}${name && ` ${name}`}`);
+      }, nameFile() {
         const { folder, inner, full } = placeIn(folders, restOf(tab)), apartBy = labels.get(restOf(tab)) || "";
         setText(where, apartBy);
         setAttr(button, "title", `${!folder ? full : folders.length > 1 ? `${folder.name}/${inner}` : inner} · ${info.scope}`);
@@ -255,7 +268,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onAct, onG
         arrange(list, state.tabs.map((tab, j) => {
           if (!tabs.has(tab)) tabs.set(tab, makeTab(tab));
           const part = tabs.get(tab), on = j === state.on;
-          if (isFile(tab)) part.nameFile();
+          if (isFile(tab)) part.nameFile(); else if (kindOf(tab) === "term") part.nameTerminal();
           part.classList.toggle("on", on);
           if (part.button.getAttribute("aria-selected") !== String(on)) { setAttr(part.button, "aria-selected", on); if (on) requestAnimationFrame(() => part.scrollIntoView({ block: "nearest", inline: "nearest" })); }
           setAttr(part.button, "tabindex", on ? 0 : -1);

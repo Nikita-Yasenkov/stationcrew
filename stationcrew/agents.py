@@ -881,7 +881,12 @@ def handle_event(name: str, runtime: str, event: dict[str, Any], state: dict[str
     if etype == "result":
         text = event.get("result") or extract_text(event)
         if text:
-            state["last_reply"] = text if isinstance(text, str) else extract_text(text)
+            text = text if isinstance(text, str) else extract_text(text)
+            last = (state.get("last_reply") or "").strip()
+            # Cursor joins all messages of the turn without a break, which hides a command in the last one.
+            # As with the other providers, only the last message is the reply.
+            if not (runtime == "cursor" and last and text.rstrip().endswith(last)):
+                state["last_reply"] = text
         if event.get("is_error"):
             state["last_error"] = state.get("last_reply") or "run failed"
             append_log(name, f"[{now_iso()}] ERROR: {state['last_error']}")
