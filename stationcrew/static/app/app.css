@@ -86,7 +86,7 @@ svg { width: 17px; height: 17px; flex: none; display: block; fill: none; stroke:
 .ch b { font-weight: 600; }
 .ch .now { display: block; font-size: 13px; color: var(--mute); }
 .ch[aria-current] .now, .ch[aria-current] .num, .ch[aria-current] .st.idle { color: var(--icon); }
-.ch .now.ask, .ch[aria-current] .now.ask { color: var(--ask); }
+.ch .now.ask, .ch[aria-current] .now.ask, .ch .now.sign, .ch[aria-current] .now.sign { color: var(--ask); }
 .ch .now.fail { color: var(--bad); }
 .cm { position: absolute; right: 6px; top: 4px; width: 28px; height: 26px; opacity: 0; background: var(--hover); }
 .cr:hover .cm, .cr:focus-within .cm, .cm[aria-expanded=true] { opacity: 1; }

@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -19,6 +21,8 @@ INSTALL = {
 }
 STATUS = {"claude": ["auth", "status", "--json"], "codex": ["login", "status"], "cursor": ["status", "--format", "json"]}
 SIGN_IN = {"claude": ["auth", "login"], "codex": ["login"], "cursor": ["login"]}
+ASKING = {item.id: threading.Lock() for item in agents.PROVIDERS}
+ANSWERS: dict[str, tuple[float, bool]] = {}
 PROGRAM = {"claude": "claude", "codex": "codex", "cursor": "agent"}
 
 
@@ -52,6 +56,16 @@ def _signed_in(provider: str, path: str) -> bool | None:
     except (ValueError, KeyError, TypeError):
         return None
     return answer if isinstance(answer, bool) else None
+
+
+def signed_out(provider: str) -> bool:
+    """Whether the provider clearly says so. Agents that fail together share one answer."""
+    with ASKING[provider]:
+        at, answer = ANSWERS.get(provider, (0.0, False))
+        if time.monotonic() - at > 5 or not at:
+            answer = check(provider)["state"] == "sign"
+            ANSWERS[provider] = (time.monotonic(), answer)
+        return answer
 
 
 def check(provider: str) -> dict[str, Any]:

@@ -1,7 +1,9 @@
 // The cards for things that wait for the user: an agent's question, and work that failed.
 import { t, el, icon, iconButton, setText, agentName } from "./util.js";
 import { markdown } from "./markdown.js";
-import { silentText } from "./status.js";
+import { silentText, signText } from "./status.js";
+import { NAMES, offerOf } from "./models.js";
+import { signInTo, waits } from "./providers.js";
 
 // onAnswer(text, question) returns true once the answer is sent.
 export function questionCard({ who, text, options = [], asked, chat, onAnswer }) {
@@ -21,7 +23,7 @@ export function questionCard({ who, text, options = [], asked, chat, onAnswer })
   function choices(focus) {
     const write = iconButton("pencil", t("ask.write"), writing, { class: "ib box" });
     row.replaceChildren(...(options.length
-      ? [...options.map((option, i) => el("button", { type: "button", class: `tb long ${i ? "" : "pri"}`, onclick: () => answer(option) }, option)), write]
+      ? [...options.map((option, i) => el("button", { type: "button", class: `tb long ${i ? "" : "pri"}`, onclick: () => answer(option) }, option.replace(/`|\*\*/g, ""))), write]
       : [el("button", { type: "button", class: "tb pri", onclick: writing }, icon("pencil"), t("ask.write"))]));
     if (focus) row.lastElementChild.focus();
   }
@@ -61,6 +63,24 @@ export function silentCard({ who, doing, chat, onAct, onGive, onOpen, ...agent }
     el("p", { class: "mute" }, t("job.silentNote"), doing ? el("span", {}, ` ${t("job.lastStep")} `, el("code", {}, doing)) : null), row);
   card.draw = (next) => setText(title, silentText({ who, ...next }));
   card.draw(agent);
+  return card;
+}
+
+// A provider that is signed out, and the agents it pauses. They go on by themselves once the user has signed in.
+export function signCard({ provider, who, chat, onSwap, onOpen }) {
+  const names = who.map(agentName), note = el("p", { class: "mute", role: "status" });
+  const others = Object.keys(NAMES).filter((id) => id !== provider).map((id) => [id, el("button", { type: "button", class: "tb", onclick: () => press(row, () => onSwap(who, id)) }, t("sign.swap", { provider: NAMES[id] }))]);
+  const row = el("div", { class: "row wrap" },
+    el("button", { type: "button", class: "tb pri", onclick: () => press(row, async () => { await signInTo(provider); card.draw(); return false; }) }, t("sign.in")),
+    ...others.map(([, button]) => button),
+    onOpen ? iconButton("scroll-text", t("fail.open"), onOpen, { class: "ib box" }) : null);
+  const title = signText({ provider });
+  const card = el("section", { class: "card", "aria-label": title + (chat ? `: ${chat.title}` : "") },
+    el("h3", {}, icon("log-in"), title),
+    chat ? el("a", { class: "where", href: `#/chat/${encodeURIComponent(chat.id)}` }, chat.title) : null,
+    el("p", {}, names.length > 1 ? t("sign.many", { agents: names.join(", ") }) : t("sign.body", { agent: names[0] })), note, row);
+  card.draw = () => { setText(note, waits(provider) ? t("sign.wait") : ""); note.hidden = !waits(provider); for (const [id, button] of others) button.hidden = !offerOf(id)?.available; };
+  card.draw();
   return card;
 }
 

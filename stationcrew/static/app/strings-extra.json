@@ -153,6 +153,7 @@
   "set.revive": "Restart agents that seem stuck",
   "set.reviveNote": "After 10 minutes without a sign of life, an agent is stopped and told to go on. This happens once in each request; after that you are asked. When this is off, you are always asked.",
   "set.work": "Agents",
+  "sign.many": "{agents} are paused and will go on from the same point.",
   "skill.all": "All skills",
   "skill.files": "Other files ({n})",
   "skill.find": "Find a skill",

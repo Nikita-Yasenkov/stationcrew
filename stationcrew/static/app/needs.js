@@ -1,10 +1,10 @@
 // The button that counts the chats waiting for the user, and the list it opens. Questions can be answered there.
 import { t, el, icon, setText, setAttr, arrange, keys } from "./util.js";
 import { openPanel, closeMenu } from "./menu.js";
-import { questionCard, failureCard, jobCard, silentCard } from "./cards.js";
-import { questions, held, needsYou, silent } from "./status.js";
+import { questionCard, failureCard, jobCard, silentCard, signCard } from "./cards.js";
+import { questions, held, needsYou, silent, signs } from "./status.js";
 
-export function needsButton({ onAnswer, onDone, onAct, onGive }) {
+export function needsButton({ onAnswer, onDone, onAct, onGive, onSwap }) {
   const count = el("span"), quiet = icon("bell"), loud = icon("message-circle-question-mark");
   const button = el("button", { type: "button", class: "att", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: open }, quiet, count);
   const none = el("p", { class: "mute" }, t("say.none"));
@@ -28,6 +28,7 @@ export function needsButton({ onAnswer, onDone, onAct, onGive }) {
         return true;
       } }))),
       ...silent(chat).map((agent) => { const card = kept(`silent ${agent.who} ${agent.doing}`, () => silentCard({ ...agent, chat, onAct: deal(chat), onGive: give })); card.draw(agent); return card; }),
+      ...signs(chat).map((sign) => { const card = kept(`sign ${sign.provider} ${sign.who}`, () => signCard({ ...sign, chat, onSwap: (who, id) => onSwap(who, id, chat) })); card.draw(); return card; }),
       ...(held(chat) ? chat.jobs.filter((job) => job.restarted) : []).map((job) => kept(`job ${job.who} ${chat.count}`, () => jobCard({ ...job, text: "", chat, onAct: deal(chat), onGive: give }))),
     ];
     return found.length ? found : [kept(`fail ${chat.count}`, () => failureCard({ text: chat.last_text, chat }))];

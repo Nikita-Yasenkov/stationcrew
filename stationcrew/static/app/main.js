@@ -6,7 +6,7 @@ import { conversation } from "./conversation.js";
 import { composer } from "./composer.js";
 import { startView } from "./start.js";
 import { downScreen } from "./down.js";
-import { loadModels, presets } from "./models.js";
+import { loadModels, presets, NAMES } from "./models.js";
 import { crewOf } from "./crew.js";
 import { dock } from "./dock.js";
 import { loadViews, sendViews, forgetView } from "./views.js";
@@ -19,7 +19,8 @@ import { openPalette } from "./palette.js";
 import { toast, toastFocus } from "./toast.js";
 import { loadEdits, sendEdits, watchDocs, unsaved } from "./docs.js";
 import { say, sayNow } from "./say.js";
-import { questions, held, needsYou, endOf, silent } from "./status.js";
+import { poll as pollSignIns } from "./providers.js";
+import { questions, held, needsYou, endOf, silent, signs, signText } from "./status.js";
 
 const $ = (id) => document.getElementById(id), root = document.documentElement;
 const wide = matchMedia("(min-width: 1000px)");
@@ -330,12 +331,20 @@ async function giveMenu(who, button, all = false, chat = openChat()) {
   const own = members.find((member) => member.alias === who)?.copy_of || who;
   const team = [...new Set([...presets().filter((agent) => !agent.master).map((agent) => agent.name), ...members.map((member) => member.alias)])].filter((name) => !["master", who, own].includes(name) && !copies.has(name));
   const working = chat.working?.all?.find((item) => item.who === who);
-  const others = chat.working?.all?.some((item) => item.who !== who) || chat.jobs?.some((item) => item.who !== who && ["stopped", "asking"].includes(item.state));
+  const others = chat.working?.all?.some((item) => item.who !== who) || chat.jobs?.some((item) => item.who !== who && ["stopped", "asking", "sign"].includes(item.state));
   const alone = new Set(others ? presets().filter((agent) => agent.parallel === false).map((agent) => agent.name) : []);
   openMenu(button, [
-    ...(all ? [...(working?.silent ? [{ icon: "activity", label: t("job.wait"), run: () => act(who, "wait", chat) }] : []), ...(["stopped", "asking"].includes(job?.state) ? [{ icon: "arrow-right", label: t("job.skip"), run: () => act(who, "skip", chat) }] : []), { icon: "scroll-text", label: t("fail.open"), run: () => openRun(who) }] : []),
+    ...(all ? [...(working?.silent ? [{ icon: "activity", label: t("job.wait"), run: () => act(who, "wait", chat) }] : []), ...(["stopped", "asking", "sign"].includes(job?.state) ? [{ icon: "arrow-right", label: t("job.skip"), run: () => act(who, "skip", chat) }] : []), { icon: "scroll-text", label: t("fail.open"), run: () => openRun(who) }] : []),
     ...(who === "master" ? [] : [...(all ? ["-"] : []), { head: t("fail.give") }, ...(team.length ? team.map((name) => ({ icon: "bot", label: agentName(name), off: alone.has(name), title: alone.has(name) ? t("job.alone") : null, run: () => act(who, "give", chat, { to: name }) })) : [{ icon: "bot", label: t("crew.none"), off: true, run() {} }])]),
   ], t(all ? "crew.more" : "fail.give", { agent: agentName(who) }));
+}
+// Every agent the signed-out provider pauses goes on with another one.
+async function swap(team, provider, chat = openChat()) {
+  for (const who of team) {
+    if (!await act(who, "swap", chat, { to: provider })) return false;
+    toast(t("toast.swap", { agent: agentName(who), provider: NAMES[provider] }));
+  }
+  return true;
 }
 const membersNow = () => talkReady() ? talk.members : [];
 function getModel(who) {
@@ -357,7 +366,7 @@ function build() {
   const projectButton = el("button", { type: "button", class: "pick project", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => menuOpen() ? closeMenu() : projectMenu() }, icon("folder"), projectName, icon("chevron-down"));
   const settings = el("span", { class: "row settings", role: "group", "aria-label": t("app.manage") }, ...manageButtons());
   const chatButton = el("button", { type: "button", class: "pick", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => chatMenu(openChat(), chatButton) }, icon("message-square"), chatName, icon("chevron-down"));
-  needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true), onAct: act, onGive: giveMenu });
+  needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true), onAct: act, onGive: giveMenu, onSwap: swap });
   const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette);
   const back = iconButton("message-square", t("top.back"), toChat, { "aria-pressed": "false" });
   const toolButtons = Object.entries(TOOLS).map(([kind, [name, label]]) => Object.assign(iconButton(name, t(label), () => toggleTool(kind), { "aria-pressed": "false" }), { kind }));
@@ -369,7 +378,7 @@ function build() {
   const start = startView({ onChoose: pickFolder, onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };
   down = downScreen({ onTry: () => tick(true) });
-  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu });
+  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap });
   docked = dock({ onAnswer: answerHere, onOpen: toChat });
   work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onAct: act, onGive: giveMenu, onQuestion: (who) => { if (isDocked() || !wide.matches) toChat(); log.focusCard(who); }, onFile: (path) => work.openFile(path) });
   manage = manageArea({ onChange: () => {
@@ -429,11 +438,12 @@ function draw() {
 let known = null;   // chat -> how far it was when last looked at
 function announce() {
   const before = known;
-  known = new Map(chats.map((chat) => [chat.id, { count: chat.count, updated: chat.updated, silent: silent(chat).map((agent) => agent.who) }]));
+  known = new Map(chats.map((chat) => [chat.id, { count: chat.count, updated: chat.updated, silent: silent(chat).map((agent) => agent.who), signs: signs(chat).map((sign) => sign.provider) }]));
   if (!before) return;
   for (const chat of chats) {
     const old = before.get(chat.id) || { count: 0, updated: "" }, here = talk?.chat.id === chat.id;
     for (const agent of silent(chat)) if (!old.silent?.includes(agent.who)) sayNow(t("say.silent", { agent: agentName(agent.who), chat: chat.title }));
+    for (const sign of signs(chat)) if (!old.signs?.includes(sign.provider)) sayNow(`${signText(sign)}: ${chat.title}`);
     if (chat.count <= old.count) continue;
     // The list has every open question, and only the latest message.
     const asks = here ? [] : questions(chat).filter((question) => question.asked > old.count);
@@ -497,6 +507,7 @@ async function check() {
     if (openId() && !openChat()) location.replace("#/new");
     await loadTalk();
     announce();
+    if (chats.some((chat) => signs(chat).length)) pollSignIns();
     draw();
     sendViews();
     sendEdits();

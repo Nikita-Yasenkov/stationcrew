@@ -1,6 +1,6 @@
 // The chat list: every chat, grouped by project. Rows are kept and updated in place.
 import { t, el, icon, iconButton, setText, setAttr, arrange, clock, leaf, parts, agentName, plain, load, save } from "./util.js";
-import { showStatus, chatStatus, questions, questionText, held, silent, silentText } from "./status.js";
+import { showStatus, chatStatus, questions, questionText, held, silent, silentText, signs, signText } from "./status.js";
 
 const newsText = (n) => n ? t("list.unread", { n }) : "";
 const pathKey = (path) => (/^([a-z]:|\\\\)/i.test(path) ? path.toLowerCase() : path).replaceAll("\\", "/");
@@ -9,6 +9,7 @@ function nowText(chat) {
   const team = chat.working?.all || [], [quiet] = silent(chat), [question] = questions(chat);
   if (question) return questionText(question);
   if (quiet) return silentText(quiet);
+  if (signs(chat).length) return signText(signs(chat)[0]);
   if (team.length > 1) return t("list.working", { n: team.length });
   if (chat.working) return t("dock.one", { agent: agentName(chat.working.who) });
   if (held(chat)) return t("job.stopped", { agent: chat.jobs.map((job) => agentName(job.who)).join(", ") });
@@ -51,7 +52,7 @@ function makeGroup(onFold) {
     setAttr(head, "title", path || label);
     setAttr(head, "aria-expanded", open);
     setAttr(list, "aria-label", label);
-    const kinds = chats.map(chatStatus), urgent = ["ask", "fail", "run"].find((kind) => kinds.includes(kind));
+    const kinds = chats.map(chatStatus), urgent = ["ask", "sign", "fail", "run"].find((kind) => kinds.includes(kind));
     status.hidden = open || !urgent;
     setText(news, open ? "" : newsText(chats.reduce((sum, chat) => sum + chat.unread, 0)));
     if (urgent) showStatus(status, urgent);

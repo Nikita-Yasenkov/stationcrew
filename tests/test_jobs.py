@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
 
 from stationcrew import agents  # noqa: E402
 from stationcrew import chats  # noqa: E402
+from stationcrew import providers  # noqa: E402
 import test_loops  # noqa: E402
 
 STEPS = int(os.environ.get("JOB_STEPS") or 150)
@@ -56,6 +57,11 @@ if "no sign of life" in text or mode == "fine":
     out(type="result", result="DONE: went on" if name.startswith("master") else "Went on")
 elif mode == "asks" and not name.startswith("master"):
     out(type="result", result="Used CSV" if "Their answer:\nCSV" in text else "ASK: Which format?\nOPTION: CSV")
+elif mode == "signed":  # the file says who is signed out
+    import pathlib
+    if pathlib.Path(name.split("-")[0] + ".out").exists():
+        out(type="result", is_error=True, result="Not logged in"); sys.exit(1)
+    out(type="result", result=("DONE: ok" if "RESULT from" in text else "HANDOFF researcher\nTASK: Look") if name.startswith("master") else "Looked")
 elif mode == "leaves":  # a program it started keeps the output open
     out(type="result", result="DONE: ready")
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], stdin=subprocess.DEVNULL, cwd=sys.prefix)
@@ -96,9 +102,11 @@ class JobTests(unittest.TestCase):
             state = agents.read_state(name)
             if not agents.is_run(state, run):
                 return
-            state.update(status="dead" if failed else "idle", last_reply=text, last_error="limit" if failed else None)
+            state.update(status="dead" if failed else "idle", last_reply=text, last_error="limit" if failed else None, signed_out=self.next_sign(name) if failed else "")
             agents.write_state(name, state)
         agents.continue_loop(name, run=run)
+
+    next_sign = staticmethod(lambda name: "")  # the provider that is signed out, for a run that fails
 
     def settle(self) -> None:
         """Wait until every started worker is done. Finishing one can start the next."""
@@ -378,6 +386,83 @@ class JobTests(unittest.TestCase):
         self.assertEqual([(event["kind"], event["text"]) for event in chats.read_events(chat)][2:5:2], [("ask", "Which format?\n\n- CSV"), ("handoff", "Look")])
         self.assertIn("Used CSV", [event["text"] for event in chats.read_events(chat)])
 
+    def signed(self, out: set[str]) -> None:
+        """Providers in the set are signed out."""
+        self.out = out
+        check = lambda runtime: {"id": runtime, "name": agents.provider_name(runtime), "state": "sign" if runtime in self.out else "ready", "known": True}
+        for target, name, value in ((providers, "check", check), (providers, "ANSWERS", {}), (agents, "SIGN_SECONDS", 0.2)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(lambda: [thread.join(timeout=5) for thread in list(agents.SIGN_WATCH)])
+
+    def paused(self, chat: str) -> list[tuple[str, str]]:
+        return [(job["who"], job["provider"]) for job in agents.chat_detail(chat)["chat"]["jobs"] if job["state"] == "sign"]
+
+    def test_signed_out_agents_pause_and_go_on_by_themselves(self) -> None:
+        self.signed({"claude"})
+        flags = [self.root / "project" / f"{who}.out" for who in ("master", "researcher")]
+        flags[0].parent.mkdir(exist_ok=True)
+        for flag in flags:
+            flag.touch()
+        with mock.patch.object(agents, "agent_cwd", return_value=flags[0].parent):
+            chat = self.hanging("signed", 60)
+            # First the master, before anything else happened.
+            self.wait(lambda: self.paused(chat) == [("master", "claude")])
+            self.assertIsNone(agents.chat_detail(chat)["chat"]["working"])
+            agents.resume_loop()  # it survives a restart
+            self.assertEqual(self.paused(chat), [("master", "claude")])
+            flags[0].unlink()
+            self.out.clear()
+            self.wait(lambda: not self.paused(chat))
+            self.out.add("claude")
+            providers.ANSWERS.clear()
+            # Then the agent it hands the work to.
+            self.wait(lambda: self.paused(chat) == [("researcher", "claude")])
+            time.sleep(0.6)
+            self.assertEqual(self.paused(chat), [("researcher", "claude")], "still signed out")
+            flags[1].unlink()
+            self.out.clear()
+            self.assertEqual(self.finished(chat), "ok")
+        events = chats.read_events(chat)
+        self.assertEqual([(event["outcome"], event["text"]) for event in events if event["kind"] == "result"], [("paused", "researcher is paused, because Claude Code is signed out."), ("finished", "Looked")])
+        self.assertFalse(any(event["kind"] == "stopped" for event in events))
+
+    def test_another_failure_is_still_a_failure(self) -> None:
+        self.signed(set())
+        flag = self.root / "project" / "master.out"
+        flag.parent.mkdir(exist_ok=True)
+        flag.touch()
+        with mock.patch.object(agents, "agent_cwd", return_value=flag.parent):
+            chat = self.hanging("signed", 60)
+            self.assertIn("Not logged in", self.finished(chat))
+        self.assertEqual(chats.get_chat(chat)["last_outcome"], "failed")
+
+    def test_another_provider_takes_over_from_a_signed_out_one(self) -> None:
+        self.signed({"claude", "cursor"})
+        chat = self.begin(self.THREE)
+
+        def fails(alias: str) -> None:
+            self.end(self.turn(alias), "", True)
+
+        self.next_sign = lambda name: "claude"
+        for alias in ("researcher", "researcher-2"):
+            fails(alias)
+        self.assertEqual(self.paused(chat), [("researcher", "claude"), ("researcher-2", "claude")])
+        self.assertEqual([item["who"] for item in agents.chat_detail(chat)["chat"]["working"]["all"]], ["researcher-3"])
+        with self.assertRaisesRegex(agents.AgentError, "Cursor is signed out too"):
+            agents.swap_provider(chat, "researcher", "cursor")
+        agents.swap_provider(chat, "researcher", "codex")
+        self.settle()
+        # The copies follow the agent they were made from, so both go on.
+        self.assertEqual(self.paused(chat), [])
+        self.assertEqual(agents.with_model(agents.require_agent(f"researcher-c{chat}"))["runtime"], "codex")
+        for alias in ("researcher", "researcher-2", "researcher-3"):
+            self.end(self.turn(alias), f"{alias} did it", False)
+        prompt = self.last()[1]
+        for part in ("researcher did it", "researcher-2 did it", "researcher-3 did it"):
+            self.assertIn(part, prompt)
+
     def test_a_silent_master_is_restarted(self) -> None:
         chat = self.hanging("hang")
         self.assertEqual([item["who"] for item in self.wait(lambda: self.silent(chat))], ["master"])
@@ -467,6 +552,10 @@ class JobTests(unittest.TestCase):
         dice, count = random.Random(SEED), 0
         self.addCleanup(setattr, agents, "stop_agent", agents.stop_agent)
         agents.stop_agent = lambda name: None  # there is no process
+        self.next_sign = lambda name: dice.choice(["", "claude"])
+        watch = mock.patch.object(agents, "watch_sign_ins")
+        watch.start()
+        self.addCleanup(watch.stop)
         chat = agents.send_chat(None, "say-0.")["id"]
         self.settle()
 
@@ -499,6 +588,8 @@ class JobTests(unittest.TestCase):
                     actions.append((self.end, (turn, *answer(turn, count))))
                 elif what < 0.92:
                     actions.append((agents.send_chat, (chat, f"say-{count}.")))
+                elif what < 0.935:
+                    actions.append((agents.go_on_signed_in, ({"claude"},)))
                 elif what < 0.95:
                     actions.append((agents.stop_chat, (chat,)))
                 elif not actions:
@@ -514,7 +605,9 @@ class JobTests(unittest.TestCase):
             loop = agents.chat_loop(chat)
             if loop:
                 waiting = agents.waiting_names(loop)
-                stopped = [job for job in (loop["jobs"] or {}).values() if job["state"] in {"stopped", "asking"}]
+                stopped = [job for job in (loop["jobs"] or {}).values() if job["state"] in agents.HELD]
+                if loop.get("signed_out"):
+                    continue
                 self.assertTrue(waiting or stopped, f"nobody works on the request: {loop}")
                 for name in waiting:
                     self.assertTrue(any(who == name and agents.is_current(name, run) for who, run in self.open), f"{name} never started: {loop}")
@@ -536,7 +629,8 @@ class JobTests(unittest.TestCase):
                 continue
             seen = told.count(mark[0])
             if event["kind"] == "user":
-                self.assertLessEqual(seen, 1, mark[0])
+                # A master that was signed out is told the same again.
+                self.assertLessEqual(sum(prompt.count(mark[0]) for name, prompt in self.turns if name.startswith("master") and agents.RETOLD not in prompt), 1, mark[0])
             if not seen and mark[0] not in handed:  # A fix cycle passes results on without the master.
                 self.assertTrue(open_now or any(n > event["n"] for n in stops), f"{mark[0]} was lost")
 

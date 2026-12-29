@@ -15,7 +15,7 @@ export function turnsOf(events, working) {
   const endGroup = (to, lost) => { for (const lane of group.lanes) if (!lane.to) Object.assign(lane, { to, lost }); group.to = to; group = null; };
   for (const event of events) {
     const asks = event.kind === "ask" && event.who !== "master", e = asks ? { ...event, kind: "result" } : event;
-    if (asks || ["stopped", "interrupted"].includes(e.outcome) && e.kind === "result") held.add(e.who);
+    if (asks || ["stopped", "interrupted", "paused"].includes(e.outcome) && e.kind === "result") held.add(e.who);
     if (e.kind === "handoff") held.delete(e.who);
     if (e.kind === "user") held.clear();
     if (e.left) held.delete(e.left);

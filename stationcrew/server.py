@@ -285,7 +285,9 @@ def post_chat_folder(chat_id: str, body: FolderBody) -> dict:
 
 @app.post("/api/chats/{chat_id}/model")
 def post_chat_model(chat_id: str, body: ModelBody) -> dict:
-    return {"models": agents.set_chat_models(chat_id, {body.agent: {"runtime": body.runtime, "model": body.model, "effort": body.effort}})}
+    models = agents.set_chat_models(chat_id, {body.agent: {"runtime": body.runtime, "model": body.model, "effort": body.effort}})
+    agents.go_on_signed_in(set(), chat_id)  # it may have been paused, because its old provider is signed out
+    return {"models": models}
 
 
 @app.get("/api/models/{runtime}")
@@ -327,11 +329,14 @@ def post_chat_stop(chat_id: str) -> dict:
 
 
 @app.post("/api/chats/{chat_id}/agents/{alias}/{action}")
-def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip", "restart", "wait", "answer"], body: AgentBody) -> dict:
+def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip", "restart", "wait", "answer", "swap"], body: AgentBody) -> dict:
     """Decide about one agent of the running request."""
     chats.get_chat(chat_id)
     if action == "give":
         return {"to": agents.give_job(chat_id, alias, body.to)}
+    if action == "swap":
+        agents.swap_provider(chat_id, alias, body.to)
+        return {"ok": True}
     if action == "answer":
         agents.answer_job(chat_id, alias, body.text, body.asked)
         return {"ok": True}
@@ -498,7 +503,10 @@ def get_providers() -> dict:
 
 @app.get("/api/providers/{provider}")
 def get_provider(provider: str) -> dict:
-    return {"provider": providers.check(provider)}
+    found = providers.check(provider)
+    if found["state"] == "ready" and found["known"]:
+        agents.go_on_signed_in({provider})  # the page looks often while the user signs in
+    return {"provider": found}
 
 
 @app.post("/api/providers/{provider}/sign-in")

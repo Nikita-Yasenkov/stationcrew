@@ -953,6 +953,64 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item[:4] for item in self.acted][1:], [("answer", "1", "researcher", "Two levels")])
         self.assertFalse(await self.js("document.documentElement.scrollWidth > innerWidth"))
 
+    async def test_a_signed_out_provider(self) -> None:
+        self.agents_can()
+        def go_on(alias: str) -> None:
+            self.jobs["1"] = [job for job in self.jobs["1"] if job["who"] != alias]
+            chats.append_event("1", "handoff", alias, "Go on", again=True)
+            self.working["1"]["all"].append({"who": alias, "since": datetime.now(timezone.utc).isoformat(), "note": ""})
+        def swapped(number: str, alias: str, provider: str) -> None:
+            self.acted.append(("swap", number, alias, provider))
+            with chats.LOCK:
+                go_on(alias)
+        def signed_in(ready: set[str], number: str | None = None) -> None:
+            with chats.LOCK:
+                for job in self.jobs.get("1", []):
+                    if job.get("provider") in ready:
+                        go_on(job["who"])
+        for name, value in (("swap_provider", swapped), ("go_on_signed_in", signed_in)):
+            patch = mock.patch.object(agents, name, side_effect=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        batch = {"batch": 3}
+        self.write("1", [("user", "you", "Go"), ("handoff", "tester", "Test", batch), ("handoff", "researcher", "Look", batch), ("handoff", "planner", "Plan", batch)])
+        for who in ("tester", "researcher", "planner"):
+            self.member("1", who)
+        await self.open("1")
+        def pause(*names: str) -> None:
+            with chats.LOCK:
+                for who in names:
+                    chats.append_event("1", "result", who, f"{who} is paused, because Codex is signed out.", outcome="paused")
+                self.jobs["1"] = [{"who": who, "state": "sign", "restarted": False, "provider": "codex"} for who in names]
+                self.working["1"]["all"] = [{**self.working["1"]["all"][0], "who": "planner"}]
+        pause("tester", "researcher")
+        card = "document.querySelector('.log .card')"
+        await self.until(card)
+        text = await self.js(f"{card}.innerText")
+        for part in ("Codex is signed out", "Tester, Researcher are paused", "Sign in", "Use Claude Code instead"):
+            self.assertIn(part, text)
+        self.assertNotIn("Cursor", text)  # not installed
+        self.assertEqual(await self.js("[...document.querySelectorAll('.runs .st')].map(e => e.getAttribute('aria-label'))"), ["Sign-in needed", "Sign-in needed", "Working"])
+        row = "document.querySelector('.cr a[href=\"#/chat/1\"]')"
+        self.assertEqual(await self.js(f"[{row}.querySelector('.st').getAttribute('aria-label'), {row}.querySelector('.now').innerText]"), ["Sign-in needed", "Codex is signed out"])
+        self.assertEqual(await self.js("document.querySelector('.att').innerText.trim()"), "2")
+        # Another provider, for both of them.
+        await self.js(f"[...{card}.querySelectorAll('button')].find(e => e.innerText.startsWith('Use Claude')).click()")
+        await self.until(f"!{card}")
+        self.assertEqual(self.acted, [("swap", "1", "tester", "claude"), ("swap", "1", "researcher", "claude")])
+        # Signing in, from the list of chats that need the user. It goes on by itself.
+        pause("tester")
+        await self.until("document.querySelector('.att').innerText.trim() === '2'")
+        await self.js("document.querySelector('.att').click()")
+        await self.until("document.querySelector('.needs .card .pri')")
+        await self.js("document.querySelector('.needs .card .pri').click()")
+        await self.until("document.querySelector('.needs .card')?.innerText.includes('Waiting for your browser')")
+        self.assertEqual(self.signed, ["codex"])
+        self.assertFalse(await self.js("document.querySelector('.needs .card .pri').disabled"), "the window may have been closed")
+        self.assertFalse(await self.js("document.documentElement.scrollWidth > innerWidth"))
+        self.states["codex"] = "ready"
+        await self.until("document.querySelector('.att').innerText.trim() === '1' && !document.querySelector('.log .card')", 15)
+
     async def test_an_agent_without_a_sign_of_life(self) -> None:
         self.agents_can()
         for name, action in (("keep_waiting", "wait"), ("restart_agent", "restart")):

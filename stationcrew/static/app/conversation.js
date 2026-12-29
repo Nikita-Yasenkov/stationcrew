@@ -1,8 +1,8 @@
 // The messages of one chat. Every message and agent run keeps its element; only what changed is touched.
 import { t, el, icon, iconButton, setText, setAttr, arrange, clock, agentName, plain } from "./util.js";
 import { markdown } from "./markdown.js";
-import { questionCard, failureCard, jobCard, silentCard } from "./cards.js";
-import { showStatus, endOf, questions, silent } from "./status.js";
+import { questionCard, failureCard, jobCard, silentCard, signCard } from "./cards.js";
+import { showStatus, endOf, questions, silent, signs } from "./status.js";
 import { turnsOf, worthShowing, timeBar } from "./times.js";
 
 // Turns the saved events into what is shown: messages, and one group of runs for agents that worked together.
@@ -61,13 +61,17 @@ export function itemsOf(events, chat) {
   const runs = items.flatMap((item) => item.runs || []);
   // Asked, but the request went on without an answer.
   for (const run of runs) if (run.end === "ask" && !cards.some((card) => card.who === run.who)) run.end = "stop";
-  for (const job of (chat.jobs || []).filter((item) => item.state !== "asking")) {
+  for (const job of (chat.jobs || []).filter((item) => !["asking", "sign"].includes(item.state))) {
     const run = runs.findLast((item) => item.who === job.who);
     if (run && run.end !== "run") items.push({ key: `job-${run.key}`, type: "job", ...job, text: run.report, files: run.files, task: plain(run.task.split("\n")[0]) });
   }
   // The master works between runs, and has no saved event until it answers.
   if (chat.working && !open.length) items.push({ key: "live", type: "runs", runs: [{ key: "live-run", who: "master", task: "", at: chat.working.since, end: "run" }] });
   for (const agent of silent(chat)) items.push({ key: `silent-${agent.who}`, type: "silent", ...agent });
+  for (const sign of signs(chat)) {
+    for (const who of sign.who) { const run = runs.findLast((item) => item.who === who); if (run && run.end === "stop") run.end = "sign"; }
+    items.push({ key: `sign-${sign.provider}`, type: "sign", ...sign });
+  }
   items.push(...cards);
   // How many tasks ago each run was, to find it in the agent's log.
   const tasks = {};
@@ -102,12 +106,13 @@ function makeRuns(actions) {
     }));
   } });
 }
-function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive }) {
+function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap }) {
   const who = (name) => el("span", { class: "sr" }, name + ": ");
   if (item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })));
   if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text);
   if (item.type === "job") return jobCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "silent") return silentCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
+  if (item.type === "sign") return signCard({ ...item, onSwap, onOpen: () => onOpenRun(item.who[0]) });
   if (item.type === "note") return el("p", { class: "mute" }, item.text);
   if (item.type === "stopped") {
     if (item.end !== "fail") return el("p", { class: "said" }, icon("circle-stop"), el("span", {}, item.text), item.resume ? el("button", { type: "button", class: "tb small", onclick: () => onAnswer(t("job.goOn")) }, t("toast.resume")) : null);

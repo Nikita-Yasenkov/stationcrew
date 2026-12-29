@@ -1,9 +1,9 @@
 // The crew: every agent of the open chat, what it is doing, and the ones that are free.
 import { t, el, icon, iconButton, setText, setAttr, arrange, clock, agentName, plain } from "./util.js";
-import { showStatus, questions, chatStatus, held } from "./status.js";
+import { showStatus, questions, chatStatus, held, signs } from "./status.js";
 import { itemsOf } from "./conversation.js";
 
-const ORDER = ["ask", "fail", "run", "stop", "ok", "idle"];
+const ORDER = ["ask", "sign", "fail", "run", "stop", "ok", "idle"];
 
 // One entry per agent: {who, role, kind, text, since, until, now, runs}.
 export function crewOf(chat, talk, presets) {
@@ -15,7 +15,7 @@ export function crewOf(chat, talk, presets) {
   const state = held(chat) ? "idle" : chat.working ? "run" : chatStatus(chat), working = notes.get("master");
   const master = {
     who: "master", role: roles.get("master") || "", runs: [], text: plain(chat.jobs?.length || working ? "" : questions(chat)[0]?.text || chat.last_text),
-    silent: working?.silent, kind: working ? working.silent ? "ask" : "run" : ["ask", "fail", "stop"].includes(state) ? state : !chat.working && chat.last_who === "master" ? "ok" : "idle", since: working?.since,
+    silent: working?.silent, kind: signs(chat).some((sign) => sign.who.includes("master")) ? "sign" : working ? working.silent ? "ask" : "run" : ["ask", "fail", "stop"].includes(state) ? state : !chat.working && chat.last_who === "master" ? "ok" : "idle", since: working?.since,
   };
   const others = [...new Set([...last.keys(), ...roles.keys()])].filter((who) => who !== "master").map((who) => {
     const runs = last.get(who) || [], run = runs.at(-1), { note = "", silent } = notes.get(who) || {};
@@ -43,12 +43,13 @@ function makeRow(who, { onOpen, onStop, onAct, onGive, onQuestion }) {
     setAttr(this, "class", `li ${idle ? "slim" : ""}`);
     open.disabled = idle && who !== "master";
     setText(name, agentName(who));
-    setText(text, idle ? agent.role : agent.silent ? t("job.silentFor", { n: Math.floor(agent.silent / 60) }) : agent.text || t("st." + agent.kind));
-    setAttr(text, "class", `el ${agent.kind === "ask" ? "asked" : ""}`);
+    setText(text, idle ? agent.role : agent.kind === "sign" ? t("st.sign") : agent.silent ? t("job.silentFor", { n: Math.floor(agent.silent / 60) }) : agent.text || t("st." + agent.kind));
+    setAttr(text, "class", `el ${["ask", "sign"].includes(agent.kind) ? "asked" : ""}`);
     setText(now, agent.now || "");
     now.hidden = !agent.now;
     stop.hidden = agent.kind !== "run" && !agent.silent;
     resume.hidden = more.hidden = !agent.job && !agent.silent;
+    if (agent.kind === "sign") resume.hidden = true;   // it goes on by itself
     resume.act = agent.silent ? "restart" : agent.job?.state === "asking" ? "answer" : "resume";
     setText(resume, t(agent.silent ? "job.restart" : agent.job?.state === "asking" ? "job.answer" : agent.job?.state === "failed" ? "fail.retry" : "toast.resume"));
     setAttr(resume, "aria-label", `${resume.textContent}: ${agentName(who)}`);

@@ -9,7 +9,7 @@ import { toast } from "./toast.js";
 const WAIT = 5 * 60 * 1000, AGAIN = 4000;   // how long a sign-in in the browser is waited for, and how often it is checked
 const checking = new Set(), waiting = new Map(), watchers = new Map();
 let providers = null, failed = "", polledAt = 0;
-const waits = (id) => waiting.get(id) > Date.now();
+export const waits = (id) => waiting.get(id) > Date.now();
 const changed = () => { for (const draw of watchers.values()) draw(); };
 
 export const known = () => providers;
@@ -45,6 +45,14 @@ export async function poll() {
   polledAt = Date.now();
   await Promise.all((providers || []).filter((item) => item.state === "sign" && waits(item.id)).map((item) => check(item.id)));
   changed();
+}
+// From a card in a chat, which may be shown before the providers were ever looked at.
+export async function signInTo(id) {
+  if (!providers) await checkAll();
+  const item = providers?.find((one) => one.id === id);
+  if (!item) toast(failed);
+  else if (item.state === "none") install(item);
+  else { item.state = "sign"; await signIn(item); }
 }
 async function signIn(item) {
   try {
