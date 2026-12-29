@@ -1624,7 +1624,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
                     "Leave it out only if the task covers several folders. The agent then also gets that folder's memory."
                 )
                 if noted := [item["name"] for item in folders if item["exists"] and team.peek_memory(item["path"])]:
-                    protocol += f" Folders with a memory: {', '.join(noted)}. Read it with MEMORY before you set limits that could go against it."
+                    protocol += f" Folders with a memory: {', '.join(noted)}. Read it with MEMORY before you set limits that could go against it. In TASK:, name the rules that matter for the task."
             if group:
                 protocol += (
                     " MEMORY is about the whole project. Each of its folders also has a memory of its own, for what is true whichever project uses it: "
@@ -1675,6 +1675,13 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
     else:
         found = [("Team memory", team.read_memory(agent.get("project")))]
     memory_text = "".join(f" {label}: {flatten_prompt(text)}" for label, text in found if text)
+    if memory_text:
+        # Seen in practice: an agent followed only its task, and left out a rule the task didn't mention.
+        memory_text += (
+            " The user relies on what these memories say. Follow every rule in them that applies to your work, also when your task doesn't mention it. "
+            "If your task contradicts one, follow the memory and say so in your reply, unless the user asked for the exception. "
+            "Before you finish, check what you changed against each rule."
+        )
     artifacts = team.artifact_dir(agent["name"], "current", agent.get("project"))
     artifact_text = f" Keep your own notes, plans and other working files under: {artifacts}. Files that belong to the project go where the project needs them, not there."
     if team.was_moved(agent.get("project")):

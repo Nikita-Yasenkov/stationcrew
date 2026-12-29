@@ -579,6 +579,9 @@ class ChatTests(unittest.TestCase):
         self.assertIn("Your task is there.", second)
         self.assertIn("Svelte", second)
         self.assertNotIn("your task is", third.lower())
+        # Memory is binding, and nothing is said about it when there is none.
+        self.assertIn("Follow every rule in them", first)
+        self.assertLess(first.index("The server uses Go."), first.index("Follow every rule in them"))
         for text in (first, second, third):
             self.assertIn("Prices are in euros.", text)
         # Whoever takes the task over keeps its folder, also when it is started again.
@@ -610,6 +613,7 @@ class ChatTests(unittest.TestCase):
         self.assertIn("For the shop", self.turns[-1][1])
         # In a plain folder nothing changes.
         plain = agents.send_chat(None, "Remember", api["path"])["id"]
+        self.assertNotIn("Follow every rule", agents.role_prompt(agents.require_agent(f"master-c{plain}"), "x"))
         self.assertNotIn("FOLDER:", agents.role_prompt(agents.require_agent(f"master-c{plain}"), "x"))
         self.reply(f"master-c{plain}", "MEMORY\nTEXT: Only here")
         self.assertIn("Team memory is saved.", self.turns[-1][1])
