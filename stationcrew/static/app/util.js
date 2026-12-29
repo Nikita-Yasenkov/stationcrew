@@ -73,4 +73,9 @@ export function clock(iso, until) {
 export const agentName = (alias) => alias ? alias[0].toUpperCase() + alias.slice(1) : "";
 export const plain = (text) => (text || "").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim();
 export const parts = (path) => (path || "").split(/[\\/]/).filter(Boolean);
+export const size = (bytes) => bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
+export async function copy(text) {
+  // Browsers allow this only on this computer's own address or over https.
+  try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+}
 export const leaf = (path) => parts(path).at(-1) || path || "";

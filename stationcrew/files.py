@@ -93,6 +93,9 @@ def search(root: str, query: str) -> dict[str, Any]:
 def locate(root: str, path: str) -> tuple[Path, Path]:
     """Find a path as an agent wrote it: absolute, relative to the folder, or only the end of it."""
     wanted = Path(path)
+    if path.replace("\\", "/").startswith("//") and not any(wanted.is_relative_to(item) for item in _known()):
+        # Even looking for a file on a network computer can send it the user's sign-in.
+        raise FileError("That file is outside your folders.")
     if team.OLD_TEAM_FOLDER in wanted.parts and not (Path(root) / wanted).exists():
         # Links in older chats use the folder's old name.
         wanted = Path(*(team.TEAM_FOLDER if part == team.OLD_TEAM_FOLDER else part for part in wanted.parts))
@@ -119,15 +122,33 @@ def locate(root: str, path: str) -> tuple[Path, Path]:
     raise FileError(f"{path} was not found in {base.name}.")
 
 
-def open_path(root: str, path: str) -> dict[str, Any]:
+def missing(root: str, paths: list[str]) -> list[str]:
+    """Which of these files are gone. The paths are the ones open_path returned."""
+    base = _root(root)
+    out = []
+    for path in paths:
+        try:
+            full = locate(root, path)[1] if Path(path).is_absolute() else _inside(base, path)
+            found = full.is_file()
+        except (FileError, OSError, ValueError):
+            found = False
+        if not found:
+            out.append(path)
+    return out
+
+
+def open_path(root: str, path: str, seen: float = 0) -> dict[str, Any]:
+    """Read a file. With seen, the time it was changed when last read, an unchanged file is not read again."""
     base, full = locate(root, path)
     relative = "" if full == base else full.relative_to(base).as_posix()
-    out: dict[str, Any] = {"root": str(base), "path": relative, "full": str(full), "name": full.name}
+    out: dict[str, Any] = {"root": str(base), "path": relative, "full": str(full), "name": full.name, "inside": base == _root(root)}
     if full.is_dir():
         return {**out, "kind": "dir"}
     try:
         stat = full.stat()
         out.update(size=stat.st_size, modified=stat.st_mtime)
+        if seen and seen == stat.st_mtime:
+            return {**out, "same": True}
         if full.suffix.lower() in IMAGES:
             return {**out, "kind": "image"}
         with full.open("rb") as fh:

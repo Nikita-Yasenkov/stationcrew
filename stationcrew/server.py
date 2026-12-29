@@ -6,7 +6,7 @@ import asyncio
 import mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -322,8 +322,18 @@ def get_files(root: str, path: str = "") -> dict:
 
 
 @app.get("/api/files/open")
-def get_file(root: str, path: str) -> dict:
-    return files.open_path(root, path)
+def get_file(root: str, path: str, seen: float = 0) -> dict:
+    return files.open_path(root, path, seen)
+
+
+class MissingBody(BaseModel):
+    root: str
+    paths: list[str]
+
+
+@app.post("/api/files/missing")
+def post_missing_files(body: MissingBody) -> dict:
+    return {"missing": files.missing(body.root, body.paths)}
 
 
 @app.get("/api/files/search")
@@ -670,17 +680,30 @@ async def live_browser(socket: WebSocket, chat_id: str) -> None:
                 frame = tab.frame
                 await socket.send_bytes(frame)
 
+    async def act(data: Any) -> None:
+        try:
+            await shared.user_action(viewer, data)
+        except browser.BrowserError as exc:
+            await socket.send_json({"error": str(exc)})
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass  # Not something our page sends.
+
+    waiting: asyncio.Queue[Any] = asyncio.Queue()
+
     async def listen() -> None:
         while True:
             data = await socket.receive_json()
-            try:
-                await shared.user_action(viewer, data)
-            except browser.BrowserError as exc:
-                await socket.send_json({"error": str(exc)})
-            except (KeyError, TypeError, ValueError):
-                pass  # Not something our page sends.
+            # The click that made the page ask something only ends once that is answered, so an answer can't wait its turn.
+            if isinstance(data, dict) and data.get("do") == "dialog":
+                await act(data)
+            else:
+                waiting.put_nowait(data)
 
-    jobs = [asyncio.create_task(show()), asyncio.create_task(listen())]
+    async def work() -> None:
+        while True:
+            await act(await waiting.get())
+
+    jobs = [asyncio.create_task(job()) for job in (show, listen, work)]
     try:
         done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
         for job in done:

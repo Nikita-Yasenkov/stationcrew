@@ -57,6 +57,29 @@ class FileTests(unittest.TestCase):
         for path in (f".local-agents{os.sep}plan.md", str(self.one / ".local-agents" / "plan.md")):
             self.assertEqual(files.open_path(str(self.one), path)["path"], ".stationcrew/plan.md")
 
+    def test_an_unchanged_file_is_not_read_again(self) -> None:
+        root = str(self.one)
+        first = files.open_path(root, "content/views.py")
+        self.assertTrue(first["inside"])
+        self.assertFalse(files.open_path(root, str(self.two / "notes.md"))["inside"])
+        again = files.open_path(root, "content/views.py", first["modified"])
+        self.assertTrue(again["same"])
+        self.assertNotIn("text", again)
+        os.utime(self.one / "content" / "views.py", (1, 1))
+        self.assertEqual(files.open_path(root, "content/views.py", first["modified"])["text"], "a\nb\n")
+
+    def test_tells_which_files_are_gone(self) -> None:
+        there = ["content/views.py", str(self.two / "notes.md")]
+        gone = ["views.py", "content", "../secret.txt", str(self.two / "no.md"), "bad\0name"]
+        self.assertEqual(files.missing(str(self.one), [*there, *gone]), gone)
+        with self.assertRaises(files.FileError):
+            files.missing(str(self.two.parent), there)
+
+    def test_never_asks_a_network_computer(self) -> None:
+        for path in ("\\\\evil\\share\\a.txt", "//evil/share/a.txt"):
+            with mock.patch.object(Path, "resolve", side_effect=AssertionError("looked")), self.assertRaisesRegex(files.FileError, "outside"):
+                files.locate(str(self.one), path)
+
     def test_never_leaves_the_users_folders(self) -> None:
         root = str(self.one)
         secret = str(self.one.parent / "secret.txt")

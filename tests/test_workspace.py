@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -124,6 +125,13 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         ):
             patch.start()
             self.addCleanup(patch.stop)
+        self.folders = folders
+        self.home = Path(tmp.name).resolve()
+        self.browser = browser.Browser()
+        self.addAsyncCleanup(self.browser.stop)
+        # The server runs a Chrome too, for its Browser pane. Two can't share one profile.
+        with mock.patch.object(agents, "STATE_DIR", self.home / "test-chrome"):
+            await self.browser._connect()
         web = self.web = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="error"))
         thread = threading.Thread(target=web.run, daemon=True)
         thread.start()
@@ -134,8 +142,6 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         self.assertTrue(web.started, "the test server did not start")
         port = web.servers[0].sockets[0].getsockname()[1]
-        self.browser = browser.Browser()
-        self.addAsyncCleanup(self.browser.stop)
         self.tab = await self.browser.tab("1", "tester")
         self.address = f"http://127.0.0.1:{port}/workspace"
         await self.browser.navigate(self.tab, f"{self.address}?token={security.token()}")
@@ -705,6 +711,190 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.js("document.querySelector('.ib.go').getBoundingClientRect().right <= document.querySelector('.comp form').getBoundingClientRect().right"))
         await self.js("document.querySelector('.tooling button').click()")
         await self.until("!document.querySelector('.work').offsetParent && document.querySelector('.log').offsetParent")
+
+    def shop(self) -> Path:
+        """Give chat 1 a project folder that really exists."""
+        root = self.home / "my shop"
+        for name, data in {
+            "src/export.ts": "".join(f"line {n}\n" for n in range(1, 201)), "src/a b.ts": "spaced\n", "docs/guide.md": "# Guide\n\nSee [the export](../src/export.ts#L9) <img src=x onerror=alert(1)>\n",
+            "one.txt": "One <b>1</b>\n",
+        }.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(data, encoding="utf-8")
+        (root / "raw.bin").write_bytes(b"\0\1")
+        (root / "dot.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><script>alert(1)</script></svg>", encoding="utf-8")
+        self.folders.append({"path": str(root), "pinned": False, "exists": True})
+        self.chats = [{**item, "project": str(root)} if item["id"] == "1" else item for item in self.chats]
+        return root
+
+    TABS = "[...document.querySelectorAll('.work [role=tab]')].map(b => b.innerText + (b.getAttribute('aria-selected') === 'true' ? '*' : ''))"
+    FILE = "[...document.querySelectorAll('.file')].find(e => e.offsetParent)"
+
+    async def row(self, name: str) -> None:
+        """Press a row in the folder tree."""
+        find = f"[...document.querySelectorAll('[role=treeitem]')].find(e => e.offsetParent && e.textContent.trim() === {json.dumps(name)})"
+        await self.until(find)
+        await self.js(f"{find}.click()")
+
+    async def test_files_open_from_replies(self) -> None:
+        root = self.shop()
+        await self.size(1440)
+        self.write("1", [("user", "you", "Go"), ("reply", "master", "See `src/export.ts:120`, [the guide](docs/guide.md), `export.ts`, [`a b`](src/a%20b.ts), `python x.py`, `gone.ts`, [web](https://example.com/a.ts) and [bad](javascript:alert(1)).")])
+        await self.open("1")
+        links = "[...document.querySelectorAll('.log a[data-path]')]"
+        self.assertEqual(await self.js(f"{links}.map(e => e.dataset.path)"), ["src/export.ts:120", "docs/guide.md", "export.ts", "src/a b.ts", "gone.ts"])
+        self.assertEqual(await self.js("[...document.querySelectorAll('.log a[href]')].map(e => e.href)"), ["https://example.com/a.ts"])
+        await self.js(f"{links}[0].focus()")
+        await self.browser.press(self.tab, "Enter")
+        # The line is marked and on screen.
+        await self.until("document.querySelector('.mark')")
+        self.assertTrue(await self.js("(() => { const m = document.querySelector('.mark').getBoundingClientRect(), f = document.querySelector('.file').getBoundingClientRect(); return document.querySelector('.mark').style.top === '2380px' && m.top > f.top && m.bottom < f.bottom; })()"))
+        await self.js(f"{links}[2].click()")
+        await self.js(f"{links}[1].click()")
+        await self.until(f"{self.FILE}?.querySelector('.doc')")
+        self.assertEqual(await self.js(self.TABS), ["export.ts", "guide.md*"], "the same file opened twice")
+        self.assertEqual(await self.js("document.querySelectorAll('.doc img, .doc script').length"), 0)
+        # A link in the file starts from the file's own folder.
+        await self.js("document.querySelector('.doc a[data-path]').click()")
+        await self.until("document.querySelector('.mark').style.top === '160px'")
+        self.assertEqual(await self.js(self.TABS), ["export.ts*", "guide.md"])
+        await self.js(f"{links}[3].click()")
+        await self.until(f"{self.FILE}.innerText.includes('spaced')")
+        self.assertEqual(await self.js("document.getElementById(document.querySelector('.panel').getAttribute('aria-labelledby')).innerText"), "a b.ts")
+        await self.js(f"{links}[4].click()")
+        await self.until("document.querySelector('.toast')?.innerText.includes('gone.ts was not found')")
+        # The page follows the disk, and does not move.
+        await self.js("[...document.querySelectorAll('.work [role=tab]')][0].click()")
+        await self.js(f"{self.FILE}.scrollTop = 1000")
+        (root / "src" / "export.ts").write_text("".join(f"new {n}\n" for n in range(1, 201)), encoding="utf-8")
+        await self.until(f"{self.FILE}.innerText.includes('new 60')")
+        self.assertEqual(await self.js(f"{self.FILE}.scrollTop"), 1000)
+        # After a restart, the tab of a deleted file is left out.
+        end = time.monotonic() + 5
+        while len(views.load().get("1", {}).get("layout", {}).get("panes", [{"tabs": []}])[0]["tabs"]) != 3 and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        (root / "docs" / "guide.md").unlink()
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, f"{self.address}#/chat/1")
+        await self.until(f"JSON.stringify({self.TABS}) === '[\"export.ts*\",\"a b.ts\"]'")
+
+    async def test_the_folder_tree(self) -> None:
+        root = self.shop()
+        await self.size(1440)
+        await self.open("1")
+        await self.browser.press(self.tab, "Control+Shift+E")
+        rows = "[...document.querySelectorAll('[role=treeitem]')].filter(e => e.offsetParent).map(e => e.textContent.trim())"
+        await self.until(f"{rows}.length === 5")
+        self.assertEqual(await self.js(rows), ["docs", "src", "dot.svg", "one.txt", "raw.bin"])
+        # Arrow keys walk, unfold and fold.
+        await self.js("document.querySelector('[role=treeitem]').focus()")
+        await self.browser.press(self.tab, "ArrowDown")
+        await self.browser.press(self.tab, "ArrowRight")
+        await self.until(f"{rows}.length === 7")
+        await self.browser.press(self.tab, "ArrowRight")
+        self.assertEqual(await self.js("document.activeElement.textContent.trim()"), "a b.ts")
+        await self.browser.press(self.tab, "ArrowLeft")
+        await self.browser.press(self.tab, "ArrowLeft")
+        await self.until(f"{rows}.length === 5")
+        # New files appear by themselves. The picked file takes the place of the tree.
+        (root / "new.txt").write_text("", encoding="utf-8")
+        await self.until(f"{rows}.includes('new.txt')")
+        await self.row("one.txt")
+        await self.until(f"{self.FILE}?.innerText.includes('One <b>1</b>')")
+        self.assertEqual(await self.js(self.TABS), ["one.txt*"])
+        for name, shown in (("raw.bin", "innerText.includes('can’t be shown here')"), ("dot.svg", "querySelector('img')?.naturalWidth === 9"), ("new.txt", "innerText.includes('This file is empty')")):
+            await self.js("[...document.querySelectorAll('[aria-label=\"Show files\"]')].find(e => e.offsetParent).click()")
+            await self.row(name)
+            await self.until(f"{self.FILE}?.{shown}")
+            self.assertFalse(await self.js("[...document.querySelectorAll('.tree')].some(e => e.offsetParent)"))
+        # The button puts the tabs away and brings them back.
+        await self.browser.press(self.tab, "Control+Shift+E")
+        await self.until("!document.querySelector('.work').offsetParent")
+        await self.browser.press(self.tab, "Control+Shift+E")
+        self.assertEqual(await self.js(self.TABS), ["one.txt", "raw.bin", "dot.svg", "new.txt*"])
+        # Search finds files too.
+        await self.browser.press(self.tab, "Control+k")
+        await self.type("guide")
+        await self.until("[...document.querySelectorAll('.pal li')].some(e => e.innerText.includes('guide.md'))")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.FILE}?.querySelector('.doc h1')?.innerText === 'Guide'")
+        # A chat without a project says so.
+        await self.open("5")
+        await self.browser.press(self.tab, "Control+Shift+E")
+        await self.until("document.querySelector('.tree')?.innerText.includes('no project folder')")
+
+    async def test_using_a_live_page(self) -> None:
+        class Site(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<title>Orders</title><body style='margin:0'><input style='position:absolute;left:0;top:0;width:600px;height:200px'>"
+                                 b"<button style='position:absolute;left:640px;top:0;width:640px;height:400px' onclick=\"document.title = prompt('Your name?', 'Sam') || 'none'\">Ask</button>")
+
+            def log_message(self, *_: Any) -> None:
+                pass
+
+        site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        shared = server.app.state.browser
+        await self.size(1440)
+        await self.open("1")
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        await self.until("document.querySelector('.web')?.innerText.includes('Enter a web address')")
+        await self.js("document.querySelector('.addr input').focus()")
+        await self.type(f"127.0.0.1:{site.server_address[1]}/orders")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('canvas').offsetParent && document.querySelector('canvas').width === 1280 && document.querySelector('canvas').getAttribute('aria-label') === 'Page: Orders'", 30)
+        self.assertIn("You are using this page", await self.js("document.querySelector('.foot').innerText + document.querySelector('.note.foot').innerText"))
+        live = next(tab for tab in shared.tabs.values() if tab.chat == "1")
+
+        async def inside(code: str) -> Any:
+            # The server's browser belongs to the server's own event loop.
+            loop = shared.cdp.reader.get_loop()
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(shared._evaluate(live, code), loop))
+
+        async def press_at(x: float, y: float) -> None:
+            box = await self.js("(b => [b.left, b.top, b.width / 1280])(document.querySelector('canvas').getBoundingClientRect())")
+            await self.browser.click(self.tab, box[0] + x * box[2], box[1] + y * box[2])
+
+        await self.js("window.kept = document.querySelector('canvas')")
+        await press_at(300, 100)
+        for key in "Hi":
+            await self.browser.press(self.tab, key)
+        await self.js("(() => { const data = new DataTransfer(); data.setData('text', ' there'); document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true })); })()")
+        end = time.monotonic() + 8
+        while await inside("document.querySelector('input').value") != "Hi there" and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        self.assertEqual(await inside("document.querySelector('input').value"), "Hi there")
+        # The page asks something, and the answer goes back.
+        await press_at(900, 200)
+        await self.until("document.querySelector('.asks').offsetParent && document.activeElement.value === 'Sam'")
+        self.assertIn("The page asks: Your name?", await self.js("document.querySelector('.asks').innerText"))
+        await self.browser.press(self.tab, "Enter")
+        await self.until("!document.querySelector('.asks').offsetParent", 5)
+        self.assertEqual(await inside("document.title"), "Sam")
+        self.assertTrue(await self.js("kept === document.querySelector('canvas') && document.activeElement === kept"))
+        # Keys go to the page, and Shift+Escape gives them back.
+        await self.browser.press(self.tab, "Control+k")
+        self.assertFalse(await self.js("!!document.querySelector('.pal')"))
+        await self.browser.press(self.tab, "Shift+Escape")
+        await self.until("document.activeElement === document.querySelector('.addr input')")
+        # An agent takes over the same page. While it is hidden, no pictures are sent.
+        live.who, shared.tabs = "tester", {("1", "tester"): live}
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        end = time.monotonic() + 5
+        while shared.viewers and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        self.assertFalse(shared.viewers)
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        await self.until("document.querySelector('.note.foot')?.innerText.includes('Tester is using this page')")
+        for width in (1024, 390):
+            await self.size(width)
+            # The page rearranges itself just after the window changes.
+            await self.until(f"document.documentElement.dataset.docked === '{str(width < 1000).lower()}' && document.documentElement.scrollWidth <= innerWidth")
 
 
 if __name__ == "__main__":

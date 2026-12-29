@@ -76,16 +76,52 @@ function place() {
   drawList();
 }
 function openRun(who, back) { side = "work"; work.openRun(who, back); }
-function toggleCrew() {
-  if (!openChat()) return;
-  if (workShown() && work.showing("crew")) { work.close("crew"); if (work.has()) box.focus(); } else { side = "work"; work.open("crew"); }
+const TOOLS = { file: ["files", "top.files"], web: ["globe", "top.browser"], crew: ["activity", "top.crew"] };
+function openTool(kind) {
+  if (!talkReady()) return;
+  side = "work";
+  work.bring(kind);
+  dropGone(openChat());
+}
+function toggleTool(kind) {
+  if (!workShown() || !work.showing(kind)) { openTool(kind); return; }
+  work.putAway(kind);
+  if (work.has()) box.focus();
+}
+// Files deleted since they were opened lose their tab when the chat is opened again.
+async function dropGone(chat) {
+  const paths = work.files();
+  if (!paths.length || !chat.project) return;
+  try { work.dropFiles(chat.id, (await api("files/missing", { root: chat.project, paths })).missing); } catch { /* the tab says what is wrong */ }
+}
+// Opens a path as an agent wrote it, such as src/export.ts:12 or only export.ts. near is the folder of the page it was in.
+async function openPath(text, near = "") {
+  const chat = openChat(), [, path, line] = text.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/s);
+  if (!talkReady()) return;
+  if (!chat.project) { toast(t("file.noProject")); return; }
+  const read = (wanted) => api(`files/open?${new URLSearchParams({ root: chat.project, path: wanted })}`);
+  let got = null;
+  try {
+    if (near && !/^(?:[A-Za-z]:)?[\\/]/.test(path)) got = await read(near + path).catch(() => null);
+    got ||= await read(path);
+  } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); return; }
+  if (openId() !== chat.id) return;
+  if (got.kind === "dir" && !got.inside) { toast(t("file.outside")); return; }
+  side = "work";
+  if (got.kind === "dir") work.openFolder(got.path); else work.openFile(got.inside ? got.path : got.full, Number(line || 0));
+}
+async function findFiles(text) {
+  const chat = openChat();
+  if (!chat?.project) return [];
+  const { files } = await api(`files/search?${new URLSearchParams({ root: chat.project, q: text })}`);
+  return files.slice(0, 20).map((path) => ({ icon: "file-code", label: leaf(path), hint: path, run: () => openPath(path) }));
 }
 function toChat() {
   side = "chat";
   if (wide.matches && work.wide()) work.toggleWide(); else draw();
   box.focus(true);
 }
-const tabExists = (tab) => tab === "crew" || (tab.startsWith("run:") && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
+const tabExists = (tab) => ["crew", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
 
 /* ---------- menus ---------- */
 function themeMenu(button) {
@@ -99,9 +135,9 @@ function themes() {
 }
 function showKeys() {
   const rows = [
-    ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["chat.stop", keys(".", true)], ["set.keys", keys("/")],
+    ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["top.files", keys("E", true)], ["chat.stop", keys(".", true)], ["set.keys", keys("/")],
     ["key.areas", "F6"], ["key.areasBack", MAC ? "⇧F6" : "Shift+F6"], ["chat.send", MAC ? "Return" : "Enter"], ["key.line", MAC ? "⇧Return" : "Shift+Enter"],
-    ["chat.commands", "/"], ["key.menu", MAC ? t("key.more") : "Shift+F10"], ["key.close", "Esc"],
+    ["chat.commands", "/"], ["key.menu", MAC ? t("key.more") : "Shift+F10"], ["key.close", "Esc"], ["key.leave", MAC ? "⇧Esc" : "Shift+Esc"],
   ];
   sheet(t("set.keys"), el("dl", { class: "keys" }, ...rows.flatMap(([label, combo]) => [el("dt", {}, t(label)), el("dd", {}, el("kbd", {}, combo))])));
 }
@@ -114,14 +150,14 @@ function palette() {
     { icon: "message-circle-question-mark", label: t("pal.next"), keys: keys("."), run: nextNeed },
     ...(chat?.working ? [{ icon: "circle-stop", label: t("chat.stop"), keys: keys(".", true), run: () => stop(chat) }] : []),
     { icon: "panel-left", label: t("pal.list"), keys: keys("B"), run: () => foldList(!listShown()) },
-    ...(chat ? [{ icon: "activity", label: t("top.crew"), run: () => { side = "work"; work.open("crew"); } }] : []),
+    ...(chat ? Object.entries(TOOLS).map(([kind, [name, label]]) => ({ icon: name, label: t(label), keys: kind === "file" ? keys("E", true) : "", run: () => openTool(kind) })) : []),
     ...(chat && work.has() && wide.matches ? [{ icon: "maximize-2", label: t("pal.wide"), run: () => work.toggleWide() }] : []),
     ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? leaf(item.project) : "", run: go(item.id) })),
     ...folders.map((path) => ({ icon: "folder", label: t("app.newIn", { project: leaf(path) }), hint: path, run: () => run(() => useFolder(path)) })),
     { icon: "folder-open", label: t("project.open"), run: pickFolder },
     ...themes(),
     { icon: "keyboard", label: t("set.keys"), keys: keys("/"), run: showKeys },
-  ]);
+  ], findFiles);
 }
 // Goes to the next chat that needs the user, and to its first button.
 function nextNeed() {
@@ -229,9 +265,10 @@ function build() {
   needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true) });
   const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette);
   const back = iconButton("message-square", t("top.back"), toChat, { "aria-pressed": "false" });
-  const crewButton = iconButton("activity", t("top.crew"), toggleCrew, { "aria-pressed": "false" });
-  const tools = el("div", { class: "row tooling", role: "group", "aria-label": t("app.tools") }, back, crewButton);
-  bar = { back, crew: crewButton, tools, chat: chatButton, fold, project: projectButton, projectName, chatName };
+  const toolButtons = Object.entries(TOOLS).map(([kind, [name, label]]) => Object.assign(iconButton(name, t(label), () => toggleTool(kind), { "aria-pressed": "false" }), { kind }));
+  toolButtons[0].title += ` (${keys("E", true)})`;
+  const tools = el("div", { class: "row tooling", role: "group", "aria-label": t("app.tools") }, back, ...toolButtons);
+  bar = { back, toolButtons, tools, chat: chatButton, fold, project: projectButton, projectName, chatName };
   $("top").append(fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, search, settings, tools);
   list = chatList($("chats"), { onNew: newChat, onSettings: themeMenu, onMenu: chatMenu });
   const title = el("h1");
@@ -241,7 +278,7 @@ function build() {
   view = { title, choose, ideas, start, name };
   log = conversation({ onAnswer: answerHere, onOpenRun: openRun });
   docked = dock({ onAnswer: answerHere, onOpen: toChat });
-  work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()) });
+  work = workArea({ narrow: () => !wide.matches, onChange: draw, onEmpty: () => { side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onFile: (path) => work.openFile(path) });
   const body = $("body"), chatPart = el("section", { class: "chat", "aria-label": t("top.back") });
   // The work side keeps at least 500 pixels.
   chatSize = grip({ vertical: true, label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
@@ -262,13 +299,13 @@ function draw() {
   bar.chat.disabled = !chat;
   view.start.hidden = !!chat;
   const ready = talkReady();
-  if (ready) work.use(chat.id, tabExists);
+  if (ready && work.use(chat.id, tabExists)) dropGone(chat);
   const dockIt = isDocked();
   work.node.hidden = !workShown();
   bar.tools.hidden = !chat;
   bar.back.hidden = !ready || wide.matches || !work.has();
   setAttr(bar.back, "aria-pressed", side === "chat");
-  setAttr(bar.crew, "aria-pressed", workShown() && work.showing("crew"));
+  for (const button of bar.toolButtons) setAttr(button, "aria-pressed", workShown() && work.showing(button.kind));
   view.name.hidden = !chat;
   log.node.hidden = !chat || dockIt;
   setText(view.name, chat ? chat.title : "");
@@ -279,7 +316,7 @@ function draw() {
   if (chat) log.draw(chat, ready ? talk.events : null);
   docked.draw(chat, dockIt);
   place();
-  if (workShown()) work.draw({ chat, talk, crew: crewOf(chat, talk, presets()) });
+  if (workShown()) work.draw({ chat, talk, crew: crewOf(chat, talk, presets()) }); else work.rest();
   box.open(chat ? chat.id : "new");
   box.draw(!!chat?.working);
   document.title = `${chat ? chat.title : t("list.new")} – stationcrew`;
@@ -377,14 +414,27 @@ drawList();
 wide.addEventListener("change", () => { closeMenu(false); floating = false; });
 addEventListener("resize", draw);
 addEventListener("hashchange", opened);
+// File paths in messages, full runs and formatted files.
+function followPath(e) {
+  const link = e.target.closest?.("a[data-path]");
+  if (!link || (e.type === "keydown" && e.key !== "Enter")) return;
+  e.preventDefault();
+  openPath(link.dataset.path, link.closest("[data-dir]")?.dataset.dir);
+}
+addEventListener("click", followPath);
 addEventListener("keydown", (e) => {
   if (dialogOpen()) return;
+  followPath(e);
   const mod = MAC ? e.metaKey : e.ctrlKey;
   if (e.key === "Escape") {
     if (menuOpen()) { e.preventDefault(); closeMenu(); } else if (floating) { e.preventDefault(); foldList(false); }
   } else if (mod && e.shiftKey && !e.altKey && e.code === "Period") {
     e.preventDefault();
     stop(openChat());
+  } else if (mod && e.shiftKey && !e.altKey && e.code === "KeyE") {
+    e.preventDefault();
+    closeMenu(false);
+    toggleTool("file");
   } else if (mod && !e.shiftKey && !e.altKey && ["k", ".", "/"].includes(e.key.toLowerCase())) {
     e.preventDefault();
     closeMenu();
