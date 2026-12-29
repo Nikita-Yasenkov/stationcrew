@@ -20,7 +20,7 @@ import { toast, toastFocus } from "./toast.js";
 import { loadEdits, sendEdits, watchDocs, unsaved } from "./docs.js";
 import { searchAll } from "./files.js";
 import { tagOf } from "./tags.js";
-import { isFull, placeIn, same } from "./paths.js";
+import { isFull, join, placeIn, same } from "./paths.js";
 import { say, sayNow } from "./say.js";
 import { poll as pollSignIns } from "./providers.js";
 import { lookFor } from "./web.js";
@@ -44,7 +44,7 @@ const nameOf = (id, path) => several(id)?.name || leaf(path) || t("list.noProjec
 const groupNow = () => { const chat = openChat(), id = chat ? chat.group : group; return several(id) ? id : ""; };
 
 // Where a message looks for files to tag.
-const placeOf = (chat = openChat()) => chat ? { root: chat.project || "", group: several(chat.group) ? chat.group : "" } : { root: folder || "", group: groupNow() };
+const placeOf = (chat = openChat()) => chat ? { chat: chat.id, root: chat.project || "", group: several(chat.group) ? chat.group : "" } : { root: folder || "", group: groupNow() };
 // The folders of a chat, the main one first.
 function foldersOf(chat) {
   const all = several(chat.group)?.folders || [];
@@ -624,6 +624,9 @@ addEventListener("resize", draw);
 addEventListener("hashchange", opened);
 // File paths in messages, full runs and formatted files.
 function followPath(e) {
+  const attached = e.type === "click" && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.target.closest?.("a[data-attached]"), chat = attached && openChat();
+  // The chat knows where its files are now. Without a project there is no Files pane, and the link opens a tab.
+  if (chat?.project && chat.attachments) { e.preventDefault(); openPath(join(chat.attachments, attached.dataset.attached)); return; }
   const link = e.target.closest?.("a[data-path]");
   if (!link || (e.type === "keydown" && e.key !== "Enter")) return;
   e.preventDefault();

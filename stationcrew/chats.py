@@ -152,9 +152,14 @@ def read_events(chat_id: str) -> list[dict[str, Any]]:
         out = []
         for line in path.read_text(encoding="utf-8").split("\n"):
             try:
-                out.append(json.loads(line))
+                event = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            for file in event.get("files") or []:
+                # An agent's result has plain paths. What the user attached moves with the chat.
+                if isinstance(file, dict) and file.get("attached") and chat.get("attachments"):
+                    file["path"] = str(Path(chat["attachments"]) / file["name"])
+            out.append(event)
         return out
 
 

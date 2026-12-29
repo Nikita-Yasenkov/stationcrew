@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import chats, team
+from . import attachments, chats, team
 
 LOCK = threading.RLock()
 NEW_CHAT = "new"  # The draft of a chat that does not exist yet.
@@ -58,5 +58,17 @@ def save(chat_id: str, **fields: Any) -> None:
 def forget(chat_id: str) -> None:
     with LOCK:
         views = load()
-        if views.pop(str(chat_id), None) is not None:
+        view = views.pop(str(chat_id), None)
+        if view is not None:
             _write(views)
+    for key in _attached(view or {}):
+        attachments.discard(key)
+
+
+def _attached(view: dict[str, Any]) -> set[str]:
+    return {item["attached"] for item in view.get("tags") or [] if item.get("attached")}
+
+
+def tidy() -> None:
+    """Delete attached files that no unsent message mentions any more."""
+    attachments.tidy({key for view in load().values() for key in _attached(view)})

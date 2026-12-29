@@ -3,6 +3,7 @@
 A tag is {"path": full path, "name": how the page shows it, "dir": is it a folder}. Agents get the path and read the file
 themselves, as it is at that moment. A tag for some lines also has "lines": [first, last] and "text", what they said when
 they were tagged, because lines can move before an agent looks. Folders are those of the chat, the main one first: {"path", "name", "exists"}.
+A file from outside the project has "attached", see attachments.py.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import team
+from . import attachments, team
 
 SHOWN = 50
 FRESH = 15.0  # Seconds a list of files is kept, so that typing doesn't read the whole project again for each letter.
@@ -69,6 +70,14 @@ def check(folders: list[dict[str, Any]], wanted: list[str | dict[str, Any]], *, 
     found = []
     for one in wanted:
         one = {"path": one} if isinstance(one, str) else one
+        if one.get("attached"):
+            # True only comes from what was saved with a message. The page can name only a file that waits.
+            item = attachments.waiting(one["attached"]) if isinstance(one["attached"], str) else one if os.path.isfile(one["path"]) else None
+            if item:
+                found.append(item)
+            elif not skip_missing:
+                raise TagError("An attached file is gone, so the message was not sent. Attach it again.")
+            continue
         path = one["path"]
         item = tag(folders, path)
         if item:
@@ -81,7 +90,7 @@ def check(folders: list[dict[str, Any]], wanted: list[str | dict[str, Any]], *, 
 
 
 def missing(folders: list[dict[str, Any]], paths: list[str]) -> list[str]:
-    return [path for path in paths if not tag(folders, path)]
+    return [path for path in paths if not attachments.waits(path) and not tag(folders, path)]
 
 
 def merge(*groups: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -90,6 +99,9 @@ def merge(*groups: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
 
 
 def _told(item: dict[str, Any]) -> str:
+    if item.get("attached"):
+        picture = Path(item["path"]).suffix.lower() in attachments.PICTURES
+        return f"- `{item['path']}` ({'a picture the user attached: open it to see it' if picture else 'a file the user attached'})"
     if not item.get("lines"):
         return f"- `{item['path']}`{' (a folder: look in it for what you need)' if item['dir'] else ''}"
     first, last = item["lines"]
@@ -104,7 +116,7 @@ def text(items: list[dict[str, Any]] | None) -> str:
         return ""
     # No double quotes: cmd.exe would take them for the end of the message.
     listed = "\n".join(_told(item) for item in items)
-    return f"\n\nThe user tagged these for this request. Read the ones your task needs, as they are now:\n{listed}"
+    return f"\n\nThe user {'attached or ' if any(item.get('attached') for item in items) else ''}tagged these for this request. Read the ones your task needs, as they are now:\n{listed}"
 
 
 # --- the list that opens at @ --------------------------------------------------

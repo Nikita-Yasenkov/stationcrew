@@ -113,8 +113,8 @@ function makeRuns(actions) {
 }
 function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap, onHand, onShow, place }) {
   const who = (name) => el("span", { class: "sr" }, name + ": ");
-  if (item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })), sentTags(item.tags));
-  if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text, sentTags(item.tags));
+  if (item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })), sentTags(item.tags, place().chat));
+  if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text, sentTags(item.tags, place().chat));
   if (item.type === "job") return jobCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "silent") return silentCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "sign") return signCard({ ...item, onSwap, onOpen: () => onOpenRun(item.who[0]) });

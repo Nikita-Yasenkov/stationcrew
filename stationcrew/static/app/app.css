@@ -186,6 +186,13 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .ref .num { flex: none; margin-left: -6px; }
 .ref svg { width: 14px; height: 14px; flex: none; }
 .ref .ib { width: 26px; height: 26px; flex: none; }
+.ref img { width: 20px; height: 20px; border-radius: 3px; object-fit: cover; flex: none; }
+.ref.coming > span { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 0 8px; color: var(--mute); }
+.coming > span svg { animation: spin 1.6s linear infinite; }
+.tagged .copies { font-size: 13px; padding: 0 6px; }
+.comp form, .reply { position: relative; }
+.drop { display: none; position: absolute; inset: 0; align-items: center; justify-content: center; gap: 8px; border: 2px dashed var(--run); border-radius: 10px; background: var(--raise); pointer-events: none; }
+[data-drag] .drop { display: flex; }
 .ref.gone { border-color: var(--bad); color: var(--bad); }
 .ref.gone .mute { color: inherit; }
 .me .refs { margin-top: 8px; }

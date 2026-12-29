@@ -41,8 +41,10 @@ export function questionCard({ who, text, options = [], asked, chat, onAnswer, p
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
       e.stopPropagation();   // closes only the answer, not the list around it
-      choices(true);
-    } }, tags.node, el("div", { class: "row" }, field, el("button", { type: "submit", class: "ib go", "aria-label": t("ask.send"), title: t("ask.send") }, icon("arrow-up")), iconButton("x", t("app.cancel"), () => choices(true))), list.list);
+      close();
+    } }, tags.node, el("div", { class: "row" }, tags.clip, field, el("button", { type: "submit", class: "ib go", "aria-label": t("ask.send"), title: t("ask.send") }, icon("arrow-up")), iconButton("x", t("app.cancel"), () => close()), tags.input), list.list);
+    const close = () => { tags.drop(); choices(true); };
+    tags.dropOn(form);
     row.replaceChildren(form);
     field.focus();
   }

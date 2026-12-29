@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from stationcrew import agents  # noqa: E402
+from stationcrew import attachments  # noqa: E402
 from stationcrew import browser  # noqa: E402
 from stationcrew import chats  # noqa: E402
 from stationcrew import files  # noqa: E402
@@ -41,6 +42,7 @@ from tests.test_browser import has_browser  # noqa: E402
 
 APP = ROOT / "stationcrew" / "static" / "app"
 DESIGN = ROOT / "design"
+CREATE_CHAT = chats.create_chat
 
 
 def chat(number: int, title: str, project: str | None, **more: Any) -> dict[str, Any]:
@@ -205,7 +207,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.tagged.append([*(files or []), *(["again"] if again else [])])
         number = number or chats.create_chat(message, project)["id"]
         folders = agents.chat_folders(chats.get_chat(number)) if files else []
-        chats.append_event(number, "user", "you", message, **agents.shown_tags(agents.check_tags(folders, files)))
+        tagged = attachments.settle(number, agents.check_tags(folders, files))
+        self.chats = [{**item, "attachments": chats.get_chat(number).get("attachments")} if item["id"] == number else item for item in self.chats]
+        chats.append_event(number, "user", "you", message, **agents.shown_tags(tagged))
         self.working[number] = {"who": "master", "since": datetime.now(timezone.utc).isoformat(), "note": "", "queued": False, "all": [{"who": "master"}]}
         return chats.get_chat(number)
 
@@ -1457,7 +1461,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         return web, api
 
     OPTIONS = "[...document.querySelectorAll('.slash:not([hidden]) [role=option]')].map(e => [...e.querySelectorAll('b, span')].map(p => p.textContent).join(' ') + (e.getAttribute('aria-selected') === 'true' ? '*' : ''))"
-    LABELS = "[...document.querySelectorAll('.comp .ref')].map(e => e.querySelector('a').textContent + (e.classList.contains('gone') ? '!' : ''))"
+    LABELS = "[...document.querySelectorAll('.comp .ref:not(.coming)')].map(e => e.querySelector('a').textContent + (e.classList.contains('gone') ? '!' : ''))"
 
     async def test_drafts_from_before_tags_are_kept(self) -> None:
         # One in this browser that never reached the server, one on the server.
@@ -1634,6 +1638,137 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.browser.press(self.tab, "Enter")
         await self.until("document.querySelector('.said .ref')")
         self.assertEqual(answered, [("1", "tester", "This main.go", [str(api / "main.go")])])
+
+    # Files as the browser hands them over: {name: content}, or a picture.
+    GIVE = """(kind, target, files, text = '') => {
+        const data = new DataTransfer(), png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), c => c.charCodeAt(0));
+        for (const [name, content] of files) data.items.add(new File([content ?? png], name, { type: content ? 'text/plain' : 'image/png' }));
+        if (text) data.setData('text/plain', text);
+        const node = document.querySelector(target), more = { bubbles: true, cancelable: true };
+        if (kind === 'pick') { node.files = data.files; node.dispatchEvent(new Event('change', more)); return true; }
+        return node.dispatchEvent(kind === 'paste' ? new ClipboardEvent('paste', { ...more, clipboardData: data }) : new DragEvent(kind, { ...more, dataTransfer: data }));
+    }"""
+
+    async def give(self, kind: str, target: str, *files: tuple[str, str | None], text: str = "") -> bool:
+        """Returns False when the page took the files and stopped the browser from doing something with them."""
+        return await self.js(f"({self.GIVE})({json.dumps(kind)}, {json.dumps(target)}, {json.dumps(files)}, {json.dumps(text)})")
+
+    async def test_attaching_files(self) -> None:
+        web, _ = await self.shops()
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.js("document.querySelector('.comp textarea').focus()")
+        # Text that comes with a picture of itself is pasted as text.
+        self.assertTrue(await self.give("paste", ".comp textarea", ("image.png", None), text="A1\tB1"))
+        self.assertFalse(await self.give("paste", ".comp textarea", ("image.png", None)))
+        await self.until(f"{self.LABELS}.length === 1 && document.querySelector('.comp .ref img')?.naturalWidth === 1")
+        self.assertRegex((await self.js(self.LABELS))[0], r"^screenshot \d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d\.png$")
+        # While files are over the page, the box says where to drop them. Elsewhere nothing happens to the page.
+        self.assertFalse(await self.give("dragover", ".log", ("a.txt", "one")))
+        self.assertTrue(await self.js("!!document.querySelector('.comp .drop').offsetParent"))
+        self.assertFalse(await self.give("drop", ".log", ("a.txt", "one")))
+        self.assertFalse(await self.js("!!document.querySelector('.comp .drop').offsetParent"))
+        self.assertFalse(await self.give("drop", ".comp textarea", ("a.txt", "one")))
+        await self.give("pick", ".comp input[type=file]", ("a.txt", "two"), ("gone.txt", "three"))
+        await self.until(f"{self.LABELS}.slice(1).join() === 'a.txt,a.txt,gone.txt'")
+        self.assertIn("providers can read it", await self.js("document.querySelector('.comp .copies').innerText"))
+        await self.wait_for(lambda: len((views.load().get("1") or {}).get("tags") or []) == 4)
+        gone = views.load()["1"]["tags"][3]
+        # They stay with their own chat, also in another browser.
+        await self.open("2")
+        self.assertEqual(await self.js(self.LABELS), [])
+        await self.open("1")
+        await self.js("localStorage.clear()")
+        await self.reload()
+        await self.until(f"{self.LABELS}.length === 4")
+        attachments.discard(gone["attached"])
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.type("Look")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.LABELS}[3]?.endsWith('!') && document.querySelector('.comp .wrong').innerText.includes('attach it again')")
+        self.assertEqual(self.sent, [])
+        await self.js("[...document.querySelectorAll('.comp .ref button')].at(-1).click()")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelectorAll('.me .ref').length === 3 && document.querySelector('.me .ref img').naturalWidth === 1")
+        self.assertEqual(await self.js(self.LABELS), [])
+        self.assertEqual(await self.js("[...document.querySelectorAll('.me .ref')].slice(1).map(e => e.innerText.trim())"), ["a.txt", "a (2).txt"])
+        folder = Path(chats.get_chat("1")["attachments"])
+        self.assertTrue(folder.is_relative_to(web / ".stationcrew"))
+        self.assertEqual((folder / "a (2).txt").read_text(encoding="utf-8"), "two")
+        await self.js("[...document.querySelectorAll('.me .ref a')].at(-1).click()")
+        await self.until(f"{self.CODE}?.innerText.includes('two')")
+
+    async def test_attaching_waits_for_the_copy_and_can_be_taken_back(self) -> None:
+        await self.shops()
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        free, real = threading.Event(), attachments._Upload
+        self.addCleanup(free.set)
+
+        def slow(file: Any) -> Any:
+            upload = real(file)
+            write = upload.write
+            upload.write = lambda part: (free.wait(20), write(part))
+            return upload
+
+        patch = mock.patch.object(attachments, "_Upload", side_effect=slow)
+        patch.start()
+        self.addCleanup(patch.stop)
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.type("Look")
+        await self.give("drop", ".comp textarea", ("a.txt", "one"), ("b.txt", "two"))
+        coming = "[...document.querySelectorAll('.comp .coming b')].map(e => e.textContent).join()"
+        await self.until(f"{coming} === 'a.txt,b.txt'")
+        await self.js("[...document.querySelectorAll('.comp .coming button')].at(-1).click()")
+        await self.browser.press(self.tab, "Enter")
+        await asyncio.sleep(0.3)
+        self.assertEqual((self.sent, await self.js(coming)), ([], "a.txt"))
+        free.set()
+        await self.until("document.querySelectorAll('.me .ref').length === 1")
+        self.assertEqual([len(files) for files in self.tagged], [1])
+        # A copy that fails leaves the message where it is.
+        with mock.patch.object(attachments, "receive", side_effect=attachments.AttachError("The disk is full.")):
+            await self.type("Again")
+            await self.give("drop", ".comp textarea", ("c.txt", "one"))
+            await self.until("document.body.innerText.includes('The disk is full.')")
+        self.assertEqual(await self.js("[document.querySelector('.comp textarea').value, document.querySelectorAll('.comp .ref').length]"), ["Again", 0])
+
+    async def test_attaching_in_an_answer(self) -> None:
+        await self.shops()
+        got: list[Any] = []
+        patch = mock.patch.object(agents, "answer_job", side_effect=lambda number, who, text, asked, files: got.append(files))
+        patch.start()
+        self.addCleanup(patch.stop)
+        n = chats.append_event("1", "ask", "tester", "Which?", question="Which?", options=[])["n"]
+        self.jobs["1"] = [{"who": "tester", "state": "asking", "question": "Which?", "options": [], "asked": n, "text": "Test"}]
+        await self.reload()
+        await self.until("document.querySelector('.log .card button')")
+        waiting = lambda: len(list(attachments._waiting().iterdir()))  # noqa: E731
+        for giving_up in (True, False):
+            await self.js("document.querySelector('.log .card button').click()")
+            await self.type("This")
+            await self.give("paste", ".card .reply input.in", ("image.png", None))
+            await self.until("document.querySelector('.card .ref img')")
+            self.assertEqual(waiting(), 1)
+            await self.browser.press(self.tab, "Escape" if giving_up else "Enter")
+            if giving_up:
+                await self.wait_for(lambda: waiting() == 0)
+        await self.wait_for(lambda: got)
+        self.assertEqual(list(got[0][0]), ["attached"])
+
+    async def test_attaching_to_a_new_chat_without_a_project(self) -> None:
+        await self.js("location.hash = '#/'")
+        await self.until("document.querySelector('.start')?.offsetParent")
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.give("paste", ".comp textarea", ("image.png", None))
+        await self.until(f"{self.LABELS}.length === 1")
+        await self.wait_for(lambda: (views.load().get("new") or {}).get("tags"))
+        await self.type("Look")
+        with mock.patch.object(chats, "create_chat", side_effect=lambda message, project: CREATE_CHAT(message, None)):
+            await self.browser.press(self.tab, "Enter")
+            await self.wait_for(lambda: self.sent)
+        self.assertEqual(self.sent, [(None, "Look")])
+        await self.until(f"{self.LABELS}.length === 0")
 
     async def reload(self) -> None:
         await self.browser.navigate(self.tab, "about:blank")

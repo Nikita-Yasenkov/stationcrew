@@ -8,7 +8,7 @@ import { modelButton, anyReady } from "./models.js";
 export function composer({ onSend, onStop, getModel, setModel, getTeam, place }) {
   let key = "", busy = false, sending = false, skills = [], skillsFor = "", looked = "";
   const box = el("textarea", { rows: 1, "aria-label": t("chat.box"), placeholder: t("chat.box"), autocomplete: "off" });
-  const tags = tagging({ field: box, place, get: () => tagsOf(key), set: (next) => setTags(key, next), redraw: () => list.draw() });
+  const tags = tagging({ field: box, place, whose: () => key, get: (id = key) => tagsOf(id), set: (next, id = key) => setTags(id, next), redraw: () => list.draw() });
   const list = suggest({ field: box, id: "slash", label: t("tag.suggest"), onUse: changed, sources: [{
     sign: "/",
     find: /(?:^|\s)\/([^\s/]*)$/,
@@ -19,8 +19,9 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
   const slash = iconButton("square-slash", t("chat.commands"), () => list.toggle("/"), { class: "ib opt" });
   const tag = el("button", { type: "button", class: "ib opt at", "aria-label": t("tag.add"), title: `${t("tag.add")} (@)`, onclick: () => list.toggle("@") }, "@");
   const model = modelButton(getModel, async (who, choice) => { await setModel(who, choice); loadSkills(); }, getTeam);
-  const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, tags.node, box, el("div", { class: "row tools" }, slash, tag, model.button, el("span", { class: "grow" }), stop, send));
+  const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, tags.node, box, el("div", { class: "row tools" }, tags.clip, tags.input, slash, tag, model.button, el("span", { class: "grow" }), stop, send));
   const node = el("div", { class: "comp" }, list.list, form);
+  tags.dropOn(form);
 
   function grow() { box.style.height = "auto"; box.style.height = Math.min(160, box.scrollHeight) + "px"; box.style.overflowY = box.scrollHeight > 160 ? "auto" : "hidden"; }
   function ready() { send.disabled = sending || !box.value.trim() || box.disabled; }
@@ -39,7 +40,8 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
     if (!text || sending || box.disabled) return;
     sending = true;
     ready();
-    const files = tagsOf(from), sent = await tags.ready() && from === key && await onSend(text, toSend(files));
+    let files = [], sent = false;
+    if (await tags.ready() && from === key) { files = tagsOf(from); sent = await onSend(text, toSend(files)); }
     sending = false;
     if (sent) {
       // Keep anything typed while it was being sent.

@@ -13,9 +13,11 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.requests import ClientDisconnect
 
 from . import agent_files
 from . import agents
+from . import attachments
 from . import browser
 from . import chats
 from . import edits
@@ -55,6 +57,7 @@ async def lifespan(app: FastAPI):
     app.state.terminals = terminals.Terminals()
     agents.backfill_timeline()
     agents.resume_loop()
+    views.tidy()
     yield
     await app.state.terminals.stop()
     await app.state.browser.stop()
@@ -93,9 +96,13 @@ class TaggedLines(BaseModel):
     text: str
 
 
+class AttachedFile(BaseModel):
+    attached: str
+
+
 class SendBody(BaseModel):
     message: str = Field(min_length=1)
-    files: list[str | TaggedLines] = []  # Full paths the user tagged, or lines of a file.
+    files: list[str | TaggedLines | AttachedFile] = []  # Full paths the user tagged, lines of a file, or a file that was attached.
     again: bool = False  # Go on with the last request, with what was tagged for it.
 
 
@@ -123,7 +130,7 @@ class AgentBody(BaseModel):
     to: str = Field("", max_length=80)
     text: str = Field("", max_length=100_000)
     asked: int = 0
-    files: list[str | TaggedLines] = []
+    files: list[str | TaggedLines | AttachedFile] = []
 
 
 class NameBody(BaseModel):
@@ -173,6 +180,8 @@ class TagItem(BaseModel):
     dir: bool = False
     lines: tuple[int, int] | None = None
     text: str = ""
+    attached: str | None = None
+    size: int | None = None
 
 
 class ViewBody(BaseModel):
@@ -270,6 +279,7 @@ def get_agents() -> dict:
 
 
 @app.exception_handler(agents.AgentError)
+@app.exception_handler(attachments.AttachError)
 @app.exception_handler(chats.ChatError)
 @app.exception_handler(skills.SkillError)
 @app.exception_handler(mcps.McpError)
@@ -380,7 +390,7 @@ def post_view(chat_id: str, body: ViewBody) -> dict:
     return {"ok": True}
 
 
-def tagged(items: list[str | TaggedLines]) -> list[str | dict[str, Any]]:
+def tagged(items: list[str | TaggedLines | AttachedFile]) -> list[str | dict[str, Any]]:
     return [item if isinstance(item, str) else item.model_dump() for item in items]
 
 
@@ -493,28 +503,66 @@ def get_file_search(root: str, q: str) -> dict:
     return files.search(root, q)
 
 
+# An SVG can carry scripts; the sandbox stops them if it is opened on its own.
+SANDBOX = {"Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"}
+
+
 @app.get("/api/tags")
 def get_tags(root: str, q: str = "", group: str = "") -> dict:
     return {"items": tags.search(files.folders_of(root, group), q)}
 
 
 class TagsBody(BaseModel):
-    root: str
+    root: str = ""  # A chat without a project can still have attached files.
     group: str = ""
     paths: list[str]
 
 
 @app.post("/api/tags/missing")
 def post_missing_tags(body: TagsBody) -> dict:
-    return {"missing": tags.missing(files.folders_of(body.root, body.group), body.paths)}
+    return {"missing": tags.missing(files.folders_of(body.root, body.group) if body.root else [], body.paths)}
+
+
+@app.post("/api/attachments")
+async def post_attachment(request: Request, name: str) -> dict:
+    """The body is the file itself, written to the disk as it arrives."""
+    try:
+        with attachments.receive(name) as upload:
+            async for part in request.stream():
+                await asyncio.to_thread(upload.write, part)
+    except ClientDisconnect as exc:
+        raise attachments.AttachError("The page was closed before the file arrived.") from exc
+    return {"file": upload.tag}
+
+
+@app.post("/api/attachments/{key}/discard")
+def post_attachment_discard(key: str) -> dict:
+    attachments.discard(key)
+    return {"ok": True}
+
+
+def attached_file(path: str | Path | None) -> FileResponse:
+    if not path:
+        raise attachments.AttachError("This file no longer exists.")
+    kind = files.IMAGES.get(Path(path).suffix.lower())
+    # Anything but a picture is only downloaded: an attached page must not run as a part of this one.
+    return FileResponse(path, media_type=kind or "application/octet-stream", filename=Path(path).name, content_disposition_type="inline" if kind else "attachment", headers=SANDBOX)
+
+
+@app.get("/api/attachments/{key}")
+def get_attachment(key: str) -> FileResponse:
+    return attached_file((attachments.waiting(key) or {}).get("path"))
+
+
+@app.get("/api/chats/{chat_id}/attachments")
+def get_chat_attachment(chat_id: str, name: str) -> FileResponse:
+    return attached_file(attachments.find(chat_id, name))
 
 
 @app.get("/api/files/image")
 def get_file_image(root: str, path: str) -> FileResponse:
     full, kind = files.image(root, path)
-    # An SVG can carry scripts; the sandbox stops them if it is opened on its own.
-    headers = {"Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"}
-    return FileResponse(full, media_type=kind, headers=headers)
+    return FileResponse(full, media_type=kind, headers=SANDBOX)
 
 
 @app.get("/api/catalog")

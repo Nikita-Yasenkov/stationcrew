@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from . import attachments
 from . import chats
 from . import views
 from . import commands
@@ -755,6 +756,9 @@ def build_command(agent: dict[str, Any], prompt: str, session_id: str | None) ->
             cmd.extend(["resume", session_id, prompt])
         else:
             cmd.append(prompt)
+        if agent.get("pictures"):
+            # It can take every word that follows, so it comes last. When a session goes on, it takes only one.
+            cmd.extend(part for path in agent["pictures"] for part in ("--image", path))
         return cmd
     if runtime == "cursor":
         cmd = [
@@ -898,6 +902,19 @@ def handle_event(name: str, runtime: str, event: dict[str, Any], state: dict[str
         append_log(name, f"[{now_iso()}] ERROR: {err}")
 
 
+def pictures_for(agent: dict[str, Any], prompt: str) -> list[str]:
+    """Pictures named in this message, for a provider that takes them beside the text. The others open them from the path."""
+    if agent["runtime"] != "codex" or not agent.get("chat"):
+        return []
+    found: list[str] = []
+    for item in (chat_loop(agent["chat"]) or {}).get("files") or []:
+        path = item["path"]
+        # A comma would split the path in two. The command has a limited length. In both cases the path in the text is left.
+        if Path(path).suffix.lower() in attachments.PICTURES and f"`{path}`" in prompt and "," not in path and path not in found and sum(map(len, [*found, path])) < 2000 and Path(path).is_file():
+            found.append(path)
+    return found
+
+
 def run_turn(name: str, prompt: str) -> None:
     from . import browser  # these import this module
     from . import mcps
@@ -923,8 +940,12 @@ def run_turn(name: str, prompt: str) -> None:
         effort = default_effort(agent["runtime"], model)
     agent = {**agent, "model": model, "effort": effort}
     if agent.get("chat"):
-        folders = chat_folders(chats.get_chat(agent["chat"]))
-        agent["further"] = [item["path"] for item in folders[1:] if item["exists"]]
+        chat = chats.get_chat(agent["chat"])
+        agent["further"] = [item["path"] for item in chat_folders(chat)[1:] if item["exists"]]
+        attached = chat.get("attachments")
+        if attached and Path(attached).is_dir() and not Path(attached).is_relative_to(agent["cwd"]):
+            agent["further"].append(attached)
+        agent["pictures"] = pictures_for(agent, prompt)
     wrapped = role_prompt(agent, prompt)
     # claude.cmd goes through cmd.exe, which cuts off at 8191 characters, so Claude reads stdin.
     piped = wrapped if agent["runtime"] == "claude" else None
@@ -2678,6 +2699,7 @@ def answer_job(chat_id: str, alias: str, text: str, asked: int, files: list[str 
         if job["asked"] != asked:
             raise AgentError("This question was already answered.")
         question = "\n".join([job["question"], *(f"- {option}" for option in job["options"])])
+        tagged = attachments.settle(chat_id, tagged)
         full = text + tags.text(tagged)
         told, task = f"Your question:\n{question}\n\nTheir answer:\n{full}", job["task"]
         job.update(state="working", run=new_run(), result=None, partial="", question="", options=[])
@@ -3064,7 +3086,7 @@ def send_chat(
 ) -> dict[str, Any]:
     """Send to a chat, or start a new one when chat_id is None.
 
-    files are the paths the user tagged, or parts of files, see tags.check. With again, the message goes on with the last request, and so do its tags.
+    files are the paths the user tagged, parts of files, or attached files, see tags.check. With again, the message goes on with the last request, and so do its tags.
     """
     message = message.strip()
     if not message:
@@ -3078,6 +3100,7 @@ def send_chat(
         # An answer to the master goes on with the request it asked about.
         earlier = tags.check(folders, request_tags(chat_id), skip_missing=True) if chat_id and not loop else []
         if loop:
+            tagged = attachments.settle(chat_id, tagged)
             chats.append_event(chat_id, "user", "you", message, **shown_tags(tagged))
             try:
                 interrupt_loop(message, str(loop["id"]), tagged)
@@ -3106,6 +3129,12 @@ def send_chat(
                 raise AgentError("There is no master agent. Add one with the role orchestrator.")
             master = add_chat_member(chat["id"], "master", require_agent(preset)["runtime"], preset=preset)
         if not loop:
+            try:
+                tagged = attachments.settle(chat["id"], tagged)
+            except attachments.AttachError:
+                if not chat_id:
+                    erase_chat(chat)  # The message stays in the box, so this chat would be an empty one.
+                raise
             chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged))
         try:
             send_message(master, message + tags.text(tagged), source="master", files=tags.merge(earlier, tagged))
@@ -3282,6 +3311,7 @@ def save_project(id: str, name: str, folders: list[dict[str, str]], start: str =
         for chat in mine:
             chats.update_chat(chat["id"], group=group, project=main, **({"moved": True} if chat in moving else {}))
         for chat in moving:
+            attachments.carry(chat["id"])
             chats.append_event(chat["id"], "note", "controller", f"Now working in {main}")
         return project
 
@@ -3392,6 +3422,7 @@ def move_chat(chat_id: str, path: str, group: str = "") -> dict[str, Any]:
             cfg["new_chat_folder"], cfg["new_chat_group"] = folder, group
             save_config(cfg)
         chats.update_chat(chat_id, project=folder, group=group, moved=True)
+        attachments.carry(chat_id)
         chats.append_event(chat_id, "note", "controller", f"Now working in {find_project(cfg, group)['name'] if group else folder}")
         return chats.get_chat(chat_id)
 
@@ -3409,8 +3440,8 @@ def stop_chat(chat_id: str) -> None:
 
 
 def delete_chat(chat_id: str) -> None:
-    """Remove a chat, its agents and their logs for good. Files the agents wrote stay where they are."""
-    chats.get_chat(chat_id)
+    """Remove a chat, its agents, their logs and what was attached for good. Files the agents wrote stay where they are."""
+    chat = chats.get_chat(chat_id)
     stop_chat(chat_id)
     names = [agent["name"] for agent in chat_members(chat_id).values()]
     for name in names:
@@ -3423,19 +3454,27 @@ def delete_chat(chat_id: str) -> None:
     with CHAT_LOCK:
         if chat_loop(chat_id):
             raise AgentError("This chat started working again. Stop it first.")
-        with CONFIG_LOCK:
-            cfg = load_config()
-            cfg["agents"] = [item for item in cfg.get("agents", []) if item.get("chat") != str(chat_id)]
-            save_config(cfg)
-        with LOOP_LOCK:
-            write_loops([item for item in read_loops() if item.get("chat") != str(chat_id)])
-        chats.delete_chat(chat_id)
+        erase_chat(chat)
+
+
+def erase_chat(chat: dict[str, Any]) -> None:
+    """Remove a chat that nobody works in. The caller holds CHAT_LOCK."""
+    chat_id = chat["id"]
+    names = [agent["name"] for agent in chat_members(chat_id).values()]
+    with CONFIG_LOCK:
+        cfg = load_config()
+        cfg["agents"] = [item for item in cfg.get("agents", []) if item.get("chat") != str(chat_id)]
+        save_config(cfg)
+    with LOOP_LOCK:
+        write_loops([item for item in read_loops() if item.get("chat") != str(chat_id)])
+    chats.delete_chat(chat_id)
     for name in names:
         WORKERS.pop(name, None)
         for path in (state_path(name), log_path(name), raw_path(name)):
             path.unlink(missing_ok=True)
     team.forget_agents(set(names))
     views.forget(chat_id)
+    attachments.remove(chat)
 
 
 def chat_status(chat: dict[str, Any], loops: list[dict[str, Any]]) -> dict[str, Any]:
