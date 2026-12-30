@@ -604,7 +604,7 @@
   "voice.on": "Dictation",
   "voice.onNote": "Shows a microphone where you write. Press it or {keys} to talk, and again to stop. Nothing is sent until you send it.",
   "voice.private": "Your voice is turned into text on this computer. The sound is never saved and never sent anywhere.",
-  "voice.python": "Dictation needs Python 3.11 to 3.14, the usual build. stationcrew runs with another one here.",
+  "voice.python": "Dictation needs Python 3.13 or 3.14, the usual build. stationcrew runs with another one here.",
   "voice.quiet": "I stopped listening, because nobody spoke for a minute.",
   "voice.readyNote": "Ready. It understands English and takes {size} MB on this computer.",
   "voice.remove": "Delete download",

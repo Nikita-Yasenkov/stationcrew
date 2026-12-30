@@ -20,7 +20,7 @@ Runs a team of coding agents (Claude Code, Codex, Cursor) on the user's own comp
 
 ## Running and verifying
 
-- Use `uv run ...`, never bare `python`, which may be older than the required 3.11.
+- Use `uv run ...`, never bare `python`, which may be older than the required 3.13.
 - Run one test file: `uv run python -m unittest discover -s tests -p "test_chats.py"`. Run the full suite before finishing.
 - Browser tests are skipped without Chrome or Edge; check for skips before calling them passed.
 - After changing dependencies, run `uv lock`; CI uses `--locked`.

@@ -12,7 +12,7 @@ uv run python -m unittest discover -s tests       # all tests
 uv build                                          # build the package
 ```
 
-Use `uv run`, not a bare `python`, which may be older than 3.11. Browser tests are skipped without Chrome or Edge.
+Use `uv run`, not a bare `python`, which may be older than 3.13. Browser tests are skipped without Chrome or Edge.
 
 To try your changes without touching your real chats, set `STATIONCREW_HOME` to an empty folder and pass a free `--port`.
 

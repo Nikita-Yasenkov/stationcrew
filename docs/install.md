@@ -5,7 +5,7 @@
 ## Requirements
 
 - Windows, macOS or Linux.
-- [uv](https://docs.astral.sh/uv/getting-started/installation/). It downloads Python 3.11 or newer if you don't have it.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/). It downloads Python 3.13 or newer if you don't have it.
 - At least one provider, installed and signed in:
   - **Claude Code:** the `claude` command.
   - **Codex:** the `codex` command.
