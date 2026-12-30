@@ -130,7 +130,7 @@ function toMain(hash) {
 function chatWindow(chat) {
   const had = windows().find((item) => item.kind === "chat" && item.chat === chat.id);
   if (had && showWindow(had.id)) return;
-  const why = had ? "blocked" : newWindow({ chat: chat.id, root: chat.project || "", kind: "chat", layout: { wide: false, panes: [] }, home: {}, at: { w: 560, h: Math.min(820, innerHeight), x: screenX + 120, y: screenY + 60 } });
+  const why = had ? "blocked" : newWindow({ chat: chat.id, root: foldersOf(chat)[0]?.path || "", kind: "chat", layout: { wide: false, panes: [] }, home: {}, at: { w: 560, h: Math.min(820, innerHeight), x: screenX + 120, y: screenY + 60 } });
   if (why) toast(t(`win.${why}`), why === "blocked" ? () => chatWindow(chat) : undefined, "win.openIt");
 }
 const windowName = (item) => { const chat = chats.find((one) => one.id === item.chat)?.title || t("list.new"); return item.kind === "chat" && !tabsOf(item).length ? chat : `${work.nameOf(tabsOf(item)[0])} – ${chat}`; };

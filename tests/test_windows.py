@@ -395,6 +395,19 @@ class WindowTests(PageTests):
         await self.menu("Put all back")
         await self.wait_for(lambda: not self.others())
         await self.until(f"{self.TABS}.length === 2")
+    @unittest.skipUnless(sys.platform == "win32", "Only Windows ignores case in paths.")
+    async def test_a_folder_written_in_another_way(self) -> None:
+        await self.shops()
+        chats.update_chat("1", project=str(self.home / "WEB"))
+        await self.open("1")
+        await self.press_on("document.querySelectorAll('.top .pick')[1]")
+        await self.until("document.querySelector('[role=menu]')")
+        await self.press_on("[...document.querySelectorAll('[role=menu] button')].find(e => e.innerText.trim() === 'Open in its own window')")
+        page = await self.other()
+        await self.see(page, "document.querySelector('.log')?.innerText.includes('Please start.')")
+        await asyncio.sleep(3)
+        self.assertEqual(len(self.others()), 1)
+
 
 # Only what is new here runs again, not the tests of the page itself.
 for _name in dir(PageTests):
