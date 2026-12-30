@@ -1,0 +1,411 @@
+#!/usr/bin/env node
+// Makes a vertical cartoon reel from <work>/reel.json: Google's Nano Banana draws the pictures, ElevenLabs speaks the
+// narration, and FFmpeg does what a video editor would do. Whatever was paid for is kept and never bought twice.
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const WIDTH = 1080, HEIGHT = 1920, FPS = 30, LOUDNESS = -14; // LUFS, usual for phones
+const MOVES = ["in", "out", "left", "right", "up", "down", "still"];
+const DRAWS = "gemini-nano-banana-3", SPEAKS = "eleven_v4";
+// From the providers' price pages on 2026-12-30: a 1K picture with a little for its thinking, and 1,000 characters of speech.
+const PICTURE_PRICE = 0.04, SPEECH_PRICE = 0.08;
+const KEYS = {
+  google: { names: ["GEMINI_API_KEY", "GOOGLE_API_KEY"], what: "Google draws the pictures with it. Get one at https://aistudio.google.com/apikey. It needs billing turned on: this model has no free tier." },
+  eleven: { names: ["ELEVENLABS_API_KEY"], what: "ElevenLabs speaks the narration with it. Get one at https://elevenlabs.io/app/settings/api-keys. API use is part of the paid plans." },
+};
+
+class Problem extends Error {}
+const keyOf = (which) => KEYS[which].names.map((name) => (process.env[name] || "").trim()).find(Boolean);
+/** No key may reach the screen, because an agent's output is kept in the chat and sent to its provider. */
+const safe = (text) => Object.keys(KEYS).map(keyOf).filter(Boolean).reduce((out, key) => out.replaceAll(key, "[key]"), String(text));
+const say = (...lines) => console.log(safe(lines.join("\n")));
+const hash = (...parts) => crypto.createHash("sha1").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
+const hashFile = (file) => crypto.createHash("sha1").update(fs.readFileSync(file)).digest("hex");
+const money = (sum) => "$" + (sum < 0.01 ? "0.01" : sum.toFixed(2));
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+function write(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file + ".part", data);
+  fs.renameSync(file + ".part", file);
+}
+function run(program, args, cwd) {
+  const done = spawnSync(program, args, { encoding: "utf8", cwd, maxBuffer: 1 << 26, windowsHide: true });
+  if (done.error || done.status) throw new Problem(`${program} failed: ${done.error?.message || done.stderr.slice(-1200)}`);
+  return done.stdout;
+}
+const ffmpeg = (args, cwd) => run("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-y", ...args], cwd);
+const secondsOf = (file) => parseFloat(run("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file]));
+
+// ---------- the reel ----------
+
+function load(work) {
+  const file = path.join(work, "reel.json");
+  if (!fs.existsSync(file)) throw new Problem(`There is no ${file}. Write it first; SKILL.md shows how.`);
+  let reel;
+  try { reel = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")); } catch (error) { throw new Problem(`reel.json isn't valid JSON: ${error.message}`); }
+  const wrong = [], cast = reel.cast || {}, voice = reel.voice || {};
+  const isText = (value) => typeof value === "string" && value.trim() !== "";
+  const missing = (name) => !fs.existsSync(path.resolve(work, name));
+  if (!isText(reel.look)) wrong.push("`look` is missing: one description of the style, used for every picture.");
+  for (const [name, who] of Object.entries(cast)) {
+    if (who?.file ? missing(who.file) : !isText(who)) wrong.push(`cast "${name}" needs a description, or { "file": "…" } with a picture that exists.`);
+  }
+  if (!Array.isArray(reel.shots) || !reel.shots.length) wrong.push("`shots` is empty.");
+  for (const [at, shot] of (Array.isArray(reel.shots) ? reel.shots : []).entries()) {
+    const where = `Shot ${at + 1}`;
+    if (!isText(shot.say) || !letters(shot.say).some((one) => one.shown)) wrong.push(`${where} has nothing to \`say\`.`);
+    if (shot.picture ? missing(shot.picture) : !isText(shot.show)) wrong.push(`${where} needs \`show\`, what the picture shows, or \`picture\`, a file that exists.`);
+    for (const name of shot.with || []) if (!cast[name]) wrong.push(`${where} has "${name}", who isn't in \`cast\`.`);
+    if (shot.move && !MOVES.includes(shot.move)) wrong.push(`${where}: \`move\` can be ${MOVES.join(", ")}.`);
+    if (shot.pause !== undefined && !(shot.pause >= 0 && shot.pause <= 5)) wrong.push(`${where}: \`pause\` can be 0 to 5 seconds.`);
+  }
+  if (voice.speed !== undefined && !(voice.speed >= 0.7 && voice.speed <= 1.2)) wrong.push("`voice.speed` can be 0.7 to 1.2.");
+  if (reel.pixels !== undefined && ![1, 2, 3, 4].includes(reel.pixels)) wrong.push("`pixels` can be 1 (sharp) to 4 (coarse).");
+  if (reel.music && (!isText(reel.music.file) || missing(reel.music.file))) wrong.push("`music.file` doesn't exist.");
+  if (wrong.length) throw new Problem(["reel.json needs a change:", ...wrong.map((line) => "- " + line)].join("\n"));
+  return { ...reel, cast, voice };
+}
+
+const spentFile = (work) => path.join(work, "spent.json");
+const spent = (work) => (fs.existsSync(spentFile(work)) ? JSON.parse(fs.readFileSync(spentFile(work), "utf8")) : { pictures: 0, characters: 0 });
+function spend(work, what, count) {
+  const now = spent(work);
+  now[what] += count;
+  write(spentFile(work), JSON.stringify(now));
+}
+function allow(work, reel, what, count) {
+  const most = { pictures: 40, characters: 10_000, ...reel.limit }[what], had = spent(work)[what];
+  if (had + count > most) throw new Problem(`STOPPED BY THE LIMIT: this reel has used ${had} ${what} and needs ${count} more, but the limit is ${most}. Ask the user before you raise \`limit.${what}\` in reel.json.`);
+}
+
+// ---------- the services ----------
+
+function need(which) {
+  const key = keyOf(which);
+  if (!key) throw new Problem(`MISSING KEY: ${KEYS[which].names[0]}. ${KEYS[which].what}\nAsk the user for it as SKILL.md says, under "Keys".`);
+  return key;
+}
+
+async function call(which, url, body) {
+  const key = need(which), headers = which === "google" ? { "x-goog-api-key": key, "Api-Revision": "2026-05-20" } : { "xi-api-key": key };
+  for (let turn = 0; ; turn++) {
+    let answer, text;
+    try {
+      answer = await fetch(url, { method: body ? "POST" : "GET", headers: { ...headers, ...(body && { "Content-Type": "application/json" }) }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(300_000) });
+      text = await answer.text();
+    } catch (error) {
+      // Not sent again: the request may have arrived, and then it was paid for.
+      throw new Problem(`No answer from ${new URL(url).host}: ${error.cause?.message || error.message}. If your sandbox blocks the network, ask for permission to run this outside it.`);
+    }
+    let data = null;
+    try { data = JSON.parse(text); } catch {}
+    if (answer.ok && data) return data;
+    if ([429, 500, 502, 503, 504].includes(answer.status) && turn < 3) { await sleep([4, 12, 30][turn] * 1000); continue; }
+    const detail = data?.error || data?.detail, name = KEYS[which].names.find((one) => process.env[one]);
+    const why = (typeof detail === "string" ? detail : detail?.message) || text.slice(0, 300) || "no reason given";
+    const code = [detail?.status, detail?.code, detail?.type].join(" ");
+    const refused = (answer.status === 401 && !/quota|permission/.test(code)) || /API.key.*(not valid|expired|not found)/i.test(why);
+    throw new Problem(refused
+      ? `KEY REFUSED: ${name}. ${new URL(url).host} said: ${why}\nAsk the user to replace its value, as SKILL.md says under "Keys".`
+      : `${new URL(url).host} answered ${answer.status}: ${why}`);
+  }
+}
+
+async function draw(prompt, references, ratio) {
+  const pictures = references.map((file) => ({ type: "image", mime_type: { ".png": "image/png", ".webp": "image/webp" }[path.extname(file).toLowerCase()] || "image/jpeg", data: fs.readFileSync(file).toString("base64") }));
+  const answer = await call("google", "https://generativelanguage.googleapis.com/v1beta/interactions", {
+    model: DRAWS, store: false, input: [...pictures, { type: "text", text: prompt }],
+    response_format: { type: "image", mime_type: "image/jpeg", aspect_ratio: ratio, image_size: "1K" },
+  });
+  const parts = (answer.steps || []).filter((step) => step.type === "model_output").flatMap((step) => step.content || []);
+  const image = parts.findLast((part) => part.type === "image" && part.data);
+  if (!image) throw new Problem(`Google drew no picture. ${parts.map((part) => part.text || "").join(" ").trim() || "Status: " + answer.status}. Describe the scene differently.`);
+  return Buffer.from(image.data, "base64");
+}
+
+// ---------- pictures ----------
+
+const PLAIN = "No text, letters, numbers, logos, subtitles, health bars or menus anywhere.";
+
+function castJob(work, reel, name) {
+  const who = reel.cast[name];
+  if (who.file) return { what: name, file: path.resolve(work, who.file) };
+  const prompt = `${reel.look}\n\nA character sheet of one subject: ${who}\nThe same subject twice side by side, whole and uncropped: from the front and from the side at an angle. Plain light grey background. ${PLAIN}`;
+  return { what: name, prompt, references: [], ratio: "1:1", file: path.join(work, "cast", `${name.replace(/[^\p{L}\p{N}-]/gu, "_")}-${hash(DRAWS, prompt)}.jpg`) };
+}
+function shotJob(work, reel, at) {
+  const shot = reel.shots[at], what = `shot ${at + 1}`;
+  if (shot.picture) return { what, file: path.resolve(work, shot.picture) };
+  const names = shot.with || [], references = names.map((name) => castJob(work, reel, name).file);
+  const who = names.length ? `The pictures show, in this order: ${names.map((name, n) => `${n + 1}. ${name}`).join(", ")}. Keep each of them exactly the same: face, hair, clothes, colours, shape. Show each once, in the scene, not as a sheet.\n` : "";
+  const prompt = `${reel.look}\n\n${who}The scene: ${shot.show}\nA vertical picture for a phone. Keep faces and whatever matters in the upper two thirds. ${PLAIN}`;
+  const ready = references.every((file) => fs.existsSync(file));
+  return { what, prompt, references, ratio: "9:16", file: ready ? path.join(work, "pictures", hash(DRAWS, prompt, references.map(hashFile), shot.take || 1) + ".jpg") : "" };
+}
+const isMissing = (job) => !job.file || !fs.existsSync(job.file);
+const jobsOf = (work, reel) => ({ cast: Object.keys(reel.cast).map((name) => castJob(work, reel, name)), shots: reel.shots.map((_, at) => shotJob(work, reel, at)) });
+
+/** Puts pictures side by side, in reading order, so that one look is enough. */
+function sheet(files, out, across, [width, height]) {
+  const fit = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:0x222222,setsar=1`;
+  const down = Math.ceil(files.length / across);
+  const chain = files.map((_, n) => `[${n}:v]${fit}[p${n}]`).join(";") + ";" + files.map((_, n) => `[p${n}]`).join("") + `concat=n=${files.length}:v=1:a=0,tile=${across}x${down}:padding=8:margin=8:color=0x222222[v]`;
+  ffmpeg([...files.flatMap((file) => ["-i", file]), "-filter_complex", chain, "-map", "[v]", "-frames:v", "1", "-update", "1", "-q:v", "3", out]);
+}
+
+async function drawAll(work, reel, onlyCast) {
+  const failed = [];
+  const make = async (jobs) => {
+    // Two shots can be the same picture, which is drawn once.
+    const queue = [...new Map(jobs.filter(isMissing).map((job) => [job.file, job])).values()];
+    if (!queue.length) return;
+    allow(work, reel, "pictures", queue.length);
+    say(`Drawing ${queue.length} (${queue.map((job) => job.what).join(", ")}), about ${money(queue.length * PICTURE_PRICE)}.`);
+    await Promise.all([0, 1, 2].map(async () => {
+      for (let job; (job = queue.shift()); ) {
+        try {
+          const picture = await draw(job.prompt, job.references, job.ratio);
+          spend(work, "pictures", 1);
+          write(job.file, picture);
+        } catch (error) {
+          if (!(error instanceof Problem)) throw error;
+          failed.push(`${job.what}: ${error.message}`);
+          if (/KEY/.test(error.message)) queue.length = 0; // The others would fail in the same way.
+        }
+      }
+    }));
+  };
+  await make(jobsOf(work, reel).cast);
+  if (!onlyCast && !failed.length) await make(jobsOf(work, reel).shots);
+  const { cast, shots } = jobsOf(work, reel);
+  const list = (onlyCast ? cast : shots).filter((job) => !isMissing(job));
+  if (list.length) {
+    const out = path.join(work, onlyCast ? "look-cast.jpg" : "look-shots.jpg");
+    sheet(list.map((job) => job.file), out, onlyCast ? 3 : 5, onlyCast ? [480, 480] : [270, 480]);
+    say(`Look at ${out}. In reading order: ${list.map((job) => job.what).join(", ")}.`);
+    if (onlyCast) say(...list.map((job) => `${job.what}: ${job.file}`));
+  }
+  if (failed.length) throw new Problem(["Not everything was drawn. What was drawn is kept, so run this again after the fix.", ...new Set(failed)].join("\n"));
+}
+
+// ---------- narration ----------
+
+/** The signs of a line. [Tags] steer the voice and stress marks help it, so neither is shown in the captions. */
+function letters(text) {
+  let tag = false;
+  return [...text.trim()].map((sign) => {
+    if (sign === "[") tag = true;
+    const one = { sign, tag, shown: !tag && sign !== "\u0301" && !/\s/.test(sign), space: /\s/.test(sign) };
+    if (sign === "]") tag = false;
+    return one;
+  });
+}
+function speechJob(work, reel) {
+  const text = reel.shots.map((shot) => shot.say.trim()).join("\n"), { id, speed = 1, stability = 0.7 } = reel.voice;
+  const body = { text, model_id: SPEAKS, ...(reel.language && { language_code: reel.language }), voice_settings: { stability, speed } };
+  const file = path.join(work, "speech", hash(id, body, reel.voice.take || 1));
+  return { id, body, sound: file + ".mp3", times: file + ".json", missing: !fs.existsSync(file + ".mp3") || !fs.existsSync(file + ".json") };
+}
+async function speak(work, reel) {
+  if (!reel.voice.id) throw new Problem("Choose a voice first: run `voices`, then put its id into `voice.id` in reel.json.");
+  const job = speechJob(work, reel);
+  if (job.missing) {
+    need("eleven");
+    allow(work, reel, "characters", job.body.text.length);
+    say(`Speaking ${job.body.text.length} characters, about ${money((job.body.text.length / 1000) * SPEECH_PRICE)}.`);
+    const answer = await call("eleven", `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(job.id)}/with-timestamps?output_format=mp3_44100_128`, job.body);
+    spend(work, "characters", job.body.text.length);
+    write(job.sound, Buffer.from(answer.audio_base64, "base64"));
+    write(job.times, JSON.stringify(answer.alignment || {}));
+  }
+  return job;
+}
+
+/** When each word of each line is spoken, in seconds of the recording. */
+function timings(reel, times, length) {
+  const lines = reel.shots.map((shot) => letters(shot.say)), signs = lines.flat().filter((one) => !one.space);
+  const heard = (times.characters || []).flatMap((sign, n) => (/^\s*$/.test(sign) ? [] : [...sign].map(() => [times.character_start_times_seconds[n], times.character_end_times_seconds[n]])));
+  // The service may count the signs of [tags] or leave them out.
+  const tags = heard.length === signs.length, total = tags ? signs.length : signs.filter((one) => !one.tag).length, exact = heard.length === total;
+  if (!exact) say("Note: the timings don't match the text, so the captions follow the length of the words. Check them closely.");
+  let n = 0;
+  return lines.map((line) => {
+    const words = [], span = [Infinity, 0];
+    let word = null;
+    for (const one of line) {
+      if (one.space) { word = null; continue; }
+      if (one.tag && !tags) continue;
+      const [from, to] = exact ? heard[n] : [(length * n) / total, (length * (n + 1)) / total];
+      n++;
+      span[0] = Math.min(span[0], from);
+      span[1] = Math.max(span[1], to);
+      if (!one.shown) continue;
+      if (!word) words.push((word = { text: "", from, to }));
+      word.text += one.sign;
+      word.to = to;
+    }
+    return { from: span[0], to: span[1], words };
+  });
+}
+
+/** Cuts the recording between the lines and says when each shot starts in the reel. */
+function plan(reel, lines, length) {
+  const cuts = [0, ...lines.slice(1).map((line, n) => (lines[n].to + line.from) / 2), length];
+  let start = 0;
+  return lines.map((line, n) => {
+    const last = n === lines.length - 1, from = cuts[n], to = Math.max(cuts[n + 1], from + 0.1);
+    const frames = Math.max(FPS / 2, Math.round((to - from + (reel.shots[n].pause ?? (last ? 1.2 : 0.2))) * FPS));
+    const shot = { from, to, frames, start, words: line.words.map((word) => ({ ...word, from: start + word.from - from, to: start + word.to - from })) };
+    start += frames / FPS;
+    return { ...shot, end: start };
+  });
+}
+
+// ---------- captions ----------
+
+function captions(reel, shots) {
+  const { size = 72, color = "#ffffff", words: most = 4 } = reel.captions || {};
+  const paint = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color);
+  if (!paint) throw new Problem("`captions.color` must look like #ffe600.");
+  const time = (at) => { const cs = Math.max(0, Math.round(at * 100)); return `${Math.floor(cs / 360000)}:${String(Math.floor(cs / 6000) % 60).padStart(2, "0")}:${String(Math.floor(cs / 100) % 60).padStart(2, "0")}.${String(cs % 100).padStart(2, "0")}`; };
+  const out = [], side = 110, fits = Math.floor((WIDTH - 2 * side) / (size * 0.735)); // every letter of this font is equally wide
+  for (const shot of shots) {
+    const groups = [];
+    let group = null;
+    for (const word of shot.words) {
+      const dash = /^[—–-]$/.test(word.text);
+      if (!dash && (!group || group.length >= most || /[.,!?:;…—–]["»”)]*$/.test(group.at(-1).text))) groups.push((group = []));
+      if (!group) groups.push((group = []));
+      group.push(word);
+    }
+    groups.forEach((group, n) => {
+      const from = n ? group[0].from : shot.start, until = groups[n + 1] ? groups[n + 1][0].from : Math.min(shot.end, group.at(-1).to + 0.7);
+      const rows = [];
+      for (const word of group.map((word) => word.text.replace(/[{}\\]/g, ""))) {
+        if (rows.length && `${rows.at(-1)} ${word}`.length <= fits) rows.push(`${rows.pop()} ${word}`);
+        else rows.push(word);
+      }
+      // Each row is placed by itself, because the font leaves no room between two. 540 at the bottom keeps clear of the
+      // name, text and buttons that TikTok and Instagram put there.
+      rows.forEach((row, at) => out.push(`Dialogue: ${at},${time(from)},${time(until)},Line,,0,0,${Math.round(540 + (rows.length - 1 - at) * size * 1.3)},,${row}`));
+    });
+  }
+  return ["[Script Info]", "ScriptType: v4.00+", `PlayResX: ${WIDTH}`, `PlayResY: ${HEIGHT}`, "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
+    "[V4+ Styles]", "Format: Name,Fontname,Fontsize,PrimaryColour,OutlineColour,BackColour,Bold,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV",
+    `Style: Line,Press Start 2P,${size},&H00${paint[3]}${paint[2]}${paint[1]},&H00000000,&H00000000,0,1,10,0,2,${side},${side},540`, "",
+    "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text", ...out, ""].join("\n");
+}
+
+// ---------- the film ----------
+
+function camera(move, frames, pixels) {
+  const w = WIDTH / pixels, h = HEIGHT / pixels, big = pixels > 1 ? 2 : 3; // zoompan moves in whole pixels, so it needs more of them
+  const along = `(on/${Math.max(1, frames - 1)})`, mid = ["(iw-iw/zoom)/2", "(ih-ih/zoom)/2"], pan = (way) => (way ? along : `(1-${along})`);
+  const [zoom, x, y] = {
+    in: [`1+0.14*${along}`, ...mid], out: [`1.14-0.14*${along}`, ...mid], still: ["1", ...mid],
+    left: ["1.14", `(iw-iw/zoom)*${pan(false)}`, mid[1]], right: ["1.14", `(iw-iw/zoom)*${pan(true)}`, mid[1]],
+    up: ["1.14", mid[0], `(ih-ih/zoom)*${pan(false)}`], down: ["1.14", mid[0], `(ih-ih/zoom)*${pan(true)}`],
+  }[move];
+  const fill = `scale=${w * big}:${h * big}:force_original_aspect_ratio=increase:flags=lanczos,crop=${w * big}:${h * big}`;
+  return `${fill},zoompan=z='${zoom}':x='${x}':y='${y}':d=${frames}:s=${w}x${h}:fps=${FPS}${pixels > 1 ? `,scale=${WIDTH}:${HEIGHT}:flags=neighbor` : ""},setsar=1,format=yuv420p`;
+}
+
+async function build(work, out) {
+  const reel = load(work), pictures = jobsOf(work, reel).shots, gone = pictures.filter(isMissing);
+  if (gone.length) throw new Problem(`Not drawn yet: ${gone.map((job) => job.what).join(", ")}. Run \`draw\` first.`);
+  const speech = await speak(work, reel), length = secondsOf(speech.sound);
+  const shots = plan(reel, timings(reel, JSON.parse(fs.readFileSync(speech.times, "utf8")), length), length), total = shots.at(-1).end, count = shots.length;
+  write(path.join(work, "captions.ass"), captions(reel, shots));
+  // Named from inside the work folder, because FFmpeg's filters can't take a Windows path with its colon.
+  fs.mkdirSync(path.join(work, "font"), { recursive: true });
+  fs.copyFileSync(path.join(here, "..", "assets", "PressStart2P-Regular.ttf"), path.join(work, "font", "PressStart2P-Regular.ttf"));
+
+  const chain = shots.map((shot, n) => `[${n}:v]${camera(reel.shots[n].move || (n % 2 ? "out" : "in"), shot.frames, reel.pixels || 1)}[v${n}]`);
+  chain.push(shots.map((_, n) => `[v${n}]`).join("") + `concat=n=${count}:v=1:a=0,subtitles=f=captions.ass:fontsdir=font[v]`);
+  chain.push(`[${count}:a]aresample=48000,aformat=channel_layouts=stereo,asplit=${count}${shots.map((_, n) => `[s${n}]`).join("")}`);
+  shots.forEach((shot, n) => chain.push(`[s${n}]atrim=${shot.from.toFixed(4)}:${shot.to.toFixed(4)},asetpts=PTS-STARTPTS,apad=whole_dur=${(shot.frames / FPS).toFixed(4)},atrim=0:${(shot.frames / FPS).toFixed(4)}[a${n}]`));
+  chain.push(shots.map((_, n) => `[a${n}]`).join("") + `concat=n=${count}:v=0:a=1[talk]`);
+  if (reel.music) chain.push(`[${count + 1}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${Number(reel.music.volume ?? 0.12)},afade=t=out:st=${Math.max(0, total - 1.5).toFixed(2)}:d=1.5[music]`, "[talk][music]amix=inputs=2:duration=first:normalize=0[mix]");
+  chain.push(`[${reel.music ? "mix" : "talk"}]loudnorm=I=${LOUDNESS}:TP=-1.5:LRA=11,aresample=48000[a]`);
+  write(path.join(work, "film.txt"), chain.join(";\n"));
+
+  const target = path.resolve(out), draft = target.replace(/\.mp4$/i, "") + ".part.mp4";
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  ffmpeg([...pictures.flatMap((job) => ["-i", path.resolve(job.file)]), "-i", path.resolve(speech.sound), ...(reel.music ? ["-stream_loop", "-1", "-i", path.resolve(work, reel.music.file)] : []),
+    "-filter_complex", chain.join(";"), "-map", "[v]", "-map", "[a]", "-t", total.toFixed(3), "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", draft], work);
+  fs.renameSync(draft, target);
+
+  const film = path.join(work, "look-film.jpg"), pick = 20;
+  ffmpeg(["-i", target, "-vf", `fps=${pick}/${total.toFixed(3)},scale=270:480,tile=5x4:padding=8:margin=8:color=0x222222`, "-frames:v", "1", "-update", "1", "-q:v", "3", film]);
+  const used = spent(work);
+  say(`Made ${target}: ${total.toFixed(1)} s, ${WIDTH} x ${HEIGHT}, ${(fs.statSync(target).size / 1e6).toFixed(1)} MB.`,
+    ...shots.map((shot, n) => `  ${shot.start.toFixed(1).padStart(5)} s  shot ${n + 1}, ${(shot.frames / FPS).toFixed(1)} s${shot.frames / FPS > 7 ? "  LONG: split it or shorten the line" : ""}`),
+    `Look at ${film}: 20 moments, evenly spread.`,
+    `Used for this reel so far: ${used.pictures} pictures and ${used.characters} characters, about ${money(used.pictures * PICTURE_PRICE + (used.characters / 1000) * SPEECH_PRICE)}.`);
+}
+
+// ---------- commands ----------
+
+async function check() {
+  let good = true;
+  const tell = (fine, text) => { good &&= fine; say(`${fine ? "ok" : "NO"}  ${text}`); };
+  tell(+process.versions.node.split(".")[0] >= 20, `Node.js 20 or newer (this is ${process.versions.node})`);
+  const filters = spawnSync("ffmpeg", ["-hide_banner", "-filters"], { encoding: "utf8", windowsHide: true }), probe = spawnSync("ffprobe", ["-version"], { windowsHide: true });
+  tell(!filters.error && !probe.error, "FFmpeg with ffprobe (https://ffmpeg.org/download.html)");
+  if (!filters.error) tell(/ subtitles /.test(filters.stdout), / subtitles /.test(filters.stdout) ? "FFmpeg can draw captions" : "This FFmpeg can't draw captions, because it was built without libass. Install a full build. On macOS: `brew install ffmpeg-full`, then put `$(brew --prefix ffmpeg-full)/bin` first in PATH for these commands");
+  // Both questions are free of charge. They find a wrong key before anything is made.
+  for (const [which, url] of [["google", `https://generativelanguage.googleapis.com/v1beta/models/${DRAWS}`], ["eleven", "https://api.elevenlabs.io/v2/voices?page_size=1"]]) {
+    const name = KEYS[which].names.find((one) => (process.env[one] || "").trim());
+    if (!name) { tell(false, `MISSING KEY: ${KEYS[which].names[0]}. ${KEYS[which].what}`); continue; }
+    try { await call(which, url); tell(true, `${name} is accepted`); } catch (error) { if (!(error instanceof Problem)) throw error; tell(false, error.message); }
+  }
+  if (!good) process.exitCode = 1;
+}
+
+async function voices(language = "") {
+  const speaks = (voice) => [voice.labels?.language, ...(voice.verified_languages || []).map((one) => one.language)].includes(language);
+  const show = (voice) => {
+    const about = voice.labels || voice, words = [about.gender, about.age, about.accent, about.descriptive || about.description, about.use_case].filter(Boolean).join(", ");
+    return `- ${voice.name} (${words.slice(0, 160)})\n  id ${voice.voice_id}  listen: ${voice.preview_url || "no sample"}`;
+  };
+  const mine = (await call("eleven", "https://api.elevenlabs.io/v2/voices?page_size=100")).voices || [];
+  const sorted = language ? [...mine.filter(speaks), ...mine.filter((voice) => !speaks(voice))] : mine;
+  say(`In the user's account, ready to use${language ? `, those tested in "${language}" first` : ""}:`, ...sorted.slice(0, 15).map(show));
+  if (!language) return;
+  const more = (await call("eleven", `https://api.elevenlabs.io/v1/shared-voices?language=${encodeURIComponent(language)}&sort=trending&page_size=8`)).voices || [];
+  if (more.length) say("", "In the Voice Library. To use one, the user adds it to their voices on elevenlabs.io first:", ...more.map(show));
+}
+
+function cost(work) {
+  const reel = load(work), { cast, shots } = jobsOf(work, reel), speech = speechJob(work, reel);
+  const count = new Set([...cast, ...shots].filter(isMissing).map((job) => job.file || job.what)).size, signs = speech.missing ? speech.body.text.length : 0;
+  say(`Still to pay for: ${count} pictures (${cast.filter(isMissing).length} of them for the cast) and ${signs} characters of speech, about ${money(count * PICTURE_PRICE + (signs / 1000) * SPEECH_PRICE)}. Every picture drawn again adds about ${money(PICTURE_PRICE)}.`,
+    `The narration will take about ${Math.round(reel.shots.map((shot) => shot.say).join(" ").length / 14)} seconds.`);
+}
+
+const HELP = `reel.mjs check                  is everything here, and are the keys accepted? (free)
+reel.mjs voices [language]      voices to choose from, such as: voices ru (free)
+reel.mjs cost <work>            what is still to be paid for (free)
+reel.mjs draw <work> cast       draws the characters
+reel.mjs draw <work>            draws every shot that isn't drawn yet
+reel.mjs build <work> <out.mp4> speaks the narration and makes the film`;
+
+const [command, first, second] = process.argv.slice(2);
+try {
+  const work = first && path.resolve(first);
+  if (command === "check") await check();
+  else if (command === "voices") await voices(first);
+  else if (command === "cost" && first) cost(work);
+  else if (command === "draw" && first && (!second || second === "cast")) { need("google"); await drawAll(work, load(work), second === "cast"); }
+  else if (command === "build" && first && /\.mp4$/i.test(second || "")) await build(work, second);
+  else { say(HELP); if (command) process.exitCode = 2; }
+} catch (error) {
+  if (!(error instanceof Problem)) throw new Error(safe(error.stack));
+  say(error.message);
+  process.exitCode = 1;
+}

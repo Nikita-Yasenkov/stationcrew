@@ -253,7 +253,7 @@ class BundledTests(unittest.TestCase):
 
     def test_each_has_what_agents_need(self) -> None:
         folders = sorted(path for path in skills.BUNDLED.iterdir() if path.is_dir())
-        self.assertEqual([path.name for path in folders], ["app-demo", "ui-ux-profiler"])
+        self.assertEqual([path.name for path in folders], ["app-demo", "cartoon-reel", "ui-ux-profiler"])
         for folder in folders:
             found = agents.parse_skill(folder / "SKILL.md")
             self.assertEqual(found["name"], folder.name)
