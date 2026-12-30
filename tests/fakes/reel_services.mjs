@@ -7,11 +7,17 @@ const make = (args) => spawnSync("ffmpeg", ["-v", "error", ...args, "pipe:1"], {
 const reply = (data, status = 200) => new Response(JSON.stringify(data), { status });
 const PACE = 0.06, GAP = 0.4; // seconds for a letter, and between two lines
 let drawn = 0;
+/** What a form holds, with the length of its sound in seconds instead of the sound. */
+async function fields(form) {
+  const file = form.get("audio_file"), input = Buffer.from(await file.arrayBuffer());
+  const raw = spawnSync("ffmpeg", ["-v", "error", "-i", "pipe:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"], { input, maxBuffer: 1 << 26 }).stdout;
+  return { name: file.name, seconds: raw.length / 16000, top_k: form.get("top_k"), title: input.includes("Secret title") };
+}
 
 globalThis.fetch = async (url, { headers, body }) => {
-  const sent = body && JSON.parse(body), key = headers["x-goog-api-key"] || headers["xi-api-key"];
+  const form = body instanceof FormData, sent = form ? await fields(body) : body && JSON.parse(body), key = headers["x-goog-api-key"] || headers["xi-api-key"];
   const input = sent?.input?.map((part) => (part.type === "image" ? { ...part, data: part.data.length } : part));
-  fs.appendFileSync(process.env.REEL_LOG, JSON.stringify({ url, ...sent, ...(input && { input }) }) + "\n");
+  fs.appendFileSync(process.env.REEL_LOG, JSON.stringify({ url, ...sent, ...(form && { type: headers["Content-Type"] || "form" }), ...(input && { input }) }) + "\n");
   if (key.startsWith("wrong")) return reply({ detail: { status: "invalid_api_key", message: `Invalid API key ${key}` } }, 401);
   if (url.endsWith("/interactions")) {
     if (JSON.stringify(input).includes("forbidden")) return reply({ status: "completed", steps: [{ type: "model_output", content: [{ type: "text", text: "I can't draw that." }] }] });
@@ -25,6 +31,10 @@ globalThis.fetch = async (url, { headers, body }) => {
     for (const sign of characters) { from.push(at); at += sign === "\n" ? GAP : PACE; to.push(at); }
     const sound = make(["-f", "lavfi", "-i", `sine=f=440:r=44100:d=${at}`, "-f", "mp3"]);
     return reply({ audio_base64: sound.toString("base64"), alignment: { characters, character_start_times_seconds: from, character_end_times_seconds: to } });
+  }
+  if (url.endsWith("/similar-voices")) {
+    const like = (n, more) => ({ voice_id: `s${n}`, name: `Alike ${n}`, gender: "male", language: "en", preview_url: `https://example.com/s${n}.mp3`, ...more });
+    return reply({ voices: [like(1, { rate: 2 }), like(2, { language: "ru", is_added_by_user: true }), ...[3, 4, 5, 6, 7].map((n) => like(n)), like(8, { verified_languages: [{ language: "ru" }] })], has_more: false });
   }
   if (url.includes("/v2/voices")) return reply({ voices: [{ voice_id: "v1", name: "George", labels: { language: "en", gender: "male" } }, { voice_id: "v2", name: "Oleg", labels: { language: "ru", gender: "male" }, preview_url: "https://example.com/oleg.mp3" }] });
   if (url.includes("/shared-voices")) return reply({ voices: [{ voice_id: "v3", name: "Library", gender: "male", language: "ru" }] });

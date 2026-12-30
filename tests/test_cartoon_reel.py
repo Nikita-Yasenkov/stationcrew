@@ -1,4 +1,4 @@
-"""The cartoon-reel skill: it says which key is missing, never shows one, pays for nothing twice, and makes a film."""
+"""The cartoon-reel skill: it says which key is missing, never shows one, pays for nothing twice, finds a voice, and makes a film."""
 
 from __future__ import annotations
 
@@ -89,6 +89,38 @@ class ReelTests(unittest.TestCase):
         self.write({**REEL, "limit": {"pictures": 1}})
         code, out = self.run_it("draw", str(self.work))
         self.assertEqual((code, "STOPPED BY THE LIMIT" in out, self.sent()), (1, True, []))
+
+    def clip(self, *args: str) -> str:
+        file = self.work / "Лёха, clip.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=s=64x64:d=12", *args, "-metadata", "title=Secret title", str(file)], check=True)
+        return str(file)
+
+    @unittest.skipUnless(works("ffmpeg") and works("ffprobe"), "needs FFmpeg")
+    def test_finds_voices_like_the_one_in_a_clip(self) -> None:
+        before = set(Path(tempfile.gettempdir()).glob("reel-match-*"))
+        code, out = self.run_it("match", self.clip("-f", "lavfi", "-i", "sine=d=12"), "ru", "2", "8", keys={"ELEVENLABS_API_KEY": "fake-eleven-key"})
+        self.assertEqual(code, 0, out)
+        (sent,) = self.sent()
+        self.assertEqual((sent["url"], sent["type"], sent["name"], sent["title"], sent["top_k"]), ("https://api.elevenlabs.io/v1/similar-voices", "form", "voice.mp3", False, "100"))
+        self.assertAlmostEqual(sent["seconds"], 6, delta=0.2)  # only the piece that was asked for
+        closest, russian = out.split("Further down the list")
+        self.assertRegex(closest, r"Alike 1 \(en, male\)\n  id s1  listen: https://example\.com/s1\.mp3  costs 2 times as much")
+        self.assertRegex(closest, r"Alike 2 \(ru, male\)\n.*already in the user's voices")
+        self.assertIn("Alike 8", russian)
+        self.assertNotIn("Alike 7", out)
+        self.assertEqual(set(Path(tempfile.gettempdir()).glob("reel-match-*")), before)
+
+    @unittest.skipUnless(works("ffmpeg") and works("ffprobe"), "needs FFmpeg")
+    def test_a_clip_that_cannot_be_compared_is_not_sent(self) -> None:
+        loud, link = self.clip("-f", "lavfi", "-i", "sine=d=12"), "https://example.com/reel.mp4"
+        for args, why in (((link, "ru"), "not a link"), ((str(self.work / "gone.mp4"), "ru"), "There is no"), ((loud, "ru", "2", "4"), "3 to 60 seconds"), ((loud, "ru", "x"), "3 to 60 seconds"), ((loud, "ru", "11"), "seconds of sound"), ((loud, "ru", "50"), "seconds of sound")):
+            code, out = self.run_it("match", *args)
+            self.assertEqual((code, why in out), (1, True), out)
+        self.assertIn("MISSING KEY: ELEVENLABS_API_KEY", self.run_it("match", loud, "ru", keys={})[1])
+        self.assertEqual(self.run_it("match", loud)[0], 2)
+        self.assertIn("That piece is silent", self.run_it("match", self.clip("-f", "lavfi", "-i", "anullsrc=d=12"), "ru")[1])
+        self.assertIn("This file has no sound", self.run_it("match", self.clip(), "ru")[1])
+        self.assertEqual(self.sent(), [])
 
     @unittest.skipUnless(can_draw_captions(), "needs FFmpeg with libass")
     def test_makes_a_film_and_pays_for_nothing_twice(self) -> None:

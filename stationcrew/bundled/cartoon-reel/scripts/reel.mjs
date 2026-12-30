@@ -4,6 +4,7 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -93,10 +94,11 @@ function need(which) {
 
 async function call(which, url, body) {
   const key = need(which), headers = which === "google" ? { "x-goog-api-key": key, "Api-Revision": "2026-05-20" } : { "xi-api-key": key };
+  const form = body instanceof FormData; // fetch writes the header of a form itself
   for (let turn = 0; ; turn++) {
     let answer, text;
     try {
-      answer = await fetch(url, { method: body ? "POST" : "GET", headers: { ...headers, ...(body && { "Content-Type": "application/json" }) }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(300_000) });
+      answer = await fetch(url, { method: body ? "POST" : "GET", headers: { ...headers, ...(body && !form && { "Content-Type": "application/json" }) }, body: form ? body : body && JSON.stringify(body), signal: AbortSignal.timeout(300_000) });
       text = await answer.text();
     } catch (error) {
       // Not sent again: the request may have arrived, and then it was paid for.
@@ -367,18 +369,54 @@ async function check() {
   if (!good) process.exitCode = 1;
 }
 
+const speaks = (voice, language) => [voice.language, voice.labels?.language, ...(voice.verified_languages || []).map((one) => one.language)].includes(language);
+function show(voice) {
+  const about = voice.labels || voice, words = [about.language, about.gender, about.age, about.accent, about.descriptive || about.description, about.use_case].filter(Boolean).join(", ");
+  const notes = [voice.rate > 1 && `costs ${voice.rate} times as much`, voice.is_added_by_user && "already in the user's voices"].filter(Boolean).map((note) => `  ${note}`).join("");
+  return `- ${voice.name} (${words.slice(0, 160)})\n  id ${voice.voice_id}  listen: ${voice.preview_url || "no sample"}${notes}`;
+}
+const ADD_FIRST = "To use one, the user adds it to their voices on elevenlabs.io first";
+
 async function voices(language = "") {
-  const speaks = (voice) => [voice.labels?.language, ...(voice.verified_languages || []).map((one) => one.language)].includes(language);
-  const show = (voice) => {
-    const about = voice.labels || voice, words = [about.gender, about.age, about.accent, about.descriptive || about.description, about.use_case].filter(Boolean).join(", ");
-    return `- ${voice.name} (${words.slice(0, 160)})\n  id ${voice.voice_id}  listen: ${voice.preview_url || "no sample"}`;
-  };
   const mine = (await call("eleven", "https://api.elevenlabs.io/v2/voices?page_size=100")).voices || [];
-  const sorted = language ? [...mine.filter(speaks), ...mine.filter((voice) => !speaks(voice))] : mine;
+  const sorted = language ? [...mine.filter((voice) => speaks(voice, language)), ...mine.filter((voice) => !speaks(voice, language))] : mine;
   say(`In the user's account, ready to use${language ? `, those tested in "${language}" first` : ""}:`, ...sorted.slice(0, 15).map(show));
   if (!language) return;
   const more = (await call("eleven", `https://api.elevenlabs.io/v1/shared-voices?language=${encodeURIComponent(language)}&sort=trending&page_size=8`)).voices || [];
-  if (more.length) say("", "In the Voice Library. To use one, the user adds it to their voices on elevenlabs.io first:", ...more.map(show));
+  if (more.length) say("", `In the Voice Library. ${ADD_FIRST}:`, ...more.map(show));
+}
+
+/** Finds voices that sound like the narrator of a clip. Only that piece of its sound is sent, without the picture, the file's name or its title. */
+async function match(clip, language, from = 0, to = +from + 30) {
+  if (/^\w+:\/\//.test(clip)) throw new Problem("`match` needs a file on this computer, not a link. Ask the user for a recording.");
+  const file = path.resolve(clip), length = to - from;
+  if (!fs.existsSync(file)) throw new Problem(`There is no ${file}.`);
+  if (!(from >= 0 && length >= 3 && length <= 60)) throw new Problem("Give the piece to compare as two times in seconds, 3 to 60 seconds apart, such as: match clip.mp4 ru 4 20");
+  need("eleven");
+  if (!run("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", file]).trim()) throw new Problem("This file has no sound. A screen recording needs the sound of the computer turned on.");
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "reel-match-"));
+  let found;
+  try {
+    const sound = path.join(folder, "voice.mp3"), raw = path.join(folder, "voice.raw"), mono = ["-map", "0:a:0", "-ac", "1"];
+    ffmpeg(["-ss", String(from), "-t", String(length), "-i", file, ...mono, "-map_metadata", "-1", "-ar", "44100", "-b:a", "128k", sound, ...mono, "-ar", "8000", "-f", "s16le", raw]);
+    const samples = fs.readFileSync(raw), seconds = samples.length / 16000;
+    let peak = 0;
+    for (let at = 0; at + 1 < samples.length; at += 2) peak = Math.max(peak, Math.abs(samples.readInt16LE(at)));
+    if (seconds < 3) throw new Problem(`There are only ${seconds.toFixed(1)} seconds of sound from second ${from} on. At least 3 are needed.`);
+    if (peak < 330) throw new Problem("That piece is silent. Choose another one, or record it again with the sound of the computer turned on."); // about -40 dB
+    const form = new FormData();
+    form.append("audio_file", new Blob([fs.readFileSync(sound)], { type: "audio/mpeg" }), "voice.mp3");
+    form.append("top_k", "100"); // It can't be asked for one language only, so the others are sorted out below.
+    say(`Sending ${seconds.toFixed(0)} seconds of sound to ElevenLabs.`);
+    found = (await call("eleven", "https://api.elevenlabs.io/v1/similar-voices", form)).voices || [];
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+  if (!found.length) return say("ElevenLabs found no voice like this one. Try a piece with only the narrator, without music.");
+  const more = found.slice(6).filter((voice) => speaks(voice, language)).slice(0, 4);
+  say("Voices from the Voice Library that sound like the clip, in ElevenLabs' order. It gives no score, so only listening tells how close they are:", ...found.slice(0, 6).map(show));
+  if (more.length) say("", `Further down the list, but made for or tested in "${language}":`, ...more.map(show));
+  say("", `${ADD_FIRST}. This doesn't show that the clip was made with ElevenLabs.`);
 }
 
 function cost(work) {
@@ -390,16 +428,20 @@ function cost(work) {
 
 const HELP = `reel.mjs check                  is everything here, and are the keys accepted? (free)
 reel.mjs voices [language]      voices to choose from, such as: voices ru (free)
+reel.mjs match <clip> <language> [from] [to]
+                                voices like the narrator in a video or sound file, such as: match clip.mp4 ru 4 20
+                                (sends those seconds of sound to ElevenLabs; without times, the first 30)
 reel.mjs cost <work>            what is still to be paid for (free)
 reel.mjs draw <work> cast       draws the characters
 reel.mjs draw <work>            draws every shot that isn't drawn yet
 reel.mjs build <work> <out.mp4> speaks the narration and makes the film`;
 
-const [command, first, second] = process.argv.slice(2);
+const [command, first, second, ...rest] = process.argv.slice(2);
 try {
   const work = first && path.resolve(first);
   if (command === "check") await check();
   else if (command === "voices") await voices(first);
+  else if (command === "match" && first && /^[a-z]{2,3}$/.test(second || "")) await match(first, second, ...rest);
   else if (command === "cost" && first) cost(work);
   else if (command === "draw" && first && (!second || second === "cast")) { need("google"); await drawAll(work, load(work), second === "cast"); }
   else if (command === "build" && first && /\.mp4$/i.test(second || "")) await build(work, second);
