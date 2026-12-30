@@ -48,7 +48,8 @@ export const needsYou = (chat) => !chat.archived && (questions(chat).length > 0 
 // The chat list shows only the latest shift of a scheduled worker, and those that still work or need the user. The others are on the worker's page.
 export function pastShifts(chats) {
   const latest = new Map();
-  for (const chat of chats) if (chat.worker && !(Number(latest.get(chat.worker)?.id) > Number(chat.id))) latest.set(chat.worker, chat);
+  // One that was put away because it found nothing new doesn't hide the news of the one before.
+  for (const chat of chats) if (chat.worker && !(chat.quiet && chat.archived) && !(Number(latest.get(chat.worker)?.id) > Number(chat.id))) latest.set(chat.worker, chat);
   return new Set(chats.filter((chat) => chat.worker && !chat.archived && latest.get(chat.worker) !== chat && !chat.working && !needsYou(chat)).map((chat) => chat.id));
 }
 export function chatStatus(chat) {

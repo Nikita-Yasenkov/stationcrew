@@ -1585,15 +1585,20 @@ def list_options(text: str) -> str:
     return "\n".join([question, "", *(f"- {option}" for option in options)]).strip()
 
 
-def finish_loop_ask(loop_id: str, orchestrator: str, text: str) -> None:
-    finish_loop(loop_id, orchestrator, "ask", text)
+def finish_loop_ask(loop_id: str, orchestrator: str, text: str, left: Any = None) -> None:
+    finish_loop(loop_id, orchestrator, "ask", text, left)
 
 
-def finish_loop(loop_id: str, orchestrator: str, status: str, text: str) -> None:
+def finish_loop(loop_id: str, orchestrator: str, status: str, text: str, left: Any = None) -> None:
+    """left: what a scheduled worker's shift leaves, see read_chat_reply."""
+    from . import shifts  # it needs this module
+
     with LOOP_LOCK:
         current = find_loop(loop_id)
         if not current or not current.get("active"):
             return
+        # Before the request is over, because the next shift can start right after it.
+        note = shifts.keep_note(current["chat"], left.note) if left else ""
         # The user wrote in the moment between the master's answer and here.
         unread = bool(current.get("chat") and current.get("pending_user"))
         # The master often forgets ASK:. An answer that offers options is a question all the same.
@@ -1616,17 +1621,21 @@ def finish_loop(loop_id: str, orchestrator: str, status: str, text: str) -> None
             if current.get("flow") and current["flow"]["at"] and not flows.running(current):
                 current["flow"].update(at="", done=True)
             save_loop(current)
+    more = {"left": note} if note else {}
     if unread:
-        chats.append_event(current["chat"], "reply", "master", list_options(text))
+        chats.append_event(current["chat"], "reply", "master", list_options(text), **more)
         apply_pending_interrupt(loop_id)
         return
     log_loop(orchestrator, f"LOOP {status}: {text}")
     if current.get("chat"):
+        if status == "done" and left:
+            shifts.finish(current["chat"], text, note, left.quiet)
+            return
         if status == "done":
             chats.append_event(current["chat"], "reply", "master", text)
             return
         question, options = split_options(text)
-        chats.append_event(current["chat"], "ask", "master", list_options(text), question=question, options=options)
+        chats.append_event(current["chat"], "ask", "master", list_options(text), question=question, options=options, **more)
 
 
 def roster_text(chat_id: str | None = None) -> str:
@@ -2017,6 +2026,16 @@ def parse_orchestrator_reply(text: str) -> dict[str, str] | None:
     return commands.parse_reply(text)
 
 
+def read_chat_reply(chat_id: str, reply: str) -> tuple[dict[str, Any] | None, str, Any]:
+    """The command in the master's reply, if there is one, the text for the user, and what a scheduled worker's shift leaves, see shifts.Left."""
+    if chats.get_chat(chat_id).get("worker"):
+        from . import shifts  # it needs this module
+
+        return shifts.read_reply(reply)
+    parsed = commands.parse_chat_reply(reply)
+    return parsed, parsed["text"] if parsed else reply, None
+
+
 def start_loop(orchestrator: str, goal: str, run: str | None = None, files: list[dict[str, Any]] | None = None, flow: dict[str, Any] | None = None) -> str:
     with LOOP_LOCK:
         loop_id = next_loop_id()
@@ -2258,10 +2277,10 @@ def continue_loop(name: str, *, run: str | None = None, force: bool = False) -> 
     if chat_id and (flows.running(loop) or pick_up_flow(loop, reply)):
         steer_flow(loop_id, orchestrator, reply)
         return
-    parsed = commands.parse_chat_reply(reply) if chat_id else parse_orchestrator_reply(reply)
+    parsed, said, left = read_chat_reply(chat_id, reply) if chat_id else (parse_orchestrator_reply(reply), reply, None)
     if parsed is None and chat_id:
         # A plain answer is a fine chat message; it does not need the DONE: marker.
-        finish_loop(loop_id, orchestrator, "done", reply)
+        finish_loop(loop_id, orchestrator, "done", said, left)
         return
     if parsed is None:
         retries = int(loop.get("parse_retries") or 0)
@@ -2287,11 +2306,11 @@ def continue_loop(name: str, *, run: str | None = None, force: bool = False) -> 
         return
 
     if parsed["kind"] == "done":
-        finish_loop(loop_id, orchestrator, "done", parsed["text"])
+        finish_loop(loop_id, orchestrator, "done", parsed["text"], left)
         return
 
     if parsed["kind"] == "ask":
-        finish_loop_ask(loop_id, orchestrator, parsed["text"])
+        finish_loop_ask(loop_id, orchestrator, parsed["text"], left)
         return
 
     if parsed["kind"] == "startflow":
@@ -3408,9 +3427,12 @@ def keep_reply_before_interrupt(chat_id: str, reply: str) -> None:
     """The user wrote while the master was working. Keep the answer it gave."""
     if flows.running(chat_loop(chat_id)) or (flows.STEER_RE.search(reply) and open_flow(chat_id)):
         reply = flows.steered(reply)[0]
-    parsed = commands.parse_chat_reply(reply)
+    parsed, said, left = read_chat_reply(chat_id, reply)
     if reply and (parsed is None or parsed["kind"] in {"done", "ask"}):
-        chats.append_event(chat_id, "reply", "master", list_options(parsed["text"] if parsed else reply))
+        from . import shifts  # it needs this module
+
+        note = shifts.keep_note(chat_id, left.note) if left else ""
+        chats.append_event(chat_id, "reply", "master", list_options(said), **({"left": note} if note else {}))
 
 
 def chat_loop(chat_id: str) -> dict[str, Any] | None:
@@ -3464,7 +3486,7 @@ def send_chat(
 
     With flow, the message starts that flow, and can be empty if the flow asks for nothing. instead names other agents for those that are no longer on the team.
     With make, it says what a flow should do: "new", or the id of the one to change.
-    shift starts a scheduled worker's chat, see shifts.py. It brings its own copy of the flow, and a text that only the agents see.
+    shift starts a scheduled worker's chat, see shifts.py. It brings its own copy of the flow, a text that only the agents see, and one for the master's last reply.
 
     files are the paths the user tagged, parts of files, or attached files, see tags.check. With again, the message goes on with the last request, and so do its tags.
     """
@@ -3530,7 +3552,7 @@ def send_chat(
             event = chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged), **({"again": True} if again or before else {}), **({"flow": plan["name"]} if plan else {}), **({"makes": known["name"] if known else ""} if make else {}))
             if plan or before:
                 full, files = message + tags.text(tagged) + (f"\n\n{shift['text']}" if shift else ""), tags.merge(earlier, tagged)
-                loop_id = start_loop(master, full, new_run(), files, before or flows.begin(plan, event["n"], full))
+                loop_id = start_loop(master, full, new_run(), files, before or flows.begin(plan, event["n"], full, shift["ending"] if shift else ""))
                 if before and not again:
                     try:
                         dispatch_loop_message(master, flows.steer_text(before, full, ""), loop_id)
@@ -3540,7 +3562,7 @@ def send_chat(
                     go_step(loop_id, before.get("held") or {"go": "again"} if before else {"go": "begin"})
                 return chats.get_chat(chat["id"])
         halted = None if make else open_flow(chat["id"])
-        added = shift["text"] if shift else make_text(make) if make else flows.paused_text(halted) if halted else ""
+        added = f"{shift['text']}\n{shift['ending']}".strip() if shift else make_text(make) if make else flows.paused_text(halted) if halted else ""
         try:
             send_message(master, message + tags.text(tagged) + (f"\n\n{added}" if added else ""), source="master", files=tags.merge(earlier, tagged))
         except AgentError as exc:

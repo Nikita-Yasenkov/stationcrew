@@ -97,7 +97,7 @@ class WorkerPageTests(FlowPageTests):
         await self.until(f"{SHOWN}.includes('Not switched on yet')")
         self.assertEqual(await self.js(FACTS), [
             ["Job", "Sort my mail <b>now</b>."], ["Project", "No project"], ["When", "Every Tuesday, Wednesday, Thursday, Friday, Saturday and Sunday at 8:00 and 17:30"],
-            ["Next, if it is on", "Wed 30 Dec, 8:00 · Wed 30 Dec, 17:30 · Thu 31 Dec, 8:00"], ["Waits for your OK", "No, only if an agent has a question"], ["Needs", "At least 12 agent runs a week."],
+            ["Next, if it is on", "Wed 30 Dec, 8:00 · Wed 30 Dec, 17:30 · Thu 31 Dec, 8:00"], ["Waits for your OK", "No, only if an agent has a question"], ["Tells you", "When a shift is done or needs you"], ["Needs", "At least 12 agent runs a week."],
         ])
         self.assertEqual(await self.js(BUTTONS), ["Change", "Try it now", "Switch on"])
         self.assertFalse(shifts.overview()["workers"][0]["on"])
@@ -136,7 +136,7 @@ class WorkerPageTests(FlowPageTests):
         chat = await self.talk("Sort my mail every weekday at 8", ("master", "WORKERS"), ("master", f"SAVEWORKER\n{json.dumps(mail)}"), ("master", "DONE: It sorts your mail. Switch it on below."))
         await self.until(f"{self.CARD}.includes('Not switched on yet')")
         self.assertEqual(await self.js(self.CARD), "Morning mail Not switched on yet Job Sort <b>today's</b> mail. Project my shop When Every weekday at 8:00 Next, if it is on Wed 30 Dec, 8:00 · Thu 31 Dec, 8:00 · Fri 1 Jan, 8:00 "
-                         "Waits for your OK No, only if an agent has a question Needs At least 5 agent runs a week. Switch on Try it now Change Show the worker")
+                         "Waits for your OK No, only if an agent has a question Tells you When a shift is done or needs you Needs At least 5 agent runs a week. Switch on Try it now Change Show the worker")
         self.assertFalse(shifts.overview()["workers"][0]["on"])
         # The whole card can be read without scrolling for it.
         await self.until("(e => e.scrollHeight - e.scrollTop - e.clientHeight < 60)(document.querySelector('.log'))")
@@ -463,6 +463,89 @@ class WorkerPageTests(FlowPageTests):
         await self.menu("Show the worker")
         await self.until("document.querySelector('.manage h1').innerText === 'Mail' && document.querySelector('.shifts')")
 
+    NOTE = "(document.querySelector('.worker > .left-note')?.innerText || '')"
+    SECTION = "(e => { const out = []; for (e = e.nextElementSibling; e && !e.matches('.part'); e = e.nextElementSibling) out.push(...e.children.length ? [...e.children].map(c => c.innerText) : [e.innerText]); return out; })([...document.querySelectorAll('.worker > .part')].find(e => e.innerText === 'Note for the next shift'))"
+
+    async def test_a_note_for_the_next_shift(self) -> None:
+        self.make()
+        await self.workers("Mail")
+        self.assertEqual(await self.js(self.SECTION), ["None yet. Each shift can leave one, so that the next one knows how far it got.", "Write a note"])
+        note = "Read up to 4,211.\n<b>The bank</b> still has to answer."
+        chat = await self.shift("2026-12-30 08:00", ("master", f"DONE: **Three** mails.\nNEXT SHIFT: {note}"))
+        await self.until(f"{self.NOTE} === {json.dumps(note)}")
+        self.assertEqual(await self.js(self.SECTION), [note, "Left by the shift of Wed 30 Dec, 8:00", "Change the note", "Clear the note"])
+        # In the chat, it is below the answer, folded.
+        await self.open(chat)
+        await self.until("document.querySelector('.log .ai details')")
+        self.assertEqual(await self.js("[document.querySelector('.log .ai').innerText.trim().split(/\\n+/), document.querySelector('.log .ai details').open]"), [["Master:", "Three mails.", "Note for the next shift"], False])
+        await self.js("document.querySelector('.log .ai summary').click()")
+        await self.until(f"document.querySelector('.log .ai .left-note').innerText === {json.dumps(note)} && document.querySelector('.log .ai .left-note').checkVisibility()")
+        # Changed with the keyboard.
+        await self.workers("Mail")
+        await self.js("[...document.querySelectorAll('.worker button')].find(e => e.innerText === 'Change the note').focus()")
+        await self.key("Enter")
+        await self.until("document.activeElement.matches('dialog textarea')")
+        self.assertEqual(await self.js("[document.activeElement.value, document.querySelector('dialog label').innerText]"), [note, "What the next shift should know"])
+        await self.js("document.activeElement.select()")
+        await self.type("Start at 5,000.")
+        await self.key("Tab")
+        await self.key("Tab")
+        await self.key("Enter")
+        await self.until(f"!document.querySelector('dialog') && {self.NOTE} === 'Start at 5,000.'")
+        self.assertEqual(await self.js(self.SECTION), ["Start at 5,000.", "Written by you", "Change the note", "Clear the note"])
+        self.assertEqual(await self.js("document.activeElement.innerText"), "Change the note")
+        # Cleared, and back.
+        await self.key("Tab")
+        await self.key("Enter")
+        await self.until(f"{self.SECTION}.at(-1) === 'Write a note' && document.activeElement.innerText === 'Write a note'")
+        self.assertEqual(shifts.note_of("mail")["text"], "")
+        await self.press("Undo", ".toasts")
+        await self.until(f"{self.NOTE} === 'Start at 5,000.'")
+        # A shift starts while the user writes. What they typed is still there.
+        await self.press("Change the note")
+        await self.until("document.activeElement.matches('dialog textarea')")
+        await self.type("And the spam. ")
+        await self.shift("2026-12-31 08:00")
+        self.assertIn('"Start at 5,000."', self.team.turns[-1][1])
+        await self.js("document.querySelector('dialog [type=submit]').click()")
+        await self.until("document.querySelector('dialog [role=alert]').innerText.startsWith('A shift is going on')")
+        self.assertIn("And the spam.", await self.js("document.querySelector('dialog textarea').value"))
+        self.assertFalse(await self.js("document.querySelector('dialog [type=submit]').disabled"))
+        await self.key("Escape")
+        await self.until(f"!document.querySelector('dialog') && {self.SECTION}.at(-1).startsWith('A shift is going on')")
+        self.assertEqual(shifts.note_of("mail")["text"], "Start at 5,000.")
+        await self.say(("master", "DONE: Two more."))
+        await self.until(f"{self.SECTION}.includes('Clear the note')")
+
+    async def test_only_what_is_new(self) -> None:
+        self.make()
+        await self.workers("Mail")
+        await self.press("Change")
+        await self.until("document.querySelector('.manage form .sw')")
+        self.assertEqual(await self.js("(e => [e.getAttribute('aria-label'), e.getAttribute('aria-checked')])(document.querySelector('.manage form .sw'))"), ["Tell me only if there is something new", "false"])
+        await self.js("document.querySelector('.manage form .sw').focus()")
+        await self.key("Space")
+        await self.press("Save")
+        await self.until(f"{FACTS}.some(e => e.join() === 'Tells you,Only if a shift found something new or needs you')")
+        self.assertEqual(shifts.detail("mail")["live"]["tell"], "news")
+        await self.press("Change")
+        await self.until("document.querySelector('.manage form .sw')?.getAttribute('aria-checked') === 'true'")
+        await self.press("Back")
+        # News, which nobody has read yet, and then a shift without any.
+        await self.shift("2026-12-30 08:00", ("master", "DONE: The bank wrote."))
+        await self.until(f"{LIST}.includes('Mail · Wed 30 Dec')")
+        await self.until("document.title.startsWith('(2)')")  # one in Docs, and this
+        await self.shift("2026-12-31 08:00")
+        await self.until(f"{LIST}.includes('Mail · Thu 31 Dec')")
+        await self.say(("master", "DONE: Two adverts.\nNOTHING NEW"))
+        await self.until(f"!{LIST}.includes('Mail · Thu 31 Dec') && {LIST}.includes('Mail · Wed 30 Dec')")
+        self.assertTrue(await self.js("document.title.startsWith('(2)')"))
+        await self.until(f"{SHIFTS}.join() === 'Thu 31 Dec, 8:00 | Nothing new,Wed 30 Dec, 8:00 | Finished'")
+        # Its chat can still be read.
+        await self.js("document.querySelector('.shifts button.open').click()")
+        await self.until("document.querySelector('.log .ai')?.innerText.includes('Two adverts.')")
+        self.assertNotIn("NOTHING NEW", await self.js("document.querySelector('.log').innerText"))
+
     async def test_a_project_stays_in_the_list(self) -> None:
         """Also if its only chats are earlier shifts, because the worker moved and works elsewhere now."""
         agents.save_config({**agents.load_config(), "projects": [{"id": "p1", "name": "Shop two", "folders": [{"path": self.default, "note": ""}]}]})
@@ -529,7 +612,7 @@ class WorkerPageTests(FlowPageTests):
         return [f"{node['role']['value']} {node.get('nodeId')}" for node in found if not (node.get("name", {}).get("value") or "").strip() and node["role"]["value"] != "group"]
 
     WIDE = "[...document.querySelectorAll('.manage *')].filter(e => e.checkVisibility() && !e.closest('.sub') && (e.getBoundingClientRect().right > innerWidth + 1 || e.getBoundingClientRect().left < 0)).map(e => e.className).join()"
-    SMALL = "[...document.querySelectorAll('.manage button, .manage input[type=time], .manage input[type=date], .manage select')].filter(e => e.checkVisibility() && !e.matches('.open') && !e.closest('.flow') && e.getBoundingClientRect().height < 28).map(e => e.innerText || e.className).join()"
+    SMALL = "[...document.querySelectorAll('.manage button, .manage input[type=time], .manage input[type=date], .manage select')].filter(e => e.checkVisibility() && !e.matches('.open') && !e.closest('.flow') && e.getBoundingClientRect().height < (e.matches('.sw') ? 24 : 28)).map(e => e.innerText || e.className).join()"
 
     async def test_names_and_small_windows(self) -> None:
         agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
@@ -537,6 +620,8 @@ class WorkerPageTests(FlowPageTests):
         self.make(name="Averyveryverylongnamewithoutanyspaceinitthatgoesonandonandon", task="word" * 80, project=self.default)
         form = worker_book.check({**DAILY, "name": "Post", "times": ["09:00"]}, self.clock, agents.flows_book(), None, "", None, timezone.utc)
         shifts.change(worker_book.save, form, "post", False, self.clock)
+        for worker in ("post", next(one for one in shifts.book() if one != "post")):
+            shifts.change_note(worker, "Up to 7.\n" + "y" * 900 + "\nz" * 40, "")
         await self.workers()
         for width in (1440, 320):
             await self.size(width)
@@ -606,6 +691,7 @@ class WorkerPageTests(FlowPageTests):
     async def test_on_the_phone(self) -> None:
         self.make(project=self.default)
         self.make(on=False, name="Post")
+        shifts.change_note("mail", "Up to 7. " + "x" * 300, "")
         phone = await self.phone()
         rows, buttons = ROWS, BUTTONS
         await phone.until("document.querySelectorAll('.cr').length === 4")
@@ -616,13 +702,15 @@ class WorkerPageTests(FlowPageTests):
         await phone.until("document.querySelector('.manage h1')?.innerText === 'Mail' && document.querySelector('.worker > .facts')")
         self.assertEqual(await phone.do(buttons), ["Start now", "Switch off"])
         self.assertEqual(await phone.do(self.WIDE), "")
+        # The note can be read, but not changed.
+        self.assertEqual(await phone.do(self.SECTION), ["Up to 7. " + "x" * 300, "Written by you"])
         await phone.do("document.querySelector('.manage .head .ib').click()")
         await phone.until(f"{rows}.length === 2")
         self.assertEqual(await phone.do("[document.querySelector('.manage h1').innerText, document.querySelector('.manage .sub').checkVisibility(), document.querySelectorAll('.manage .own button').length]"), ["Workers", False, 0])
         # One that was never on can only be looked at.
         await phone.do("[...document.querySelectorAll('.manage .open')].find(e => e.innerText.startsWith('Post')).click()")
         await phone.until("document.querySelector('.manage h1').innerText === 'Post' && document.querySelector('.worker > .facts')")
-        self.assertEqual(await phone.do(buttons), [])
+        self.assertEqual((await phone.do(buttons), await phone.do("document.querySelector('.worker').innerText.includes('Note for')")), ([], False))
         await phone.do("document.querySelector('.manage .head .ib').click()")
         await phone.do("[...document.querySelectorAll('.manage .open')].find(e => e.innerText.startsWith('Mail')).click()")
         await phone.until(f"{buttons}.length === 2")

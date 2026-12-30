@@ -591,6 +591,16 @@ def post_worker_start(worker_id: str, body: WorkerStartBody, request: Request) -
     return {"chat": chats.get_chat(shifts.rota.start_now(worker_id, body.draft, body.seen if body.draft else None))}
 
 
+class NoteBody(BaseModel):
+    text: str = ""  # nothing clears it
+    seen: str = ""  # the note as the user had it in front of them
+
+
+@app.post("/api/workers/{worker_id}/note")
+def post_worker_note(worker_id: str, body: NoteBody) -> dict:
+    return shifts.change_note(worker_id, body.text, body.seen)
+
+
 class WorkerSeenBody(BaseModel):
     seen: str = ""  # To switch it on: the mark of what the user has seen.
 

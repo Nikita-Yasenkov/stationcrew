@@ -36,6 +36,7 @@ export function facts(one, card, before) {
     ...row("worker.place", (card) => card.place || t("list.noProject")), ...row("worker.when", (card) => card.schedule),
     ...fact(t(before ? "worker.with" : one.on ? "worker.next" : "worker.would"), card.next.join(" · ")),
     ...row("worker.waitsFor", (card) => card.waits.length ? t("worker.waitsAfter", { steps: card.waits.join(", ") }) : t("worker.waitsNot")),
+    ...row("worker.tells", (card) => t(card.tell === "news" ? "worker.tellsNews" : "worker.tellsAll")),
     ...row("worker.needs", (card) => [runsText(card), card.flow ? joinsText(card.flow) : ""].filter(Boolean).join(" ")));
 }
 // The steps of its flow, folded. open: the keys of those that the user has unfolded.

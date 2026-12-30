@@ -1,20 +1,23 @@
 // Scheduled workers: which there are and what comes next, one worker with its past shifts, and switching it on.
 import { t, el, icon, api, setAttr, setText, AWAY } from "./util.js";
-import { action, line, lister, group, nothing } from "./form.js";
-import { workersNow, removedWorkers, rotaNow, loadWorkers, changeWorker, workerDetail, startShift, onWorkers } from "./worker-book.js";
+import { action, line, lister, group, nothing, field, area } from "./form.js";
+import { workersNow, removedWorkers, rotaNow, loadWorkers, changeWorker, changeNote, workerDetail, startShift, onWorkers } from "./worker-book.js";
 import { loadFlows } from "./flow-book.js";
 import { act, offText, cardOf, changeWaits, facts, flowSteps, warnings, signs, changeParts, newerLine } from "./worker-card.js";
 import { workerForm, placesOf } from "./worker-form.js";
 import { checkAll, poll, watch } from "./providers.js";
 import { showStatus } from "./status.js";
+import { form as formDialog } from "./dialog.js";
 import { toast } from "./toast.js";
 
 const SOME = 20;   // shifts shown at first
+const NOTE = 4000;   // characters of a note, as in shifts.py
 const KINDS = { works: "run", waits: "ask", done: "ok", failed: "fail", stopped: "stop", cut: "stop", skipped: "skip" };
 const marked = (kind) => { const mark = el("span", { role: "img" }); showStatus(mark, kind); return mark; };
 // How a shift went, in words.
 function wentText(shift) {
   if (shift.state === "skipped") return t({ day: "worker.missed", later: "worker.madeUp", busy: "worker.busy" }[shift.why]);
+  if (shift.quiet) return t("worker.quiet");
   return t({ works: "st.run", waits: "st.ask", done: "st.ok", failed: "st.fail", stopped: "st.stop", cut: "worker.cut" }[shift.state]) + (shift.state === "failed" && shift.why ? `: ${shift.why}` : "");
 }
 const offShort = (one) => !one.fresh && { failed: t("worker.rowFailed"), flow: t("worker.rowFlow") }[one.off] || offText(one);
@@ -76,6 +79,34 @@ export function workersPage({ changed, leave, reload, showChat, project, group: 
     return el("section", { class: "card", "aria-label": t("worker.change") }, el("h3", {}, icon("message-circle-question-mark"), t("worker.change")), ...changeParts(one, unfolded).filter(Boolean),
       AWAY ? null : el("div", { class: "row wrap" }, button("worker.take", () => switchOn(one), true), button("worker.try", () => start(one, true)), button("worker.drop", () => press(one, "drop"))));
   }
+  /* ---------- the note for its next shift ---------- */
+  function noted(worker) { if (open !== worker.id) return; detail = worker; draw(); }
+  // The button that was pressed is gone when the page was drawn again. Then the keyboard goes to the one that took its place.
+  const backToNote = () => { if (document.activeElement === document.body) about.querySelector("[data-key^='worker.note']")?.focus(); };
+  async function writeNote(one) {
+    const { text } = one.note, box = area(text, { rows: 10, maxlength: NOTE, autofocus: true });
+    const saved = await formDialog({ title: t("worker.note"), body: [field(t("worker.noteText"), box, t("worker.noteHelp"))], yes: t("file.save"), save: async () => noted(await changeNote(one.id, box.value, text)) });
+    backToNote();
+    if (saved) toast(t("toast.saved"));
+  }
+  const clearNote = (one) => act(async () => {
+    const { text } = one.note;
+    try { noted(await changeNote(one.id, "", text)); } catch (error) { refresh().catch(() => {}); throw error; }
+    backToNote();
+    toast(t("worker.noteCleared"), () => act(async () => noted(await changeNote(one.id, text, ""))));
+  });
+  function noteParts(one) {
+    const { text, from } = one.note, button = (label, run) => el("button", { type: "button", class: "tb", "data-key": label, onclick: run }, t(label));
+    if (AWAY && !text) return [];
+    return [
+      group(t("worker.note")),
+      text ? el("div", { class: "left-note", tabindex: 0, role: "region", "aria-label": t("worker.note") }, text) : null,
+      el("p", { class: "mute" }, !text ? t("worker.noNote") : from ? t("worker.noteFrom", { at: from }) : t("worker.noteYours")),
+      AWAY ? null : one.shifts.some((shift) => !shift.over) ? el("p", { class: "mute" }, t("worker.noteLater"))
+        : el("div", { class: "row wrap" }, button(text ? "worker.noteChange" : "worker.noteWrite", () => writeNote(one)), text ? button("worker.noteClear", () => clearNote(one)) : null),
+    ];
+  }
+
   function shiftRow(shift) {
     return line({ id: `${shift.slot} ${shift.at}`, mark: marked(KINDS[shift.state]), name: shift.text, about: [shift.hand ? t("worker.byHand") : "", wentText(shift)].filter(Boolean).join(" · "), open: shift.chat ? () => act(() => showChat(shift.chat)) : null });
   }
@@ -88,6 +119,7 @@ export function workersPage({ changed, leave, reload, showChat, project, group: 
       warnings(card), facts(one, card),
       newerLine(one, (saved) => { if (open !== saved.id) return; detail = saved; draw(); }),
       card.flow ? flowSteps("now", card.flow, unfolded) : null,
+      ...noteParts(one),
       group(t("worker.shifts"), one.shifts.length || undefined),
       one.shifts.length ? el("ul", { class: "shifts" }, ...shifts.map(shiftRow)) : el("p", { class: "mute" }, t("worker.noShifts")),
       one.shifts.length > shifts.length ? el("button", { type: "button", class: "tb", "data-key": "all", onclick: () => { all = true; drawOne(); } }, t("worker.allShifts", { n: one.shifts.length })) : null,

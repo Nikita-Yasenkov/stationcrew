@@ -46,7 +46,7 @@ export function itemsOf(events, chat) {
       const run = items.flatMap((item) => item.runs || []).findLast((item) => item.who === e.to && item.end === "ask");
       if (run) run.end = "ok";
     }
-    const item = { key: `event-${e.n}`, type: e.kind, who: e.who, text: e.text, at: e.at, again: e.again, step: e.step, item: e.item, going: e.going, ok: e.ok, flow: e.flow, goesOn: e.goes_on, task: e.task, plan: e.plan, makes: e.makes };
+    const item = { key: `event-${e.n}`, type: e.kind, who: e.who, text: e.text, at: e.at, again: e.again, step: e.step, item: e.item, going: e.going, ok: e.ok, flow: e.flow, goesOn: e.goes_on, task: e.task, plan: e.plan, makes: e.makes, left: e.left };
     if (e.worker && workers.get(e.worker.id) === e.n) item.worker = e.worker;
     if (e.kind === "user" || e.kind === "answer") item.tags = e.files;
     if (e.kind === "ask") Object.assign(item, { question: e.question, options: e.options });
@@ -131,7 +131,8 @@ function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap, onHand,
     return failureCard({ text: item.text, onRetry: item.retry && (() => onAnswer(item.retry, {}, [], true)), onOpen: () => onOpenRun(item.failed || "master") });
   }
   if (item.waiting) return questionCard({ who: item.who, text: item.question || item.text, options: item.options, asked: item.asked, onAnswer, place });
-  return el("div", { class: "ai" }, item.who === "master" ? who(agentName(item.who)) : el("b", {}, agentName(item.who)), markdown(item.text));
+  return el("div", { class: "ai" }, item.who === "master" ? who(agentName(item.who)) : el("b", {}, agentName(item.who)), markdown(item.text),
+    item.left ? el("details", { class: "left", ontoggle: () => grown() }, el("summary", {}, t("worker.note")), el("div", { class: "left-note" }, item.left)) : null);
 }
 
 // The messages, with a time bar below each reply that several agents worked on.

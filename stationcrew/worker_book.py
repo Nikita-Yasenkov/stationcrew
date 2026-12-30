@@ -46,9 +46,12 @@ GUIDE = f"""A scheduled worker is a job that stationcrew starts by itself at set
 - name: short.
 - task or flow: what it does. task is for the master of the new chat, who doesn't know this chat. So write everything into it that is needed to do it. For work with several steps, or where the user has to say OK in between, use flow instead, with the id of a saved flow, see FLOWS. Then task is what the flow is told at each start, and is only needed if the flow asks for something.
 - days and times: the days are {', '.join(DAYS)}, and the times have 24 hours, up to {MOST} a day. To work only once, use date instead of days, such as "date": "2027-01-04".
+- tell: "news" if the user only wants to hear of shifts that found something, as with "tell me if". The others then go to the archive without a notification. With "always", they hear of every shift, and a new worker does that if you leave it out.
 - place: "here" if it should work in the project of this chat, or "none" for no project. Without it, a new worker works here, and one that exists stays where it is. For any other project, the user picks it with Change.
 - id: only to change a worker that exists. Then send the whole worker, not only what is different.
 - new_flow: true, only to change a worker whose flow was changed since. Without it, the worker keeps the flow as it was when the user switched it on.
+
+Each shift gets a note that the one before left, with how far it got, and leaves one for the next. That works by itself. So the task can say "what is new since the last time", and needs no file to remember it. The user can read and change the note under Team, Workers.
 
 You only prepare. A new worker is off until the user switches it on, and a change to one that is on waits until they accept it. You can't do that for them, and you can't switch a worker off, start it now or delete it. The user switches it on, or accepts the change, on its card in the chat. Everything else is under Team, Workers. Never say that it is running or scheduled already.
 If the user left something open, such as the exact time, choose what is likely and tell them. Nobody watches while it works, so the task must not need an answer, and anything that can't be undone, such as sending, deleting, paying or publishing, belongs in a flow with a step that waits for the user, unless they clearly want it without that.

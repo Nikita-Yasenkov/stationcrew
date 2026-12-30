@@ -187,7 +187,7 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
             shifts.change(worker_book.save, worker_book.check({"name": name, "task": "x", "days": ["mon"], "times": ["08:00"]}, now, {}))
         shifts.change(worker_book.turn_on, "mail", now)
         self.assertEqual([one["on"] for one in (await phone.get("/api/workers")).json()["workers"]], [True, False])
-        for path, body in (("", {"worker": {}}), ("/tests", {"worker": {}}), ("/tests/on", {}), ("/mail/drop", {}), ("/mail/remove", {}), ("/mail/restore", {}), ("/tests/start", {"draft": True})):
+        for path, body in (("", {"worker": {}}), ("/tests", {"worker": {}}), ("/tests/on", {}), ("/mail/drop", {}), ("/mail/remove", {}), ("/mail/restore", {}), ("/tests/start", {"draft": True}), ("/mail/note", {"text": "x"})):
             self.assertEqual((await phone.post(f"/api/workers{path}", json=body, headers={"origin": FAR})).status_code, 403, path)
         with mock.patch.object(shifts.rota, "start_now", return_value=chats.create_chat("x", None)["id"]) as start:
             self.assertEqual((await phone.post("/api/workers/mail/start", json={}, headers={"origin": FAR})).status_code, 200)

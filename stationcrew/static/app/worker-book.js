@@ -13,6 +13,8 @@ export const rotaNow = () => book?.rota || { here: true, late: false };
 export const onWorkers = (fn) => { told.add(fn); return () => told.delete(fn); };
 // what: "on", "off", "drop", "remove" or "restore". To switch one on, seen says which version the user looked at: its mark.
 export const changeWorker = async (id, what, seen = "") => keep(await api(`workers/${encodeURIComponent(id)}/${what}`, { seen }));
+// Resolves to the worker as it is now. seen: the note that the user had in front of them.
+export const changeNote = (id, text, seen) => api(`workers/${encodeURIComponent(id)}/note`, { text, seen });
 export const workerDetail = (id) => api(`workers/${encodeURIComponent(id)}`);
 // Resolves to the worker as it is now. id and seen: the one that is changed, and its mark. version: to take this version of the flow, not the worker's own copy.
 export const saveWorker = (worker, { project, group }, { id = "", seen = "", version = 0 } = {}) => api(id ? `workers/${encodeURIComponent(id)}` : "workers", { worker, project: project || null, group: group || "", seen, fresh: !!version, version });

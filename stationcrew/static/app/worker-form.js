@@ -1,6 +1,6 @@
 // The form for a scheduled worker: what it does, where, and when.
 import { t, el, icon, iconButton, setText, leaf } from "./util.js";
-import { field, input, area, select, choice, editor } from "./form.js";
+import { field, input, area, select, choice, flipField, editor } from "./form.js";
 import { flowsNow } from "./flow-book.js";
 import { saveWorker, workersNow, written } from "./worker-book.js";
 
@@ -67,6 +67,7 @@ export function workerForm({ old, id = "", on = false, waiting = false, flowId =
   const date = input({ type: "date", min: today(), value: old?.date || today() }), day = field(t("worker.date"), date);
   const often = choice(t("worker.often"), [["", "refresh-cw", t("worker.weekly")], ["once", "calendar-clock", t("worker.once")]], once ? "once" : "", (pick) => { once = !!pick; draw(); });
   const times = timesField(old?.times || ["08:00"]);
+  let tell = old?.tell || "always";
   function draw() {
     const one = chosen();
     task.required = !one || !!one.ask;
@@ -79,11 +80,12 @@ export function workerForm({ old, id = "", on = false, waiting = false, flowId =
   draw();
   const values = () => ({
     name: name.value.trim(), flow: chosen(), task: task.value.trim(), times: times.get(), date: once ? date.value : "",
-    days: once ? [] : [...days.querySelectorAll("input:checked")].map((one) => one.value), tell: old?.tell,
+    days: once ? [] : [...days.querySelectorAll("input:checked")].map((one) => one.value), tell,
   });
   return { title: old?.name || t("worker.new"), first: name, ...editor([
     on ? el("p", { class: "mute" }, [t("worker.counts"), waiting ? t("worker.withChange") : ""].filter(Boolean).join(" ")) : null, field(t("agent.name"), name), field(t("worker.does"), flow), told, field(t("worker.place"), place, t("worker.placeNote")),
     el("div", { class: "f" }, el("b", { "aria-hidden": "true" }, t("worker.often")), often), days, day, times.node,
+    flipField(t("worker.onlyNews"), t("worker.onlyNewsNote"), tell === "news", (on) => { tell = on ? "news" : "always"; }),
   ], { isNew: !old, values: () => [written(values()), place.value], save: async () => {
     const all = values();
     if (!once && !all.days.length) throw new Error(t("worker.pickDay"));

@@ -791,6 +791,10 @@ p.bad { color: var(--bad); }
   .facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .facts dd { margin-bottom: 10px; }
 }
+.left-note { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.left { margin-top: 12px; }
+.left summary { cursor: pointer; color: var(--mute); }
+.left[open] summary { margin-bottom: 8px; }
 .newer { justify-content: space-between; }
 .newer > span { flex: 1 1 240px; }
 .shifts { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
