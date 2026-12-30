@@ -249,7 +249,7 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .parts .grow { min-width: 0; }
 .dlg::backdrop { background: var(--shade); }
 .dlg form { display: flex; flex-direction: column; gap: 14px; }
-.dlg h2 { font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
+.dlg h2 { font-size: 17px; font-weight: 600; overflow-wrap: anywhere; outline: none; }
 .end { justify-content: flex-end; flex-wrap: wrap; }
 .pairing { display: flex; flex-direction: column; align-items: center; gap: 10px; }
 /* on another device of the user, see AWAY in util.js */
@@ -781,6 +781,12 @@ p.bad { color: var(--bad); }
 }
 /* Installed on an iPhone with round corners, the space at the bottom is not always reported. */
 @media (pointer: coarse) and (display-mode: standalone) { :root { --low: max(env(safe-area-inset-bottom, 0px), 14px); } }
+/* Installed on an iPhone, iOS blurs what is at the top of a page, unless something fixed with a color of its own is there. */
+.edge { display: none; }
+@media (pointer: coarse) and (display-mode: standalone) { .edge { display: block; position: fixed; z-index: 1; inset: 0 0 auto; height: var(--up); background: var(--chrome); pointer-events: none; } }
+:is([data-keys], [data-moved]) .edge { top: var(--from); }
+/* The keyboard has closed, and the phone left the page moved up. */
+[data-moved] body { position: fixed; inset: var(--from) 0 auto; height: 100%; }
 /* The keyboard is open, see keyboard.js. The page takes what is left. */
 [data-keys] { --low: 0px; }
 [data-keys] body { position: fixed; inset: var(--from) 0 auto; height: var(--tall); }
