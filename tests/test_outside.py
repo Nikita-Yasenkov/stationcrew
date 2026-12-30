@@ -22,6 +22,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from fastapi import HTTPException
 from starlette.routing import Mount, WebSocketRoute
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +30,7 @@ for folder in (ROOT, ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from stationcrew import agents, attachments, browser, certificate, chats, outside, security, server, voice  # noqa: E402
+from stationcrew import agents, attachments, browser, certificate, chats, notices, outside, push, security, server, voice  # noqa: E402
 from test_workspace import PageTests, use_home  # noqa: E402
 
 FAR = "https://some-name.duckdns.org:8766"
@@ -39,6 +40,7 @@ OPEN = {
     "GET /api/chats/{chat_id}/attachments", "POST /api/chats/{chat_id}/send", "POST /api/chats/{chat_id}/stop", "POST /api/chats/{chat_id}/read",
     "POST /api/chats/{chat_id}/agents/{alias}/{action}", "GET /api/folders", "GET /api/models/{runtime}", "POST /api/attachments", "GET /api/attachments/{key}",
     "POST /api/attachments/{key}/discard", "GET /api/voice", "WS /api/voice/listen",
+    "GET /api/push", "POST /api/push", "POST /api/push/off", "POST /api/push/test", "GET /api/news",
 }
 
 
@@ -207,6 +209,30 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(([reply.status_code for reply in replies], answered), ([200, 400], ["Yes"]))
         self.assertEqual([call.args[3] for call in job.call_args_list], [3, 3])
 
+    async def test_notifications_for_a_device(self) -> None:
+        phone, tablet = await self.pair(), await self.pair("Tablet")
+        ids = {item["name"]: item["id"] for item in outside.status()["devices"]}
+        news = notices.Notices()
+        with mock.patch.object(notices, "notices", news), mock.patch.object(push, "send") as send:
+            self.assertEqual((await phone.get("/api/push")).json(), {"key": push.public_key(), "on": False})
+            self.assertEqual((await self.post("/api/push", {"endpoint": "https://127.0.0.1/x"}, phone)).status_code, 400)
+            self.assertEqual((await self.post("/api/push/test", client=phone)).status_code, 400)
+            self.assertTrue((await self.post("/api/push", {"endpoint": SERVICE}, phone)).json()["on"])
+            self.assertEqual(outside.wanted(), {ids["Phone"]: SERVICE})
+            self.assertFalse((await tablet.get("/api/push")).json()["on"])
+            self.assertNotIn(SERVICE, json.dumps(outside.status()))  # whoever has it can wake the phone
+            self.assertEqual((await self.post("/api/push/test", client=phone)).status_code, 200)
+            send.assert_called_once_with(SERVICE, "https://some-name.duckdns.org")
+            self.assertEqual((await tablet.get("/api/news")).json()["items"], [])
+            self.assertIn("Notifications work", (await phone.get("/api/news")).json()["items"][0]["text"])
+            self.assertFalse((await self.post("/api/push/off", client=phone)).json()["on"])
+            await self.post("/api/push", {"endpoint": SERVICE}, phone)
+            await asyncio.to_thread(outside.sign_out, ids["Phone"])
+            self.assertEqual(outside.wanted(), {})
+        # On the computer itself there is nothing to ask for.
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(server.app), base_url="http://127.0.0.1:8765", headers={"cookie": f"{security.COOKIE}={security.token()}"}) as here:
+            self.assertEqual((await here.get("/api/news")).status_code, 400)
+
     async def test_signing_out_ends_everything_at_once(self) -> None:
         phone, tablet = await self.pair(), await self.pair("Tablet")
         cookie = phone.headers["cookie"]
@@ -280,6 +306,138 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
 
 async def connect(base: str, origin: str, cookie: str, path: str = "/api/voice/listen") -> Any:
     return await websockets.connect(f"ws{base.removeprefix('http')}{path}", origin=origin, additional_headers={"Cookie": cookie}, proxy=None)
+
+
+SERVICE = "https://web.push.apple.com/some-long-address"
+
+
+class PushTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        for patch in (mock.patch.object(push, "KEY", Path(tmp.name) / "push.pem"), mock.patch.object(push, "_made", {})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_an_empty_signed_message(self) -> None:
+        with mock.patch.object(push._web, "open") as web:
+            push.send(SERVICE, "https://some-name.duckdns.org")
+        request = web.call_args.args[0]
+        self.assertEqual((request.full_url, request.get_method(), request.data), (SERVICE, "POST", b""))
+        head = {name.lower(): value for name, value in request.header_items()}
+        self.assertEqual((head["ttl"], head["urgency"], head["content-length"]), ("86400", "high", "0"))
+        decode = lambda text: base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))  # noqa: E731
+        token, key = head["authorization"].removeprefix("vapid t=").split(", k=")
+        self.assertEqual(key, push.public_key())
+        first, second, signature = token.split(".")
+        raw, public = decode(signature), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), decode(key))
+        public.verify(encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")), f"{first}.{second}".encode(), ec.ECDSA(hashes.SHA256()))
+        claims = json.loads(decode(second))
+        self.assertEqual((claims["aud"], claims["sub"]), ("https://web.push.apple.com", "https://some-name.duckdns.org"))
+        self.assertLess(claims["exp"] - datetime.now(timezone.utc).timestamp(), 24 * 60 * 60)
+        # Used again for a while: Apple refuses senders that sign each message anew.
+        self.assertEqual(push._signed(SERVICE, "https://some-name.duckdns.org"), token)
+        with mock.patch.object(push.time, "time", return_value=claims["exp"] - 60):
+            self.assertNotEqual(push._signed(SERVICE, "https://some-name.duckdns.org"), token)
+
+    def test_only_to_the_services_of_browsers(self) -> None:
+        for good in (SERVICE, "https://fcm.googleapis.com/fcm/send/x", "https://updates.push.services.mozilla.com/wpush/v2/x", "https://wns2-by3p.notify.windows.com/w/?token=x"):
+            self.assertEqual(push.check(good), good)
+        for bad in ("http://web.push.apple.com/x", "https://127.0.0.1/x", "https://evil.example/web.push.apple.com", "https://web.push.apple.com.evil.example/x", "https://evilfcm.googleapis.com/x", "https://a@web.push.apple.com/x",
+                    "https://web.push.apple.com:8443/x", "https://web.push.apple.com/a b", "https://web.push.apple.com/\n", "https://[x/", "", SERVICE + "x" * 2000):
+            self.assertRaises(push.PushError, push.check, bad)
+        self.assertIsNone(push._Stay().redirect_request(None, None, 302, "", {}, "http://127.0.0.1/"))
+
+    def test_what_the_service_answers(self) -> None:
+        for code, kind in ((410, push.Gone), (404, push.Gone), (403, push.PushError), (429, push.PushError)):
+            error = push.urllib.error.HTTPError(SERVICE, code, "", {}, mock.Mock(read=lambda *_: b'{"reason":"BadJwtToken"}'))  # type: ignore[arg-type]
+            with mock.patch.object(push._web, "open", side_effect=error), self.assertRaises(kind) as caught:
+                push.send(SERVICE, "https://x.example")
+            self.assertEqual("BadJwtToken" in str(caught.exception), kind is push.PushError)
+
+
+def row(**more: Any) -> dict[str, Any]:
+    return {"id": "1", "title": "Shop", "archived": False, "count": 5, "unread": 1, "last_kind": "reply", "last_who": "master", "last_text": "**Done** it", "last_outcome": None, "question": None, "working": None, "jobs": [], **more}
+
+
+class NoticeTests(unittest.TestCase):
+    def test_what_is_worth_telling(self) -> None:
+        asks = {"who": "tester", "state": "asking", "text": "Which *one*?", "asked": 4}
+        for chat, expected in (
+            (row(), {"done:5": (False, "Done it")}),
+            (row(unread=0), {}),
+            (row(archived=True), {}),
+            (row(imported_count=5), {}),
+            (row(working={"all": [{"who": "master"}]}), {}),
+            (row(last_kind="ask", question={"text": "Sign out?"}), {"ask:5": (True, "Master asks: Sign out?")}),
+            (row(last_kind="stopped", last_outcome="failed", last_text="No network"), {"fail:5": (True, "Failed: No network")}),
+            (row(last_kind="stopped", last_outcome="stopped"), {}),
+            (row(jobs=[asks]), {"ask:4": (True, "Tester asks: Which one?")}),
+            (row(jobs=[asks], working={"all": [{"who": "coder"}]}), {"ask:4": (True, "Tester asks: Which one?")}),
+            (row(jobs=[asks], unread=0), {}),
+            (row(jobs=[{"who": "tester", "state": "failed"}]), {"held:5": (True, "The work stopped, and you decide how it goes on.")}),
+        ):
+            self.assertEqual(notices.things(chat), expected, chat)
+        self.assertEqual(list(notices.things(row(unread=0, jobs=[{"who": "master", "state": "sign", "provider": "codex"}]))), ["sign:codex"])
+        self.assertEqual(list(notices.things(row(unread=0, working={"all": [{"who": "tester", "silent": 700}]}))), ["silent:tester"])
+        self.assertEqual(len(notices.things(row(last_text="word " * 100))["done:5"][1]), notices.LONGEST)
+
+    def test_only_what_nobody_has_seen(self) -> None:
+        told, chats_, clock = [], [row(id="old")], [1000.0]
+        devices, answer = {"phone": SERVICE}, [None]
+
+        def send(endpoint: str, _contact: str) -> None:
+            told.append(endpoint)
+            if answer[0]:
+                raise answer[0]
+
+        news = notices.Notices()
+        with mock.patch.object(agents, "list_chats", side_effect=lambda: chats_), mock.patch.object(outside, "wanted", side_effect=lambda: devices), mock.patch.object(outside, "contact", return_value="https://x.example"), \
+                mock.patch.object(outside, "want", side_effect=lambda id, _: devices.pop(id)), mock.patch.object(push, "send", side_effect=send), mock.patch.object(notices.time, "monotonic", side_effect=lambda: clock[0]):
+
+            def after(seconds: float) -> int:
+                clock[0] += seconds
+                news.round()
+                return len(told)
+
+            self.assertEqual((after(0), after(60)), (0, 0))  # it was there before
+            # Somebody is looking at the chat, so it is read at once.
+            chats_.append(row(id="new"))
+            after(3)
+            chats_[1]["unread"] = 0
+            self.assertEqual((after(3), after(60)), (0, 0))
+            # Nobody is. It is told once, and still there when the device asks.
+            chats_[1].update(unread=1, count=6, last_kind="ask", question={"text": "Which?"})
+            self.assertEqual((after(3), after(3), after(6), after(60)), (0, 0, 1, 1))
+            got = news.news("phone")
+            self.assertEqual(([(item["chat"], item["text"]) for item in got["items"]], got["count"]), ([("new", "Master asks: Which?")], 1))
+            self.assertEqual(news.news("phone")["items"], [])
+            # The same question isn't told again because of another message.
+            chats_[1]["unread"] = 0
+            after(3)
+            chats_[1]["unread"] = 2
+            self.assertEqual((after(3), after(60)), (1, 1))
+            # Answered on the computer before the phone asked.
+            chats_[1].update(count=8, last_kind="reply", question=None)
+            after(3)
+            self.assertEqual(after(9), 2)
+            chats_[1]["unread"] = 0
+            self.assertEqual(news.news("phone"), {"items": [], "count": 0})
+            # The service can't be reached: tried again, but not all the time.
+            answer[0] = push.PushError("no")
+            chats_[1].update(count=9, unread=1)
+            after(3)
+            with self.assertLogs(notices.log, logging.WARNING):
+                self.assertEqual((after(9), after(3), after(30)), (3, 3, 3))
+                answer[0] = None
+                self.assertEqual((after(30), after(60)), (4, 4))
+            self.assertEqual(len(news.news("phone")["items"]), 1)
+            # The device doesn't want it any more.
+            answer[0] = push.Gone("gone")
+            chats_[1]["count"] = 10
+            after(3)
+            after(9)
+            self.assertEqual((devices, after(60)), ({}, 5))
 
 
 TOKEN = "11111111-duck-token-2222"
@@ -625,6 +783,86 @@ class DevicePageTests(PageTests):
         for width in (1440, 390):
             await self.size(width)
             self.assertTrue(await self.js("document.documentElement.scrollWidth <= innerWidth"), width)
+
+    async def signal(self, phone: Any, address: str, known: dict[str, str]) -> list[list[str]]:
+        """Wake the page's worker, and return the title and text of every notification that is shown."""
+        cdp = self.browser.cdp
+        if not known:
+            before = cdp.on_event
+
+            def look(session: str | None, method: str, params: dict[str, Any]) -> None:
+                if method == "ServiceWorker.workerRegistrationUpdated":
+                    known.update({"id": item["registrationId"] for item in params["registrations"] if item["scopeURL"] == f"{address}/"})
+                before(session, method, params)
+
+            with mock.patch.object(cdp, "on_event", look):
+                await cdp.send("ServiceWorker.enable", {}, phone.session)
+                await self.wait_for(lambda: "id" in known)
+
+        async def shown(code: str) -> Any:
+            got = await cdp.send("Runtime.evaluate", {"expression": f"navigator.serviceWorker.ready.then(r => r.getNotifications()).then(all => {code})", "awaitPromise": True, "returnByValue": True}, phone.session)
+            return got["result"].get("value")
+
+        await shown("{ all.forEach(n => n.close()); }")
+        await cdp.send("ServiceWorker.deliverPushMessage", {"origin": address, "registrationId": known["id"], "data": ""}, phone.session)
+        for _ in range(100):
+            if found := await shown("all.map(n => [n.title, n.body])"):
+                return found
+            await asyncio.sleep(0.05)
+        self.fail("no notification was shown")
+
+    async def test_notifications_on_the_phone(self) -> None:
+        """Everything but the way through Google or Apple."""
+        await outside.door.turn(server.app, True)
+        address = f"http://127.0.0.1:{outside.status()['port']}"
+        self.pretend(address)
+        phone = await self.browser.new_page(await self.browser.space("2", "phone"))
+        cdp = self.browser.cdp
+
+        async def on_phone(code: str) -> Any:
+            return await self.browser._evaluate(phone, code)
+
+        async def until(code: str) -> None:
+            for _ in range(200):
+                if await on_phone(f"!!({code})"):
+                    return
+                await asyncio.sleep(0.05)
+            self.fail(f"never true on the phone: {code}\n{await on_phone('document.body.innerText')}")
+
+        # The browser's own service isn't asked for an address here.
+        fake = f"""window.kept = null;
+            const found = {{ endpoint: "{SERVICE}", unsubscribe: async () => {{ window.kept = null; return true; }} }};
+            PushManager.prototype.getSubscription = async () => window.kept;
+            PushManager.prototype.subscribe = async (options) => {{ if (options.applicationServerKey.length !== 65 || !options.userVisibleOnly) throw new Error("wrong key"); return window.kept = found; }};
+            Notification.requestPermission = async () => "granted";"""
+        await cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": fake}, phone.session)
+        await self.browser.navigate(phone, f"{address}/#pair={outside.new_code()['code'].replace(' ', '')}")
+        await until("document.querySelector('#code').value")
+        await on_phone("document.querySelector('button').click()")
+        await until("document.querySelectorAll('.cr').length === 4 && document.querySelector('.bell.off')")
+        await on_phone("document.querySelector('.bell').click()")
+        await until("document.querySelector('dialog').innerText.includes('empty signal')")
+        await on_phone("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Turn on').click()")
+        await until("document.querySelector('dialog').innerText.includes('You are told') && !document.querySelector('.bell.off')")
+        self.assertEqual(list(outside.wanted().values()), [SERVICE])
+        with mock.patch.object(push, "send") as send:
+            await on_phone("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Send a test').click()")
+            await self.wait_for(lambda: send.called)
+        # What the browser does when the signal arrives.
+        workers: dict[str, str] = {}
+        await cdp.send("Browser.grantPermissions", {"permissions": ["notifications"], "origin": address, **({"browserContextId": phone.context} if getattr(phone, "context", None) else {})})
+        for text, title, body in (("Which one?", "Shop", "Tester asks: Which one?"), (None, "stationcrew", "Nothing waits for you any more.")):
+            news = {"items": [{"chat": "2", "title": "Shop", "text": f"Tester asks: {text}", "needed": True}] if text else [], "count": 1 if text else 0}
+            with mock.patch.object(notices.notices, "news", return_value=news):
+                shown = await self.signal(phone, address, workers)
+            self.assertIn([title, body], shown)
+        with mock.patch.object(notices.notices, "news", side_effect=HTTPException(503)):
+            self.assertIn("turn on WireGuard", json.dumps(await self.signal(phone, address, workers)))
+        await on_phone("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Turn off').click()")
+        await until("document.querySelector('.bell.off')")
+        self.assertEqual(outside.wanted(), {})
+        # The computer's own page has no bell.
+        self.assertTrue(await self.js("document.querySelector('.bell').hidden"))
 
     async def test_an_old_code_offers_a_new_one(self) -> None:
         await self.manage("Settings", "Devices")

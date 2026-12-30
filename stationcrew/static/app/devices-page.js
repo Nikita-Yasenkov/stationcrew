@@ -66,7 +66,7 @@ export function devicesPage({ reload, changed }) {
   async function out(item) {
     if (await ask({ title: t("dev.outTitle", { name: item.name }), body: t("dev.outBody"), yes: t("dev.out"), bad: true }) !== null) act(async () => { await api(`outside/devices/${item.id}`, {}, { method: "DELETE" }); toast(t("toast.signedOut", { name: item.name })); });
   }
-  const row = (item) => line({ id: item.id, mark: icon("smartphone"), name: item.name, about: item.live ? t("dev.live") : t("dev.seen", { at: when(item.seen) }),
+  const row = (item) => line({ id: item.id, mark: icon("smartphone"), name: item.name, about: [item.live ? t("dev.live") : t("dev.seen", { at: when(item.seen) }), item.told ? t("push.on") : ""].filter(Boolean).join(" · "),
     extra: [el("button", { type: "button", class: "tb", "data-key": `${item.id} out`, "aria-label": t("dev.outOf", { name: item.name }), onclick: () => out(item) }, t("dev.out"))] });
 
   // The form stays as it is while the page is read again, so nothing typed is lost.

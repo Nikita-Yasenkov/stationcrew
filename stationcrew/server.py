@@ -28,9 +28,11 @@ from . import files
 from . import launch
 from . import security
 from . import mcps
+from . import notices
 from . import outside
 from . import programs
 from . import providers
+from . import push
 from . import runs
 from . import skills
 from . import tags
@@ -70,7 +72,9 @@ async def lifespan(app: FastAPI):
     voice.begin()
     variables.begin()
     await outside.door.start(app)
+    notices.notices.begin()
     yield
+    await notices.notices.end()
     await outside.door.stop()
     await asyncio.to_thread(voice.close)
     await app.state.terminals.stop()
@@ -280,7 +284,9 @@ def kept_files() -> list[str]:
 def service_worker() -> Response:
     """Opens the page while the server is stopped. It is served here, because it can only cover its own folder."""
     code = (STATIC / "app" / "sw.js").read_text(encoding="utf-8")
-    return Response(f"const VERSION = {json.dumps(VERSION)}, FILES = {json.dumps(kept_files())};\n{code}", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+    said = json.loads((STATIC / "app" / "strings-extra.json").read_text(encoding="utf-8"))
+    texts = {name: said[f"push.{name}"] for name in ("nothing", "away")}
+    return Response(f"const VERSION = {json.dumps(VERSION)}, FILES = {json.dumps(kept_files())}, TEXTS = {json.dumps(texts)};\n{code}", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/workspace")
@@ -301,6 +307,7 @@ def earlier_pages() -> RedirectResponse:
 @app.exception_handler(terminals.TerminalError)
 @app.exception_handler(variables.VariableError)
 @app.exception_handler(outside.OutsideError)
+@app.exception_handler(push.PushError)
 def user_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
@@ -384,6 +391,46 @@ def post_outside_code_drop() -> dict:
 def delete_outside_device(device_id: str) -> dict:
     outside.sign_out(device_id)
     return outside.status()
+
+
+# Notifications, which only the user's other devices get. Who asks is known from the door it came through.
+class PushBody(BaseModel):
+    endpoint: str = Field(max_length=2000)
+
+
+def device(request: Request) -> str:
+    id = request.scope.get("outside")
+    if not id:
+        raise HTTPException(400, "This is for your other devices.")
+    return id
+
+
+@app.get("/api/push")
+def get_push(request: Request) -> dict:
+    return {"key": push.public_key(), "on": device(request) in outside.wanted()}
+
+
+@app.post("/api/push")
+def post_push(request: Request, body: PushBody) -> dict:
+    outside.want(device(request), push.check(body.endpoint))
+    return get_push(request)
+
+
+@app.post("/api/push/off")
+def post_push_off(request: Request) -> dict:
+    outside.want(device(request), "")
+    return get_push(request)
+
+
+@app.post("/api/push/test")
+def post_push_test(request: Request) -> dict:
+    notices.notices.test(device(request))
+    return {"ok": True}
+
+
+@app.get("/api/news")
+def get_news(request: Request) -> dict:
+    return notices.notices.news(device(request))
 
 
 # Dictation. An error's text is a code here, and the page has the words for it.

@@ -69,6 +69,9 @@ ALLOWED = [(method, re.compile(pattern)) for method, pattern in (
     ("POST", r"/api/attachments/[^/]+/discard"),
     ("GET", r"/api/voice"),
     ("WS", r"/api/voice/listen"),
+    ("GET", r"/api/push"),
+    ("POST", r"/api/push(/off|/test)?"),
+    ("GET", r"/api/news"),
 )]
 
 _code: dict[str, Any] = {}  # the code for pairing: only here, never on the disk
@@ -297,13 +300,33 @@ def sign_out(id: str) -> None:
     door.end(id)
 
 
+def want(id: str, endpoint: str) -> None:
+    """Where to wake this device for a notification, or "" for no more of them."""
+    with LOCK:
+        data = _load()
+        for item in data["devices"]:
+            if item["id"] == id:
+                item["push"] = endpoint
+        _save(data)
+
+
+def wanted() -> dict[str, str]:
+    """The devices that want to be told, and where."""
+    data = _load()
+    return {item["id"]: item["push"] for item in data["devices"] if item.get("push")} if data["on"] else {}
+
+
+def contact() -> str:
+    return f"https://{urlsplit(_load()['address']).hostname or 'stationcrew.example'}"
+
+
 def status() -> dict[str, Any]:
     data = _load()
     valid = certificate.state(host_of(data["name"]))["until"] if data["name"] else ""
     return {
         "name": data["name"], "ip": data["ip"], "step": door.step, "until": valid, "renewal": door.renewal,
         "on": data["on"], "open": door.open, "address": data["address"], "port": data["port"], "problem": door.problem, "waiting": waiting(),
-        "devices": [{key: item[key] for key in ("id", "name", "made", "seen")} | {"live": bool(_live.get(item["id"]))} for item in data["devices"]],
+        "devices": [{key: item[key] for key in ("id", "name", "made", "seen")} | {"live": bool(_live.get(item["id"])), "told": bool(item.get("push"))} for item in data["devices"]],
     }
 
 
@@ -312,13 +335,14 @@ def status() -> dict[str, Any]:
 PAIR_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>stationcrew</title>
 <link rel="icon" href="/static/app/logo/favicon.svg"><link rel="apple-touch-icon" href="/static/app/logo/apple-touch-icon-180.png"><link rel="manifest" href="/static/app/manifest.webmanifest">
 <style nonce="{nonce}">:root{{color-scheme:light dark}}body{{font:17px/1.5 system-ui;max-width:24rem;margin:12vh auto;padding:0 1.25rem}}h1{{font-size:1.5rem}}label{{display:block;margin:1rem 0 .3rem;font-weight:600}}input,button{{box-sizing:border-box;width:100%;font:inherit;padding:.7rem;border-radius:8px;border:1px solid #888}}#code{{font-family:ui-monospace,monospace;letter-spacing:.15em;text-transform:uppercase}}button{{margin-top:1.5rem;border:0;background:#1c1c1c;color:#fff;font-weight:600}}@media(prefers-color-scheme:dark){{button{{background:#ececea;color:#1c1c1c}}}}#problem{{color:light-dark(#b3261e,#ff958c)}}</style>
-<h1>Connect this device</h1><p>On your computer, open stationcrew, then Settings, Devices, Add a device. Scan the picture or type the code from there.</p>
+<h1>Connect this device</h1><p id="how">On your computer, open stationcrew, then Settings, Devices, Add a device. Scan the picture or type the code from there.</p>
 <form><label for="code">Code</label><input id="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="11" required>
 <label for="name">Name of this device</label><input id="name" maxlength="40" required autocomplete="off"><p id="problem" role="alert"></p><button>Connect</button></form>
 <script nonce="{nonce}">
 const [code, name, problem, form] = ["code", "name", "problem"].map((id) => document.getElementById(id)).concat(document.forms[0]);
 const fill = () => {{ const given = /^#pair=(\\w+)$/.exec(location.hash); if (given) {{ code.value = given[1]; history.replaceState(null, "", "/"); }} }};
 fill(); addEventListener("hashchange", fill);
+if (navigator.standalone || matchMedia("(display-mode: standalone)").matches) document.getElementById("how").textContent = "On your computer, open Settings, Devices, Add a device, and type the code from there. Scanning it would open your browser instead.";
 name.value = /iPhone|iPad|Android/.exec(navigator.userAgent)?.[0] || "Computer";
 form.onsubmit = async (e) => {{
   e.preventDefault(); problem.textContent = "";

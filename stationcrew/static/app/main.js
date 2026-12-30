@@ -9,6 +9,7 @@ import { reads, read, sent as heardFrom } from "./aloud.js";
 import { startView } from "./start.js";
 import { downScreen } from "./down.js";
 import { keepPage, badge } from "./install.js";
+import { bell } from "./notify.js";
 import { loadModels, presets, NAMES } from "./models.js";
 import { crewOf } from "./crew.js";
 import { dock } from "./dock.js";
@@ -585,7 +586,7 @@ function build() {
   bar = { door, back, toolButtons, tools, chat: chatButton, fold, project: projectButton, projectName, chatName, windows: ownWindows };
   if (windowId) {
     $("top").append(chatButton, el("span", { class: "grow" }), back, el("button", { type: "button", class: "tb small", title: t("win.backNote"), onclick: leave }, icon("minimize-2"), t("win.back")));
-  } else $("top").append(...[logo("symbol")].filter(Boolean), fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, door, ownWindows, search, settings, tools);
+  } else $("top").append(...[logo("symbol")].filter(Boolean), fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, door, bell(), ownWindows, search, settings, tools);
   list = chatList($("chats"), { onNew: newChat, manageButtons, onMenu: chatMenu, onFolders: editFolders, onProject: newProject, onNewIn: (item) => run(() => useFolder(item.folders[0].path, item.id)) });
   const start = startView({ onChoose: pickFolder, onProject: newProject, onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };

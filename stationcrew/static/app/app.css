@@ -250,6 +250,8 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .pairing { display: flex; flex-direction: column; align-items: center; gap: 10px; }
 /* on another device of the user, see AWAY in util.js */
 [data-away] :is(.newp, .addf, .comp .opt) { display: none; }
+.bell.off { color: var(--mute); }
+.flat { display: flex; flex-direction: column; gap: 14px; }
 [data-away] .has { pointer-events: none; }
 .ways { padding-left: 20px; display: grid; gap: 6px; }
 .rule { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; border: 1px solid var(--edge); border-radius: 8px; user-select: all; }
