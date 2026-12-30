@@ -1,11 +1,12 @@
 // The workspace: top bar, chat list and the open chat.
-import { t, el, icon, iconButton, api, save, keys, MAC, leaf, agentName, plain, loadTexts, loadLogos, logo, setText, setAttr, clock } from "./util.js";
+import { t, el, icon, iconButton, api, load, save, keys, MAC, leaf, agentName, plain, loadTexts, loadLogos, logo, setText, setAttr, clock } from "./util.js";
 import { openMenu, closeMenu, menuOpen } from "./menu.js";
 import { chatList } from "./chat-list.js";
 import { conversation } from "./conversation.js";
 import { composer } from "./composer.js";
 import { startView } from "./start.js";
 import { downScreen } from "./down.js";
+import { keepPage, badge } from "./install.js";
 import { loadModels, presets, NAMES } from "./models.js";
 import { crewOf } from "./crew.js";
 import { dock } from "./dock.js";
@@ -33,7 +34,7 @@ let chats = [], projects = [], folder = null, group = "", loaded = false, floati
 let bar, list, view, log, box, needs, work, manage, docked, chatSize, wantCard = "", side = "chat";   // side: what a narrow window shows
 let terminalsLoaded = false;
 let talk = null, newModels = {};   // the open chat with its events; the models picked for the next new chat
-let down, startCommand = "stationcrew", places = { folders: [], nearby: [], projects: [] };
+let down, startCommand = load("command") || "stationcrew", places = { folders: [], nearby: [], projects: [] };
 
 const openId = () => decodeURIComponent(location.hash.match(/^#\/chat\/([^/]+)$/)?.[1] || "");
 const openChat = () => chats.find((chat) => chat.id === openId());
@@ -188,8 +189,11 @@ async function openManage(area, tab) {
 }
 async function toggleManage(area) { if (manage.area() === area && workShown()) { if (await manage.close()) box.focus(); } else openManage(area); }
 const manageButtons = () => Object.entries(PAGES).map(([area, page]) => Object.assign(iconButton(page.icon, t(page.label), () => toggleManage(area), { "aria-pressed": "false", class: "ib mg" }), { area }));
+// The frame of an installed app has the colour of the top bar.
+const colorWindow = () => document.querySelector("meta[name=theme-color]").setAttribute("content", getComputedStyle($("top")).backgroundColor);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", colorWindow);
 function themes() {
-  const pick = (value) => { if (value) root.dataset.theme = value; else delete root.dataset.theme; save("theme", value); };
+  const pick = (value) => { if (value) root.dataset.theme = value; else delete root.dataset.theme; save("theme", value); colorWindow(); };
   return { now: root.dataset.theme || "", pick, options: [["", "sun-moon", t("set.system")], ["light", "sun", t("set.light")], ["dark", "moon", t("set.dark")]] };
 }
 function keyRows() {
@@ -515,6 +519,7 @@ function draw() {
   document.title = `${unread ? `(${unread}) ` : ""}${chat ? chat.title : t("list.new")} – stationcrew`;
   list.update(chats, chat?.id || "", projects);
   needs.draw(chats);
+  badge(chats.filter(needsYou).length);
   if (chat && wantCard === chat.id && talk?.chat.id === chat.id) { wantCard = ""; if (!(dockIt ? docked : log).focusCard()) box.focus(); }
 }
 
@@ -623,6 +628,7 @@ watchTerminals(() => { terminalsLoaded = true; draw(); });
 // Links to a chat on the old page.
 if (/^#chat\//.test(location.hash)) history.replaceState(null, "", location.hash.replace("#", "#/"));
 build();
+colorWindow();
 drawList();
 wide.addEventListener("change", () => { closeMenu(false); floating = false; });
 addEventListener("resize", draw);
@@ -672,12 +678,13 @@ addEventListener("keydown", (e) => {
     foldList(!listShown());
   }
 });
+keepPage();
 await loadTerminals();
 await tick();
 box.focus();
 loadModels(draw);
 loadPlaces();
-api("start").then(({ command }) => { startCommand = command; }).catch(() => {});
+api("start").then(({ command }) => { startCommand = command; save("command", command); }).catch(() => {});
 // While stationcrew can't be reached, that screen does the trying.
 setInterval(() => { if (down.shown()) return; tick(); if (!document.hidden) manage.tick(); }, 1500);
 setInterval(() => { for (const node of document.querySelectorAll("[data-since]")) setText(node, clock(node.dataset.since)); }, 1000);

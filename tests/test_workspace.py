@@ -30,6 +30,7 @@ from stationcrew import attachments  # noqa: E402
 from stationcrew import browser  # noqa: E402
 from stationcrew import chats  # noqa: E402
 from stationcrew import files  # noqa: E402
+from stationcrew import launch  # noqa: E402
 from stationcrew import mcps  # noqa: E402
 from stationcrew import paths  # noqa: E402
 from stationcrew import providers  # noqa: E402
@@ -546,6 +547,28 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.browser.cdp.send("Network.emulateNetworkConditions", {"offline": False, **offline}, self.tab.session)
         await self.until("!document.querySelector('.down')", 12)
         self.assertEqual(await self.js("[location.hash, document.activeElement === kept, kept.value, document.querySelector('#notice').hidden]"), ["#/chat/3", True, "Half a sentence", True])
+
+    async def test_it_opens_while_stationcrew_is_stopped(self) -> None:
+        """As an installed app does. The browser itself says whether it could be installed."""
+        await self.until("navigator.serviceWorker.controller && localStorage.getItem('stationcrew.command')", 15)
+        send = lambda method: self.browser.cdp.send(method, {}, self.tab.session)  # noqa: E731
+        manifest = await send("Page.getAppManifest")
+        self.assertEqual((manifest["errors"], json.loads(manifest["data"])["name"]), ([], "stationcrew"))
+        self.assertEqual((await send("Page.getInstallabilityErrors"))["installabilityErrors"], [])
+        # Only the page's own files are kept, never chats, files or the access link.
+        await self.js("caches.keys().then(async names => (await Promise.all(names.map(async n => (await (await caches.open(n)).keys()).map(r => r.url.replace(location.origin, ''))))).flat()).then(all => { window.kept = all; }); 0")
+        await self.until("window.kept")
+        kept = await self.js("window.kept")
+        self.assertIn("/", kept)
+        self.assertEqual([path for path in kept if path != "/" and not path.startswith("/static/app/")], [])
+        self.web.should_exit = True
+        end = time.monotonic() + 15
+        while self.web.started and self.web.servers and any(item.is_serving() for item in self.web.servers) and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        await send("Page.reload")
+        await self.until("document.querySelector('.down')?.open", 15)
+        self.assertEqual(await self.js("document.querySelector('.down code').innerText"), launch.command())
+        self.assertTrue(await self.js("document.fonts.check('16px Inter') && !!document.querySelector('.down .logo')"))
 
     async def test_unread_chats_are_counted(self) -> None:
         news = "[...document.querySelectorAll('.ch .news')].map(e => e.innerText)"

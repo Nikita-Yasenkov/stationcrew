@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -251,6 +252,23 @@ def api_error(exc: agents.AgentError) -> HTTPException:
 def index() -> FileResponse:
     policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     return FileResponse(STATIC / "app" / "index.html", headers={"Content-Security-Policy": policy, "Cache-Control": "no-cache"})
+
+
+# What the page needs to start. The editor and the viewers load later, and need stationcrew anyway.
+STARTS_WITH = {"lib/marked.js", "lib/dompurify.js", "lib/xterm.css"}
+
+
+def kept_files() -> list[str]:
+    folder = STATIC / "app"
+    names = sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file())
+    return ["/", *(f"/static/app/{name}" for name in names if name != "sw.js" and (not name.startswith("lib/") or name in STARTS_WITH))]
+
+
+@app.get("/sw.js")
+def service_worker() -> Response:
+    """Opens the page while the server is stopped. It is served here, because it can only cover its own folder."""
+    code = (STATIC / "app" / "sw.js").read_text(encoding="utf-8")
+    return Response(f"const VERSION = {json.dumps(VERSION)}, FILES = {json.dumps(kept_files())};\n{code}", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/workspace")

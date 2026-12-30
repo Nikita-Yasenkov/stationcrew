@@ -2,11 +2,13 @@
 import { t, el, api, setAttr } from "./util.js";
 import { choice, flipField } from "./form.js";
 import { toast } from "./toast.js";
+import { installField } from "./install.js";
 
 const still = (node) => () => ({ node, title: () => "", actions: () => [], dirty: () => false, back() {}, failed() {}, async load() {} });
 export function lookPage({ themes }) {
   const { now, options, pick } = themes();
   return still(el("div", { class: "form" }, el("div", { class: "f" }, el("b", { "aria-hidden": "true" }, t("set.theme")), choice(t("set.theme"), options, now, pick)),
+    installField(),
     el("div", { class: "f" }, el("b", {}, t("set.old")), el("p", { class: "mute" }, t("set.oldNote")), el("p", {}, el("a", { class: "link", href: "/old" }, t("set.oldOpen"))))))();
 }
 export function workPage() {
