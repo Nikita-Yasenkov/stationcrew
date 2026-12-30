@@ -30,6 +30,7 @@ from . import files
 from . import flow_book
 from . import launch
 from . import security
+from . import shifts
 from . import mcps
 from . import notices
 from . import once
@@ -44,6 +45,7 @@ from . import terminals
 from . import variables
 from . import views
 from . import voice
+from . import worker_book
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -78,7 +80,9 @@ async def lifespan(app: FastAPI):
     await outside.door.start(app)
     notices.notices.begin()
     awake.awake.begin()
+    shifts.rota.begin()  # after the work that was cut off is picked up
     yield
+    await asyncio.to_thread(shifts.rota.end)
     await asyncio.to_thread(awake.awake.end)
     await notices.notices.end()
     await outside.door.stop()
@@ -319,6 +323,7 @@ def earlier_pages() -> RedirectResponse:
 @app.exception_handler(variables.VariableError)
 @app.exception_handler(outside.OutsideError)
 @app.exception_handler(push.PushError)
+@app.exception_handler(worker_book.WorkerError)
 def user_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
@@ -540,7 +545,56 @@ class FlowBody(BaseModel):
 def post_flow(flow_id: str, what: Literal["rename", "copy", "undo", "remove", "restore"], body: FlowBody) -> dict:
     change = {"rename": flow_book.rename, "copy": flow_book.copied, "undo": flow_book.undo, "remove": flow_book.remove, "restore": flow_book.restore}[what]
     flow = agents.change_flows(change, flow_id, *({"rename": [body.name], "undo": [body.version]}.get(what) or []))
+    if not flow:
+        shifts.flow_is_gone(flow_id)
     return {**get_flows(), "id": flow["id"] if flow else None}
+
+
+@app.get("/api/workers")
+def get_workers() -> dict:
+    return shifts.overview()
+
+
+@app.get("/api/workers/{worker_id}")
+def get_worker(worker_id: str) -> dict:
+    return shifts.detail(worker_id)
+
+
+class WorkerBody(BaseModel):
+    worker: dict[str, Any]  # As in worker_book.check, which says what is wrong with it.
+    project: str | None = None
+    group: str = ""
+    fresh: bool = False  # Take the flow as it is now, not the copy that the worker has.
+
+
+@app.post("/api/workers")
+def post_worker(body: WorkerBody) -> dict:
+    return shifts.save(body.worker, body.project, body.group)
+
+
+@app.post("/api/workers/{worker_id}")
+def post_worker_change(worker_id: str, body: WorkerBody) -> dict:
+    return shifts.save(body.worker, body.project, body.group, worker_id, body.fresh)
+
+
+class WorkerStartBody(BaseModel):
+    draft: bool = False  # Try the change that waits, or a worker that was never on.
+
+
+@app.post("/api/workers/{worker_id}/start")
+def post_worker_start(worker_id: str, body: WorkerStartBody, request: Request) -> dict:
+    if body.draft and request.scope.get("outside"):
+        raise HTTPException(403, "A worker can only be tried on the computer that runs stationcrew.")
+    return {"chat": chats.get_chat(shifts.rota.start_now(worker_id, body.draft))}
+
+
+@app.post("/api/workers/{worker_id}/{what}")
+def post_worker_state(worker_id: str, what: Literal["on", "off", "drop", "remove", "restore"]) -> dict:
+    if what == "on":
+        shifts.change(worker_book.turn_on, worker_id, shifts.rota.now(), shifts.rota.zone)
+    else:
+        shifts.change({"off": worker_book.turn_off, "drop": worker_book.drop_draft, "remove": worker_book.remove, "restore": worker_book.restore}[what], worker_id)
+    return shifts.overview()
 
 
 @app.get("/api/start")

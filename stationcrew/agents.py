@@ -2725,7 +2725,7 @@ def pick_up_flow(loop: dict[str, Any], reply: str) -> bool:
 def begin_flow(loop_id: str, chat_id: str, orchestrator: str, parsed: dict[str, str]) -> None:
     """The master starts a flow because the user asked for it. It belongs to this request."""
     try:
-        plan = ready_flow(parsed["target"], chats.get_chat(chat_id).get("project"), {})
+        plan = ready_flow(flow_book.find(flows_book(), parsed["target"]), chats.get_chat(chat_id).get("project"), {})
     except AgentError as exc:
         try:
             dispatch_loop_message(orchestrator, f"RESULT from controller:\nThe flow was not started. {exc}\n\nChoose the next command: {commands.command_names(True)}.", loop_id)
@@ -2815,9 +2815,8 @@ def make_text(flow_id: str) -> str:
     )
 
 
-def ready_flow(flow_id: str, project: str | None, instead: dict[str, str]) -> dict[str, Any]:
+def ready_flow(flow: dict[str, Any] | None, project: str | None, instead: dict[str, str]) -> dict[str, Any]:
     """The flow with agents for all its steps. Those it brings along are added to the team when it is first used."""
-    flow = flow_book.find(flows_book(), flow_id)
     if not flow:
         raise AgentError("This flow no longer exists.")
     if flow.get("project") and not project:
@@ -3447,16 +3446,20 @@ def send_chat(
     flow: str = "",
     instead: dict[str, str] | None = None,
     make: str = "",
+    shift: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Send to a chat, or start a new one when chat_id is None.
 
     With flow, the message starts that flow, and can be empty if the flow asks for nothing. instead names other agents for those that are no longer on the team.
     With make, it says what a flow should do: "new", or the id of the one to change.
+    shift starts a scheduled worker's chat, see shifts.py. It brings its own copy of the flow, and a text that only the agents see.
 
     files are the paths the user tagged, parts of files, or attached files, see tags.check. With again, the message goes on with the last request, and so do its tags.
     """
     message = blank(message.strip())
     known = flow_book.find(flows_book(), flow or make) if flow or make else None
+    if shift and shift["flow"]:
+        flow, known = shift["flow"]["id"], shift["flow"]
     if (flow or (make and make != "new")) and not known:
         raise AgentError("This flow no longer exists.")
     if not message and (not flow or known.get("ask")):
@@ -3484,17 +3487,18 @@ def send_chat(
             chat = chats.get_chat(chat_id)
             if chat.get("project") and not Path(chat["project"]).is_dir():
                 raise AgentError(f"This chat's folder is missing: {chat['project']}. Put it back, or move the chat to another project.")
-            plan = ready_flow(flow, chat.get("project"), instead or {}) if flow else None
+            plan = ready_flow(known, chat.get("project"), instead or {}) if flow else None
         else:
             if not preset:
                 raise AgentError("There is no master agent. Add one with the role orchestrator.")
             if group:
                 project = main_folder(group)
-            folder = str(check_folder(project)) if project else default_folder()
-            plan = ready_flow(flow, folder, instead or {}) if flow else None
+            # A worker without a project has none. Where the user was last has nothing to do with it.
+            folder = str(check_folder(project)) if project else None if shift else default_folder()
+            plan = ready_flow(known, folder, instead or {}) if flow else None
             chosen = set_chat_models(None, models or {})
             tagged = check_tags(chat_folders({"project": folder, "group": group}), files)
-            chat = chats.create_chat(message or known["name"], folder, group)
+            chat = chats.create_chat(shift["title"], folder, group, worker=shift["worker"], slot=shift["slot"]) if shift else chats.create_chat(message or known["name"], folder, group)
             if chosen:
                 chats.update_chat(chat["id"], models=chosen)
         master = next((item["name"] for item in chat_members(chat["id"]).values() if is_orchestrator(item)), None)
@@ -3513,7 +3517,7 @@ def send_chat(
             before = open_flow(chat["id"]) if not flow and not make and (again or chat.get("last_kind") == "ask") else None
             event = chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged), **({"again": True} if again or before else {}), **({"flow": plan["name"]} if plan else {}), **({"makes": known["name"] if known else ""} if make else {}))
             if plan or before:
-                full, files = message + tags.text(tagged), tags.merge(earlier, tagged)
+                full, files = message + tags.text(tagged) + (f"\n\n{shift['text']}" if shift else ""), tags.merge(earlier, tagged)
                 loop_id = start_loop(master, full, new_run(), files, before or flows.begin(plan, event["n"], full))
                 if before and not again:
                     try:
@@ -3524,7 +3528,7 @@ def send_chat(
                     go_step(loop_id, before.get("held") or {"go": "again"} if before else {"go": "begin"})
                 return chats.get_chat(chat["id"])
         halted = None if make else open_flow(chat["id"])
-        added = make_text(make) if make else flows.paused_text(halted) if halted else ""
+        added = shift["text"] if shift else make_text(make) if make else flows.paused_text(halted) if halted else ""
         try:
             send_message(master, message + tags.text(tagged) + (f"\n\n{added}" if added else ""), source="master", files=tags.merge(earlier, tagged))
         except AgentError as exc:
@@ -3574,7 +3578,7 @@ def default_folder() -> str | None:
     if group := find_project(cfg, cfg.get("new_chat_group")):
         return group["folders"][0]["path"]
     recent = sorted(chats.list_chats(), key=lambda chat: int(chat["id"]), reverse=True)
-    used = [chat.get("project") for chat in recent if not chat.get("imported")]
+    used = [chat.get("project") for chat in recent if not chat.get("imported") and not chat.get("worker")]
     for path in [cfg.get("new_chat_folder"), cfg.get("project"), *used]:
         if path and Path(path).is_dir():
             return path

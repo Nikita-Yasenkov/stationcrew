@@ -1,0 +1,353 @@
+"""The rota: starts the shifts of the scheduled workers in worker_book.py, and keeps what became of them.
+
+A shift is a chat. Such a chat says in "worker" and "slot" whose shift it is, and that is the proof that it started: it is
+looked up before a start, so a crash in between can't start a shift twice, and none is noted that never began.
+
+state/shifts.json has for each worker: settled, see worker_book.due, and its last shifts, the oldest first. Each has a slot, at
+(when it was due), a state, and why: for skipped ones a word from worker_book.due or "busy", for failed ones a text. over
+means that the next shift can start. It stays like that, also when the user goes on in the chat of an old shift.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import os
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import IO, Any
+
+from . import agents, chats, flow_book, team, worker_book
+from .views import write_json
+
+log = logging.getLogger(__name__)
+LOOK_SECONDS = 20
+KEPT = 200  # shifts of each worker. worker_book.due needs those of the last days.
+BAD = 3  # failed shifts in a row, until the worker is switched off
+ARCHIVE = timedelta(days=30)
+DAY = 86400
+GOING = {"works", "waits"}
+ENDED = {"finished": "done", "stopped": "stopped", "interrupted": "cut"}  # why a request ended, see agents.stop_loop
+# Re-entrant. It is taken before the locks in agents.py, never after them.
+LOCK = threading.RLock()
+
+
+def _path() -> Path:
+    return team.STATE_DIR / "shifts.json"
+
+
+def _load() -> dict[str, dict[str, Any]]:
+    try:
+        found = json.loads(_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}  # Without it, workers go on from the moment they were switched on. Their chats still prove what has started.
+    return found if isinstance(found, dict) else {}
+
+
+def book() -> dict[str, Any]:
+    return agents.load_config().get("workers") or {}
+
+
+def change(work: Any, *args: Any, **more: Any) -> Any:
+    """Change the book of workers with one of the functions in worker_book.py."""
+    with agents.CONFIG_LOCK:
+        cfg = agents.load_config()
+        out = work(cfg.setdefault("workers", {}), *args, **more)
+        agents.save_config(cfg)
+    return out
+
+
+# --- what became of a shift ---------------------------------------------------------
+
+
+def outcome(chat: dict[str, Any], loop: dict[str, Any] | None) -> str:
+    """What a shift's chat is at now. chat: as in agents.list_chats. loop: the last request in it."""
+    state = _at(chat, loop)
+    return "stopped" if state == "waits" and chat.get("archived") else state  # Who puts a question away won't answer it.
+
+
+def _at(chat: dict[str, Any], loop: dict[str, Any] | None) -> str:
+    if not loop:
+        return "failed"  # it never got to work
+    if loop.get("active"):
+        held = [job["state"] for job in chat.get("jobs") or []]
+        if chat.get("working") or not held:
+            return "works"
+        if {"asking", "sign"} & set(held):
+            return "waits"
+        return "failed" if "failed" in held else "cut" if any(job.get("restarted") for job in chat["jobs"]) else "stopped"
+    if loop["status"] in {"done", "ask"}:
+        return "done" if loop["status"] == "done" else "waits"
+    return ENDED.get(chat.get("last_outcome") or "", "failed") if chat.get("last_kind") == "stopped" else "failed"
+
+
+def _refresh(state: dict[str, dict[str, Any]]) -> None:
+    """Look again at every shift that isn't done."""
+    open_ones = [shift for one in state.values() for shift in one["shifts"] if shift.get("chat") and shift["state"] != "done"]
+    if not open_ones:
+        return
+    with agents.CHAT_LOCK:  # so that no message is on its way just now
+        found = {chat["id"]: chat for chat in agents.list_chats()}
+        loops = {loop["chat"]: loop for loop in agents.read_loops() if loop.get("chat")}
+    for shift in open_ones:
+        if chat := found.get(shift["chat"]):
+            shift["state"] = outcome(chat, loops.get(shift["chat"]))
+            if shift["state"] == "failed":
+                shift["why"] = shift["why"] or (chat["last_text"] if chat.get("last_kind") == "stopped" else "")
+        else:
+            shift.update(chat="", state="stopped" if shift["state"] in GOING else shift["state"])  # the user deleted it
+        shift["over"] = shift["over"] or shift["state"] not in GOING
+
+
+def _failing(one: dict[str, Any], since: float) -> int:
+    """How many of the last shifts failed in a row. Those the user started, stopped or that a restart cut off don't count."""
+    count = 0
+    for shift in reversed(one["shifts"]):
+        if shift["at"] < since or shift["state"] == "done":
+            break
+        count += shift["state"] == "failed" and not shift.get("hand")
+    return count
+
+
+# --- the rota -----------------------------------------------------------------------
+
+
+class Rota:
+    def __init__(self) -> None:
+        self.now, self.zone = time.time, None  # tests have a clock of their own
+        self.looked = 0.0  # when it last looked, for the user to see that it does
+        self.lock: IO[bytes] | None = None
+        self.ended, self.wake = False, threading.Event()
+        self.thread: threading.Thread | None = None
+
+    # Two stationcrews can use the same home, with different ports. Only the one that holds this lock starts shifts. The
+    # system takes it back when the program ends, however it ends.
+
+    def hold(self) -> bool:
+        if self.lock:
+            return True
+        path = team.STATE_DIR / "shifts.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        file = path.open("ab")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            file.close()
+            return False
+        self.lock = file
+        return True
+
+    def release(self) -> None:
+        if self.lock:
+            self.lock.close()
+            self.lock = None
+
+    def round(self) -> None:
+        """Start what is due, and note what isn't started."""
+        with LOCK:
+            if not self.hold():
+                return
+            worker_book.fresh_zone()
+            now, state = self.now(), _load()
+            before = copy.deepcopy(state)
+            _refresh(state)
+            for worker_id in [worker["id"] for worker in worker_book.all_workers(book())]:
+                # Read again, because to start the one before can take a while, and the user may have switched this one off.
+                worker = worker_book.find(book(), worker_id)
+                try:
+                    if worker and worker["on"]:
+                        self._look(worker, state, now)
+                except worker_book.WorkerError:
+                    pass  # It was deleted this very moment.
+                except Exception:
+                    log.exception("Looking after the worker %s failed. It is tried again.", worker_id)
+            if state != before:
+                write_json(_path(), state)
+            if state:
+                self._archive(now)
+            self.looked = now
+
+    def _look(self, worker: dict[str, Any], state: dict[str, dict[str, Any]], now: float) -> None:
+        since = worker["since"]
+        if since > now + DAY:  # The clock was wrong when it was switched on.
+            since = change(worker_book.begin_again, worker["id"], now)["since"]
+        one = state.setdefault(worker["id"], {"settled": since, "shifts": []})
+        if one["settled"] > now + DAY:
+            one["settled"] = now
+        if _failing(one, since) >= BAD:
+            change(worker_book.turn_off, worker["id"], "failed")
+            return
+        for slot in worker_book.due(worker["live"], since, one["settled"], now, {shift["slot"] for shift in one["shifts"]}, self.zone):
+            why = slot.skip or ("busy" if any(not shift["over"] for shift in one["shifts"]) else "")
+            if why:
+                self._note(one, slot.name, slot.at, "skipped", why=why)
+            else:
+                self._start(worker["id"], worker["live"], one, slot.name, slot.at)
+            one["settled"] = max(one["settled"], slot.at)
+        if not worker_book.coming(worker["live"], now, zone=self.zone):
+            change(worker_book.turn_off, worker["id"], "over")
+
+    def _note(self, one: dict[str, Any], slot: str, at: float, state: str, **more: Any) -> dict[str, Any]:
+        shift = {"slot": slot, "at": at, "state": state, "over": state not in GOING, "why": "", "chat": "", **more}
+        one["shifts"] = [*one["shifts"], shift][-KEPT:]
+        return shift
+
+    def _start(self, worker_id: str, form: dict[str, Any], one: dict[str, Any], slot: str, at: float, **more: Any) -> dict[str, Any]:
+        def chat_of() -> str:
+            return next((chat["id"] for chat in chats.list_chats() if (chat.get("worker"), chat.get("slot")) == (worker_id, slot)), "")
+
+        failed, chat = "", chat_of()
+        if not chat:
+            several = len(form["times"]) > 1 or more.get("hand")
+            shift = {
+                "worker": worker_id, "slot": slot, "flow": copy.deepcopy(form["flow"]), "text": _text(form["name"], one, slot, bool(more.get("hand"))),
+                "title": f"{form['name']} · {(worker_book.slot_text if several else worker_book.day_text)(slot)}",
+            }
+            try:
+                agents.send_chat(None, form["task"], form["project"], group=form["group"], shift=shift)
+            except Exception as exc:  # Whatever it is, the other workers still have their shifts, and this one isn't tried again at every look.
+                if not isinstance(exc, (agents.AgentError, chats.ChatError)):
+                    log.exception("A shift of %s could not start.", worker_id)
+                failed = str(exc) or type(exc).__name__
+            chat = chat_of()
+        return self._note(one, slot, at, "works" if chat else "failed", why=failed, chat=chat, **more)
+
+    def _archive(self, now: float) -> None:
+        """Shifts that ended long ago leave the chat list. Nothing is deleted."""
+        limit = datetime.fromtimestamp(now, timezone.utc) - ARCHIVE
+        old = {chat["id"] for chat in chats.list_chats() if chat.get("worker") and not chat.get("archived") and datetime.fromisoformat(chat["updated"]) < limit}
+        if not old:
+            return
+        loops = {loop["chat"]: loop for loop in agents.read_loops() if loop.get("chat")}
+        for chat in agents.list_chats():
+            if chat["id"] in old and outcome(chat, loops.get(chat["id"])) not in GOING:
+                chats.update_chat(chat["id"], archived=True)
+
+    def start_now(self, worker_id: str, draft: bool = False) -> str:
+        """The user starts a shift. draft: with the change that waits, or to try a worker that was never on. Returns the chat."""
+        with LOCK:
+            if not self.hold():
+                raise worker_book.WorkerError("Another stationcrew on this computer looks after the workers. Start the shift there.")
+            worker, state = worker_book.find(book(), worker_id), _load()
+            if not worker:
+                raise worker_book.WorkerError("This worker no longer exists.")
+            form = worker["draft"] or worker["live"] if draft else worker["live"]
+            if not form:
+                raise worker_book.WorkerError("This worker was never switched on.")
+            _refresh(state)
+            now = self.now()
+            one = state.setdefault(worker_id, {"settled": now, "shifts": []})
+            if any(not shift["over"] for shift in one["shifts"]):
+                raise worker_book.WorkerError("Its last shift is still going on, or waits for you.")
+            # The seconds keep it apart from the slots of the schedule.
+            shift = self._start(worker_id, form, one, f"{datetime.fromtimestamp(now, self.zone):%Y-%m-%d %H:%M:%S}", now, hand=True)
+            write_json(_path(), state)
+        if not shift["chat"]:
+            raise worker_book.WorkerError(shift["why"])
+        return shift["chat"]
+
+    # --- as a thread ---
+
+    def _run(self) -> None:
+        while not self.ended:
+            try:
+                self.round()
+            except Exception:
+                log.exception("Looking after the workers failed. It is tried again.")
+            self.wake.wait(LOOK_SECONDS)
+            self.wake.clear()
+
+    def begin(self) -> None:
+        self.ended = False
+        self.thread = threading.Thread(target=self._run, name="rota", daemon=True)
+        self.thread.start()
+
+    def end(self) -> None:
+        self.ended = True
+        self.wake.set()
+        if self.thread:
+            self.thread.join(20)
+            self.thread = None
+        self.release()
+
+
+rota = Rota()
+
+
+def _text(name: str, one: dict[str, Any], slot: str, by_hand: bool) -> str:
+    """What the agents are told besides their task. The chat doesn't show it."""
+    how = "The user started it by hand." if by_hand else "It started by itself, and nobody is watching. Ask only if you can't go on without an answer, because no further shift starts until it is given."
+    ends = {"done": "done", "failed": "failed", "stopped": "stopped by the user", "cut": "cut off by a restart"}
+    last = next((shift for shift in reversed(one["shifts"]) if shift["state"] in ends), None)
+    before = f"The last shift was that of {last['slot'][:16]}, and it ended like this: {ends[last['state']]}." if last else "It is the first shift."
+    return f"stationcrew adds: this is the shift of {slot[:16]} of the scheduled worker \"{name}\". {how} {before}"
+
+
+# --- for the page -------------------------------------------------------------------
+
+
+def _summary(worker: dict[str, Any], one: dict[str, Any], now: float, zone: Any) -> dict[str, Any]:
+    form = worker["live"] or worker["draft"]
+    coming = worker_book.coming(form, now, zone=zone)
+    return {
+        **{key: worker[key] for key in ("id", "on", "off")}, "changed": bool(worker["live"] and worker["draft"]),
+        "name": form["name"], "flow": form["flow"] and form["flow"]["name"], "project": form["project"], "group": form["group"],
+        "schedule": worker_book.schedule_text(form), "next": [worker_book.slot_text(slot.name) for slot in coming],
+        "last": one["shifts"][-1] if one["shifts"] else None, "waits": any(shift["state"] == "waits" for shift in one["shifts"]),
+    }
+
+
+def overview() -> dict[str, Any]:
+    with LOCK:
+        kept, state = book(), _load()
+        _refresh(state)
+    now = rota.now()
+    return {
+        "workers": [_summary(worker, state.get(worker["id"]) or {"shifts": []}, now, rota.zone) for worker in worker_book.all_workers(kept)],
+        "removed": worker_book.removed(kept),
+        "rota": {"here": bool(rota.lock), "looked": rota.looked},
+    }
+
+
+def detail(worker_id: str) -> dict[str, Any]:
+    with LOCK:
+        kept, state = book(), _load()
+        _refresh(state)
+    worker = worker_book.find(kept, worker_id)
+    if not worker:
+        raise worker_book.WorkerError("This worker no longer exists.")
+    one, flow = state.get(worker_id) or {"shifts": []}, ((worker["live"] or worker["draft"])["flow"] or {})
+    newest = flow_book.find(agents.flows_book(), flow["id"]) if flow else None
+    return {
+        **_summary(worker, one, rota.now(), rota.zone), "live": worker["live"], "draft": worker["draft"], "shifts": one["shifts"][::-1],
+        "newer": bool(newest and newest["version"] != flow["version"]),  # its flow was changed since
+    }
+
+
+def save(data: Any, project: str | None, group: str, worker_id: str = "", fresh: bool = False) -> dict[str, Any]:
+    """What the user wrote on the page. fresh: take the flow as it is now, not the worker's copy of it."""
+    if group:
+        project = agents.main_folder(group)
+    folder, now = str(agents.check_folder(project)) if project else None, rota.now()
+    old = worker_book.find(book(), worker_id) if worker_id else None
+    kept = None if fresh or not old else (old["live"] or old["draft"])["flow"]
+    form = worker_book.check(data, now, agents.flows_book(), folder, group, kept, rota.zone)
+    return detail(change(worker_book.save, form, worker_id, by_user=True, now=now)["id"])
+
+
+def flow_is_gone(flow_id: str) -> None:
+    """The user deleted a flow, so the workers that use it stop."""
+    for worker in worker_book.all_workers(book()):
+        if worker["on"] and (worker["live"]["flow"] or {}).get("id") == flow_id:
+            change(worker_book.turn_off, worker["id"], "flow")

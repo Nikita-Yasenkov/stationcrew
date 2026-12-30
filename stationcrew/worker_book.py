@@ -3,8 +3,9 @@
 A worker has a job, which is a flow or a task in words, and a schedule: weekdays with times, or one date. check() turns
 what an agent or the page wrote into the form that is kept, or says in plain words what is wrong. write() is the way back.
 
-The book is part of the settings: {id: {on, live, draft, removed}}. live is what the user switched on, with a copy of the
-flow as it was then. draft is a change that waits for the user. Only what is live ever runs by itself.
+The book is part of the settings: {id: {on, since, off, live, draft, removed}}. live is what the user switched on, with a
+copy of the flow as it was then, and since is when. draft is a change that waits for the user. Only what is live ever runs by
+itself. off says why stationcrew switched it off: "failed", "over", or "flow", which was deleted.
 
 A time of a worker is called a slot. Its name is the date and time on the user's clock, such as "2026-12-30 08:00", and
 makes it unique. This module has no clock: now is always given, in seconds since 1970. zone is only for tests; without
@@ -29,6 +30,7 @@ MONTHS = ("January", "February", "March", "April", "May", "June", "July", "Augus
 WORKER_KEYS = ("id", "name", "flow", "task", "days", "times", "date", "tell")
 TELL = ("always", "news")  # news: the user hears of a shift only if it found something, or needs them
 TIME_RE = re.compile(r"([01]?[0-9]|2[0-3]):([0-5][0-9])")
+MOST = 24  # times a day. shifts.py keeps 200 shifts, and that has to be enough for APART.
 DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 APART = 26 * 3600  # seconds between the clocks of two time zones, at most
 FARTHEST = 3660  # days. Much later dates are typing errors, and Windows can't convert all of them.
@@ -150,6 +152,8 @@ def _times(data: dict[str, Any], it: flow_book.Check) -> list[str]:
     given = it.words(data, "times", "The worker")
     if odd := [one for one in given if not TIME_RE.fullmatch(one)]:
         it.wrong.append(f"The worker: \"{odd[0]}\" is no time. Write it with 24 hours, such as 08:00 or 17:30.")
+    if len(given) > MOST:
+        it.wrong.append(f"The worker: it can work {MOST} times a day at most.")
     return sorted({one.zfill(5) for one in given if TIME_RE.fullmatch(one)})
 
 
@@ -224,7 +228,7 @@ def write(worker: dict[str, Any]) -> dict[str, Any]:
 
 
 def _view(worker_id: str, one: dict[str, Any]) -> dict[str, Any]:
-    return {"id": worker_id, "on": one["on"], "live": copy.deepcopy(one["live"]), "draft": copy.deepcopy(one["draft"])}
+    return {"id": worker_id, **{key: copy.deepcopy(one[key]) for key in ("on", "since", "off", "live", "draft")}}
 
 
 def _name(one: dict[str, Any]) -> str:
@@ -259,18 +263,19 @@ def _free(book: dict[str, Any], names: set[str], but: str) -> None:
                 raise WorkerError(f"There already is a worker called \"{form['name']}\". Choose another name, or change that one.")
 
 
-def save(book: dict[str, Any], worker: dict[str, Any], worker_id: str = "", by_user: bool = False) -> dict[str, Any]:
+def save(book: dict[str, Any], worker: dict[str, Any], worker_id: str = "", by_user: bool = False, now: float = 0.0) -> dict[str, Any]:
     """Add a checked worker, or change the one with this id.
 
-    A new one is off. A change to one that is on waits as its draft, unless the user made it on the page: that is their press.
+    A new one is off. A change to one that is on waits as its draft, unless the user made it on the page: that is their press,
+    and it counts from now on.
     """
     if worker_id:
         one = _must(book, worker_id)
     _free(book, {worker["name"]}, worker_id)
     if not worker_id:
         worker_id = flow_book.slug(worker["name"], set(book))
-        one = book[worker_id] = {"on": False, "live": None, "draft": None}
-    one.update({"live": copy.deepcopy(worker), "draft": None} if by_user and one["on"] else {"draft": copy.deepcopy(worker)})
+        one = book[worker_id] = {"on": False, "since": 0.0, "off": "", "live": None, "draft": None}
+    one.update({"live": copy.deepcopy(worker), "draft": None, "since": now} if by_user and one["on"] else {"draft": copy.deepcopy(worker)})
     return _view(worker_id, one)
 
 
@@ -280,13 +285,21 @@ def turn_on(book: dict[str, Any], worker_id: str, now: float, zone: tzinfo | Non
     worker = one["draft"] or one["live"]
     if not coming(worker, now, zone=zone):
         raise WorkerError("The time of this worker is over. Choose another one first.")
-    one.update(on=True, live=worker, draft=None)
+    one.update(on=True, since=now, off="", live=worker, draft=None)
     return _view(worker_id, one)
 
 
-def turn_off(book: dict[str, Any], worker_id: str) -> dict[str, Any]:
+def begin_again(book: dict[str, Any], worker_id: str, now: float) -> dict[str, Any]:
+    """Slots count from now on. For a worker that was switched on while the computer's clock was wrong."""
     one = _must(book, worker_id)
-    one["on"] = False
+    one["since"] = now
+    return _view(worker_id, one)
+
+
+def turn_off(book: dict[str, Any], worker_id: str, why: str = "") -> dict[str, Any]:
+    """why: if it wasn't the user."""
+    one = _must(book, worker_id)
+    one.update(on=False, off=why)
     return _view(worker_id, one)
 
 

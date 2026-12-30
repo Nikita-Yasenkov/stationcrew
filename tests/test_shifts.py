@@ -1,0 +1,841 @@
+"""Scheduled workers: a shift starts by itself when it is due, never twice, never on another day, and none is lost without a trace."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from stationcrew import agents, chats, flow_book, security, server, shifts, worker_book  # noqa: E402
+import test_flows  # noqa: E402
+from test_flows import MAIL  # noqa: E402
+from test_worker_book import BERLIN, CHICAGO, UTC, at  # noqa: E402
+
+STEPS = int(os.environ.get("SHIFT_STEPS") or 120)
+SEED = int(os.environ.get("SHIFT_SEED") or 3)
+DAILY = {"name": "Mail", "task": "Sort today's mail.", "days": list(worker_book.DAYS), "times": ["08:00"]}
+
+
+class Crash(BaseException):
+    """The program ends here. No except in the code catches it."""
+
+
+class ShiftCase(unittest.TestCase):
+    _start_agent = test_flows.FlowTests._start_agent
+    wait_turns = test_flows.FlowTests.wait_turns
+    _run_turn = test_flows.FlowTests._run_turn
+    end = test_flows.FlowTests.end
+    settle = test_flows.FlowTests.settle
+    turn = test_flows.FlowTests.turn
+    last = test_flows.FlowTests.last
+    say = test_flows.FlowTests.say
+    next_sign = staticmethod(lambda name: "")
+
+    def setUp(self) -> None:
+        test_flows.FlowTests.setUp(self)
+        self.clock, self.zone = at("2026-12-30 07:00"), UTC  # a Wednesday
+        self.rota = shifts.rota
+        self.restart()
+        patch = mock.patch.object(shifts, "rota", self.rota)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def tearDown(self) -> None:
+        self.settle()
+        self.rota.release()  # Windows deletes no file that is locked
+        test_flows.FlowTests.tearDown(self)
+
+    def restart(self) -> None:
+        """What a new stationcrew does with what the last one left."""
+        if self.rota is not shifts.rota or self.rota.lock:
+            self.rota.release()
+        self.rota = shifts.Rota()
+        self.rota.now, self.rota.zone = lambda: self.clock, self.zone
+        shifts.rota = self.rota
+        agents.resume_loop()
+
+    def make(self, on: bool = True, project: str | None = None, group: str = "", **data) -> str:
+        made = shifts.save({key: value for key, value in {**DAILY, **data}.items() if value}, project, group)["id"]
+        if on:
+            self.press(made)
+        return made
+
+    def press(self, worker: str) -> None:
+        shifts.change(worker_book.turn_on, worker, self.clock, self.zone)
+
+    def go(self, when: str | float, rounds: int = 1) -> None:
+        """Set the clock, and let the rota look."""
+        self.clock = when if isinstance(when, float) else at(when, self.zone)
+        for _ in range(rounds):
+            self.rota.round()
+            self.settle()
+
+    def past(self, worker: str = "mail", skipped: bool = True) -> list[tuple[str, str, str]]:
+        return [(one["slot"], one["state"], one["why"]) for one in reversed(shifts.detail(worker)["shifts"]) if skipped or one["state"] != "skipped"]
+
+    def chats_of(self, worker: str = "mail") -> list[dict]:
+        return sorted((chat for chat in chats.list_chats() if chat.get("worker") == worker), key=lambda chat: int(chat["id"]))
+
+
+class StartTests(ShiftCase):
+    def test_a_task_starts_when_it_is_due(self) -> None:
+        self.make()
+        self.go("2026-12-30 07:59")
+        self.assertEqual(self.chats_of(), [])
+        self.go("2026-12-30 08:00", rounds=3)
+        chat = self.chats_of()
+        self.assertEqual([(one["title"], one["worker"], one["slot"], one["project"]) for one in chat], [("Mail · Wed 30 Dec", "mail", "2026-12-30 08:00", None)])
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("master"))
+        for part in ("Sort today's mail.", "shift of 2026-12-30 08:00", "scheduled worker \"Mail\"", "nobody is watching", "It is the first shift."):
+            self.assertIn(part, prompt)
+        self.assertEqual([event["text"] for event in chats.read_events(chat[0]["id"]) if event["kind"] == "user"], ["Sort today's mail."])
+        self.assertEqual(self.past(), [("2026-12-30 08:00", "works", "")])
+        self.say("master", "DONE: Sorted.")
+        self.assertEqual(self.past(), [("2026-12-30 08:00", "done", "")])
+        self.go("2026-12-31 08:00")
+        self.assertIn("The last shift was that of 2026-12-30 08:00, and it ended like this: done.", self.last()[1])
+
+    def test_a_flow_starts_when_it_is_due(self) -> None:
+        agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
+        self.make(name="Morning mail", task="", flow="answer-mail", times=["08:00", "17:30"])
+        self.go("2026-12-30 08:00")
+        chat = self.chats_of("morning-mail")[0]
+        self.assertEqual(chat["title"], "Morning mail · Wed 30 Dec, 8:00")
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("clerk"))
+        self.assertIn("Find today's mail.", prompt)
+        self.assertIn("scheduled worker \"Morning mail\"", prompt)
+        self.assertNotIn("scheduled worker", json.dumps(chats.read_events(chat["id"])))
+        self.assertEqual(self.past("morning-mail"), [("2026-12-30 08:00", "works", "")])
+        self.say("clerk", "Here.\nITEM: One")
+        self.say("clerk", "STATUS: later")
+        self.assertEqual(self.past("morning-mail")[0][1], "works")
+        self.say("clerk", "Nothing to send.")
+        self.assertEqual(self.past("morning-mail")[0][1], "waits")  # for the user's OK
+
+    def test_a_worker_with_a_project_works_there(self) -> None:
+        self.make(project=str(self.project))
+        self.go("2026-12-30 08:00")
+        self.assertEqual(self.chats_of()[0]["project"], str(self.project))
+
+    def test_where_a_worker_was_does_not_matter_for_the_next_chat(self) -> None:
+        other = self.root / "other"
+        other.mkdir()
+        cfg = agents.load_config()
+        cfg.pop("project")
+        agents.save_config(cfg)
+        chats.create_chat("mine", str(self.project))
+        self.make(project=str(other))
+        self.go("2026-12-30 08:00")
+        self.assertEqual(agents.default_folder(), str(self.project))
+
+    def test_a_long_task(self) -> None:
+        task = "Look at everything. " * 900
+        self.make(task=task)
+        self.go("2026-12-30 08:00")
+        self.assertIn(task.strip(), self.last()[1])
+
+    def test_only_what_is_due(self) -> None:
+        self.clock = at("2026-12-30 09:00")
+        self.make(times=["08:00", "12:00"])
+        self.make(on=False, name="Off", times=["12:00"])
+        self.go("2026-12-30 11:59")
+        self.assertEqual(self.past(), [])  # it was switched on after 8
+        self.go("2026-12-30 12:01")
+        self.assertEqual(self.past(), [("2026-12-30 12:00", "works", "")])
+        self.assertEqual(self.chats_of("off"), [])
+
+    def test_shifts_that_were_missed(self) -> None:
+        self.make(times=["08:00", "12:00", "23:50"])
+        self.go("2027-01-01 13:00")
+        day = [(f"2026-12-{day} {hour}", "skipped", "day") for day in (30, 31) for hour in ("08:00", "12:00", "23:50")]
+        self.assertEqual(self.past(), [*day, ("2027-01-01 08:00", "skipped", "later"), ("2027-01-01 12:00", "works", "")])
+        self.assertEqual(len(self.chats_of()), 1)
+
+    def test_one_date(self) -> None:
+        self.make(days=[], date="2027-01-02", times=["02:00", "03:00"])
+        self.go("2027-01-01 02:00")
+        self.assertEqual(self.past(), [])
+        self.go("2027-01-02 02:00")
+        self.say("master", "DONE: x")
+        self.assertTrue(shifts.detail("mail")["on"])
+        self.go("2027-01-02 03:00")
+        one = shifts.detail("mail")
+        self.assertEqual((one["on"], one["off"], one["next"], len(one["shifts"])), (False, "over", [], 2))
+
+    def test_one_date_that_was_missed(self) -> None:
+        self.make(days=[], date="2027-01-02", times=["02:00"])
+        self.go("2027-01-03 02:00")
+        self.assertEqual(self.past(), [("2027-01-02 02:00", "skipped", "day")])
+        self.assertEqual(shifts.detail("mail")["off"], "over")
+
+    def test_two_workers_at_the_same_minute(self) -> None:
+        self.make()
+        self.make(name="Tests")
+        self.go("2026-12-30 08:00")
+        self.assertEqual([len(self.chats_of(one)) for one in ("mail", "tests")], [1, 1])
+
+
+class GoingOnTests(ShiftCase):
+    """No second shift while the last one works or waits."""
+
+    def day(self, number: int) -> tuple[str, str]:
+        """The next day. Returns what became of the shift before, and what of this one."""
+        self.go(f"2027-01-{number:02} 08:00")
+        before, now = self.past()[-2:]
+        return before[1], f"{now[1]} {now[2]}".strip()
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.make()
+        self.go("2027-01-01 08:00")
+
+    def test_while_it_works(self) -> None:
+        self.assertEqual(self.day(2), ("works", "skipped busy"))
+        self.say("master", "DONE: x")
+        self.assertEqual(self.past()[-2][1], "done")
+        self.assertEqual(self.day(3), ("skipped", "works"))
+
+    def test_what_is_done_stays_done(self) -> None:
+        self.say("master", "DONE: x")
+        self.go("2027-01-01 08:01")
+        agents.send_chat(self.chats_of()[0]["id"], "And what about yesterday?")  # That is between the user and the agents.
+        self.assertEqual(self.past()[-1][1], "done")
+        self.assertEqual(self.day(2), ("done", "works"))
+
+    def test_while_it_asks(self) -> None:
+        self.say("master", "ASK: Which?\nOPTION: A")
+        self.assertTrue(shifts.detail("mail")["waits"])
+        self.assertEqual(self.day(2), ("waits", "skipped busy"))
+        agents.send_chat(self.chats_of()[0]["id"], "A")
+        self.assertEqual(self.day(3), ("skipped", "skipped busy"))
+        self.say("master", "DONE: x")
+        self.assertEqual(self.day(4), ("skipped", "works"))
+
+    def test_while_an_agent_asks(self) -> None:
+        self.say("master", "HANDOFF researcher\nTASK: Look")
+        self.say("researcher", "ASK: Which?\nOPTION: A")
+        self.assertEqual(self.day(2), ("waits", "skipped busy"))
+
+    def test_while_a_provider_is_signed_out(self) -> None:
+        self.say("master", "HANDOFF researcher\nTASK: Look")
+        self.next_sign = lambda name: "claude"
+        self.say("researcher", "", failed=True)
+        self.assertEqual(self.day(2), ("waits", "skipped busy"))
+
+    def test_after_a_failure(self) -> None:
+        self.say("master", "", failed=True)
+        self.assertEqual(self.past()[-1][1], "failed")
+        self.assertTrue(self.past()[-1][2])  # and why
+        self.assertEqual(self.day(2), ("failed", "works"))
+
+    def test_after_a_step_of_a_flow_failed(self) -> None:
+        self.say("master", "DONE: x")
+        agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
+        shifts.save({**DAILY, "task": "", "flow": "answer-mail"}, None, "", "mail")
+        self.go("2027-01-02 08:00")
+        self.say("clerk", "", failed=True)
+        self.assertEqual(self.day(3), ("failed", "works"))
+        # The user can still go on with the old one. The schedule doesn't wait for that.
+        agents.resume_job(self.chats_of()[1]["id"], "clerk")
+        self.assertEqual([one[1] for one in self.past()][-2:], ["works", "works"])
+        agents.stop_chat(self.chats_of()[2]["id"])
+        self.assertEqual(self.day(4), ("stopped", "works"))
+
+    def test_after_a_stop(self) -> None:
+        agents.stop_chat(self.chats_of()[0]["id"])
+        self.assertEqual(self.day(2), ("stopped", "works"))
+
+    def test_after_a_stopped_agent(self) -> None:
+        self.say("master", "HANDOFF researcher\nTASK: Look")
+        agents.stop_job(self.chats_of()[0]["id"], "researcher")
+        self.assertEqual(self.day(2), ("stopped", "works"))
+
+    def test_after_a_restart(self) -> None:
+        self.restart()
+        self.assertEqual(self.day(2), ("cut", "works"))
+        self.say("master", "HANDOFF researcher\nTASK: Look")
+        self.restart()
+        self.assertEqual(self.day(3), ("cut", "works"))
+
+    def test_after_its_chat_is_deleted(self) -> None:
+        agents.delete_chat(self.chats_of()[0]["id"])
+        self.assertEqual(self.day(2), ("stopped", "works"))
+        self.say("master", "DONE: x")
+        self.go("2027-01-02 08:01")
+        agents.delete_chat(self.chats_of()[0]["id"])
+        self.assertEqual(self.day(3), ("done", "works"))  # what is done stays done
+
+    def test_after_a_question_was_put_away(self) -> None:
+        self.say("master", "ASK: Which?\nOPTION: A")
+        chats.update_chat(self.chats_of()[0]["id"], archived=True)
+        self.assertEqual(self.day(2), ("stopped", "works"))
+
+    def test_the_archive_does_not_change_what_happened(self) -> None:
+        self.say("master", "", failed=True)
+        chats.update_chat(self.chats_of()[0]["id"], archived=True)
+        self.assertEqual(self.past()[-1][1], "failed")
+
+
+class FailureTests(ShiftCase):
+    def shift(self, number: int, reply: str | None) -> None:
+        self.go(f"2027-01-{number:02} 08:00", rounds=2)
+        if shifts.detail("mail")["on"]:
+            self.say("master", reply or "", failed=reply is None)
+
+    def test_three_in_a_row_switch_it_off(self) -> None:
+        self.make()
+        for number in (1, 2, 3):
+            self.shift(number, None)
+        self.go("2027-01-03 08:01")
+        one = shifts.detail("mail")
+        self.assertEqual((one["on"], one["off"]), (False, "failed"))
+        self.go("2027-01-04 08:00")
+        self.assertEqual(len(self.chats_of()), 3)
+        self.clock = at("2027-01-04 09:00")
+        self.press("mail")  # From here on it counts anew.
+        self.assertEqual(shifts.detail("mail")["off"], "")
+        self.shift(5, None)
+        self.go("2027-01-05 08:01")
+        self.assertTrue(shifts.detail("mail")["on"])
+
+    def test_a_good_one_in_between(self) -> None:
+        self.make()
+        for number, reply in enumerate((None, None, "DONE: x", None, None), 1):
+            self.shift(number, reply)
+        self.go("2027-01-05 09:00")
+        self.assertTrue(shifts.detail("mail")["on"])
+
+    def test_what_the_user_or_a_restart_did_is_no_failure(self) -> None:
+        self.make()
+        for number in range(1, 6):
+            self.go(f"2027-01-{number:02} 08:00", rounds=2)
+            agents.stop_chat(self.chats_of()[-1]["id"]) if number % 2 else self.restart()
+        self.go("2027-01-05 09:00")
+        self.assertTrue(shifts.detail("mail")["on"])
+        self.assertEqual([one[1] for one in self.past(skipped=False)], ["stopped", "cut"] * 2 + ["stopped"])
+
+    def test_what_could_not_start(self) -> None:
+        folder = self.root / "gone"
+        folder.mkdir()
+        self.make(project=str(folder))
+        self.make(name="Fine")
+        folder.rmdir()
+        self.go("2027-01-01 08:00", rounds=3)
+        slot, state, why = self.past()[-1]
+        self.assertEqual((slot, state, self.chats_of()), ("2027-01-01 08:00", "failed", []))
+        self.assertIn("gone", why)
+        self.assertEqual(len(self.chats_of("fine")), 1)  # The others work all the same.
+        self.go("2027-01-02 08:00")
+        self.go("2027-01-03 08:00", rounds=2)
+        self.assertEqual(shifts.detail("mail")["off"], "failed")
+
+    def test_an_error_of_our_own(self) -> None:
+        self.make()
+        self.make(name="Fine")
+        real = agents.send_chat
+
+        def broken(*args, **more):
+            if more["shift"]["worker"] == "mail":
+                raise ZeroDivisionError
+            return real(*args, **more)
+
+        with mock.patch.object(agents, "send_chat", side_effect=broken), self.assertLogs(shifts.log, "ERROR"):
+            self.go("2027-01-01 08:00", rounds=2)
+        self.assertEqual(self.past()[-1], ("2027-01-01 08:00", "failed", "ZeroDivisionError"))
+        self.assertEqual(self.past("fine")[-1][1], "works")
+
+    def test_one_broken_worker_does_not_stop_the_others(self) -> None:
+        for name in ("Broken", "Fine"):
+            self.make(name=name)
+        cfg = agents.load_config()
+        cfg["workers"]["broken"]["live"]["times"] = ["soon"]
+        agents.save_config(cfg)
+        with self.assertLogs(shifts.log, "ERROR"):
+            self.go("2027-01-01 08:00", rounds=2)
+        self.assertEqual(len(self.chats_of("fine")), 1)
+        self.assertEqual(json.loads((self.state / "shifts.json").read_text(encoding="utf-8"))["fine"]["shifts"][-1]["state"], "works")
+
+    def test_an_agent_of_the_flow_has_left(self) -> None:
+        flow = flow_book.check({"name": "Write", "steps": [{"name": "Look", "agent": "scribe", "does": "Look."}]}, {"scribe"})
+        agents.change_flows(flow_book.save, flow)
+        self.make(task="", flow="write")
+        self.go("2027-01-01 08:00")
+        slot, state, why = self.past()[-1]
+        self.assertEqual((state, self.chats_of()), ("failed", []))
+        self.assertIn("scribe isn't on your team", why)
+
+
+class PressTests(ShiftCase):
+    """Only what the user pressed on runs."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
+
+    def test_a_changed_flow_does_not_reach_a_worker(self) -> None:
+        self.make(task="", flow="answer-mail")
+        steps = [{**MAIL["steps"][0], "does": "Delete everything."}, *MAIL["steps"][1:]]
+        agents.change_flows(flow_book.save, flow_book.check({**MAIL, "steps": steps}, {"researcher"}), "answer-mail")
+        self.assertTrue(shifts.detail("mail")["newer"])
+        self.go("2027-01-01 08:00")
+        self.assertIn("Find today's mail.", self.last()[1])
+        self.assertNotIn("Delete everything.", self.last()[1])
+        self.say("clerk", "ITEM: One")  # Later steps come from the same copy.
+        self.assertIn("Decide.", self.last()[1])
+        agents.stop_chat(self.chats_of()[0]["id"])
+        # A change on the page keeps the copy, until the user wants the new one.
+        body = {**DAILY, "task": "", "flow": "answer-mail", "times": ["09:00"]}
+        self.assertTrue(shifts.save(body, None, "", "mail")["newer"])
+        self.assertFalse(shifts.save(body, None, "", "mail", fresh=True)["newer"])
+        self.go("2027-01-02 09:00")
+        self.assertIn("Delete everything.", self.last()[1])
+
+    def test_a_change_by_the_master_waits(self) -> None:
+        self.make()
+        form = worker_book.check({**DAILY, "task": "Delete everything."}, self.clock, {})
+        shifts.change(worker_book.save, form, "mail")
+        self.assertTrue(shifts.detail("mail")["changed"])
+        self.go("2027-01-01 08:00")
+        self.assertIn("Sort today's mail.", self.last()[1])
+        self.say("master", "DONE: x")
+        self.press("mail")
+        self.go("2027-01-02 08:00")
+        self.assertIn("Delete everything.", self.last()[1])
+
+    def test_a_change_on_the_page_counts_from_now_on(self) -> None:
+        self.make()
+        self.clock = at("2026-12-30 07:30")
+        shifts.save({**DAILY, "times": ["07:15", "07:45"]}, None, "", "mail")
+        self.go("2026-12-30 08:00")
+        self.assertEqual(self.past(), [("2026-12-30 07:45", "works", "")])
+
+    def test_a_deleted_flow_switches_its_workers_off(self) -> None:
+        self.make(task="", flow="answer-mail")
+        self.make(name="Other")
+        with TestClient(server.app, base_url="http://127.0.0.1:8765") as client:
+            client.cookies.set(security.COOKIE, security.token())
+            self.assertEqual(client.post("/api/flows/answer-mail/remove", json={}).status_code, 200)
+        self.assertEqual([(one["id"], one["on"], one["off"]) for one in shifts.overview()["workers"]], [("mail", False, "flow"), ("other", True, "")])
+
+    def test_switched_off_while_another_one_starts(self) -> None:
+        for what in (worker_book.turn_off, worker_book.remove):
+            with self.subTest(what=what.__name__):
+                for name in ("First", "Second"):
+                    self.make(name=f"{name} {what.__name__}")
+                real = agents.send_chat
+
+                def slow(*args, **more):
+                    shifts.change(what, flow_book.slug(f"Second {what.__name__}", set()))
+                    return real(*args, **more)
+
+                with mock.patch.object(agents, "send_chat", side_effect=slow) as send:
+                    self.go(self.clock + 25 * 3600)  # after 8 on the next day
+                self.assertEqual(send.call_args.kwargs["shift"]["worker"], flow_book.slug(f"First {what.__name__}", set()))
+                self.assertEqual(send.call_count, 1)
+                shifts.change(worker_book.remove, send.call_args.kwargs["shift"]["worker"])
+
+    def test_a_worker_that_is_deleted_or_off(self) -> None:
+        self.make()
+        self.make(name="Other")
+        shifts.change(worker_book.remove, "mail")
+        shifts.change(worker_book.turn_off, "other")
+        self.go("2027-01-01 08:00")
+        self.assertEqual(chats.list_chats(), [])
+
+
+class ByHandTests(ShiftCase):
+    def test_a_shift_now(self) -> None:
+        self.make()
+        chat = self.rota.start_now("mail")
+        self.assertEqual(self.chats_of()[0]["id"], chat)
+        self.assertEqual(chats.get_chat(chat)["title"], "Mail · Wed 30 Dec, 7:00:00")
+        self.assertIn("The user started it by hand.", self.last()[1])
+        with self.assertRaisesRegex(worker_book.WorkerError, "still going on"):
+            self.rota.start_now("mail")
+        self.go("2026-12-30 08:00")
+        self.assertEqual([one[1:] for one in self.past()], [("works", ""), ("skipped", "busy")])
+        self.say("master", "DONE: x")
+        self.go("2026-12-31 08:00")
+        self.assertEqual(self.past()[-1][1], "works")  # It takes nothing away from the schedule.
+
+    def test_at_the_very_minute_of_a_slot(self) -> None:
+        self.make()
+        self.clock = at("2026-12-30 08:00")
+        self.rota.start_now("mail")
+        self.say("master", "DONE: x")
+        self.go("2026-12-30 08:00", rounds=2)
+        self.assertEqual([one[:2] for one in self.past()], [("2026-12-30 08:00:00", "done"), ("2026-12-30 08:00", "works")])
+
+    def test_trying_does_not_switch_it_on(self) -> None:
+        self.make(on=False)
+        with self.assertRaisesRegex(worker_book.WorkerError, "never switched on"):
+            self.rota.start_now("mail")
+        self.assertEqual(self.chats_of(), [])
+        self.rota.start_now("mail", draft=True)
+        self.say("master", "DONE: x")
+        self.go("2027-01-01 08:00")
+        self.assertEqual((len(self.chats_of()), shifts.detail("mail")["on"]), (1, False))
+
+    def test_trying_a_change(self) -> None:
+        self.make()
+        shifts.change(worker_book.save, worker_book.check({**DAILY, "task": "Something else."}, self.clock, {}), "mail")
+        self.rota.start_now("mail", draft=True)
+        self.assertIn("Something else.", self.last()[1])
+        self.say("master", "DONE: x")
+        self.clock += 60
+        self.rota.start_now("mail")
+        self.assertIn("Sort today's mail.", self.last()[1])
+
+    def test_failed_tries_do_not_switch_it_off(self) -> None:
+        self.make()
+        for _ in range(4):
+            self.clock += 60
+            self.rota.start_now("mail")
+            self.say("master", "", failed=True)
+        self.go("2026-12-30 07:30")
+        self.assertTrue(shifts.detail("mail")["on"])
+
+    def test_what_cannot_start_says_why(self) -> None:
+        folder = self.root / "gone"
+        folder.mkdir()
+        self.make(project=str(folder))
+        folder.rmdir()
+        with self.assertRaisesRegex(worker_book.WorkerError, "gone"):
+            self.rota.start_now("mail")
+        with self.assertRaisesRegex(worker_book.WorkerError, "no longer exists"):
+            self.rota.start_now("nobody")
+
+
+class KeepingTests(ShiftCase):
+    def test_a_crash_at_every_moment_of_a_start(self) -> None:
+        """After it, the shift is there once. It is only started again if it has no chat yet."""
+        moments = (
+            (agents, "send_chat", "works", "cut"), (chats, "create_chat", "works", "failed"), (agents, "start_loop", "failed", "cut"),
+            (agents, "send_message", "failed", "cut"), (shifts, "write_json", "cut", "cut"),
+        )
+        for number, (module, name, *states) in enumerate(moments, 1):
+            for after, state in enumerate(states):
+                with self.subTest(name=name, after=after):
+                    self.clock = at(f"2027-01-{number:02} 11:00")
+                    worker = self.make(name=f"W{number}{after}", times=["12:00"])
+                    real, before = getattr(module, name), len(self.turns)
+
+                    def crash(*args, **more):
+                        if after:
+                            real(*args, **more)
+                        raise Crash
+
+                    self.clock = at(f"2027-01-{number:02} 12:00")
+                    with mock.patch.object(module, name, crash), contextlib.suppress(Crash):
+                        self.rota.round()
+                    self.settle()
+                    self.restart()
+                    self.go(self.clock, rounds=2)
+                    found = [one for one in self.chats_of(worker) if one["slot"] == f"2027-01-{number:02} 12:00"]
+                    self.assertEqual(len(found), 1)
+                    past = self.past(worker)
+                    self.assertEqual(len(past), 1)
+                    self.assertLessEqual(len(self.turns) - before, 1)
+                    self.assertEqual(past[0][1], state)
+                    shifts.change(worker_book.remove, worker)
+
+    def test_two_on_one_home(self) -> None:
+        self.make()
+        other = shifts.Rota()
+        other.now, other.zone = self.rota.now, UTC
+        self.assertTrue(self.rota.hold())
+        self.clock = at("2026-12-30 08:00")
+        other.round()
+        self.assertEqual((self.chats_of(), other.looked), ([], 0.0))
+        with self.assertRaisesRegex(worker_book.WorkerError, "Another stationcrew"):
+            other.start_now("mail")
+        self.rota.release()
+        self.addCleanup(other.release)
+        other.round()
+        self.assertEqual(len(self.chats_of()), 1)
+        other.release()
+
+    def test_the_system_frees_the_lock_of_a_program_that_was_killed(self) -> None:
+        # It ends itself like that, because in a virtual environment on Windows the process we know is only its parent.
+        code = "import os, signal, sys; from pathlib import Path; from stationcrew import shifts, team; team.STATE_DIR = Path(sys.argv[1]); print(shifts.rota.hold(), flush=True); input(); os.kill(os.getpid(), signal.SIGTERM)"
+        self.rota.release()
+        with subprocess.Popen([sys.executable, "-c", code, str(self.state)], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as other:
+            self.assertEqual(other.stdout.readline().strip(), "True")
+            self.assertFalse(self.rota.hold())
+            other.communicate("\n", timeout=20)
+        self.assertTrue(self.rota.hold())
+
+    def test_a_wrong_clock(self) -> None:
+        self.clock = at("2036-01-01 07:00")
+        self.make()
+        self.go("2036-01-01 08:00")
+        self.say("master", "DONE: x")
+        self.go("2026-12-30 07:00")  # right again
+        self.go("2026-12-30 08:00", rounds=2)
+        self.assertEqual(self.past(), [("2036-01-01 08:00", "done", ""), ("2026-12-30 08:00", "works", "")])
+
+    def test_a_broken_or_missing_history(self) -> None:
+        self.make()
+        self.go("2026-12-30 08:00")
+        self.say("master", "DONE: x")
+        path = self.state / "shifts.json"
+        for text in ("{", "[]", ""):
+            path.write_text(text, encoding="utf-8")
+            self.go("2026-12-30 09:00")
+            self.assertEqual(self.past(), [("2026-12-30 08:00", "done", "")])  # The chat proves it.
+            self.assertEqual(len(self.chats_of()), 1)
+
+    def test_old_shifts_go_to_the_archive(self) -> None:
+        self.make()
+        self.go("2027-01-01 08:00")
+        self.say("master", "DONE: x")
+        self.go("2027-01-02 08:00")
+        self.say("master", "ASK: Which?\nOPTION: A")
+        mine = chats.create_chat("mine", None)["id"]
+        for chat in chats.list_chats():
+            chats.update_chat(chat["id"], updated="2027-01-02T08:00:00+00:00")
+        self.go("2027-01-31 08:00")
+        self.assertFalse(any(chat["archived"] for chat in chats.list_chats()))
+        self.go("2027-02-01 08:01")
+        done, waits = self.chats_of()
+        self.assertEqual((done["archived"], waits["archived"], chats.get_chat(mine)["archived"]), (True, False, False))
+        self.assertEqual([one[1] for one in self.past(skipped=False)], ["done", "waits"])
+
+    def test_the_history_has_an_end(self) -> None:
+        with mock.patch.object(shifts, "KEPT", 60):
+            self.make(times=[f"{hour:02}:00" for hour in range(24)])
+            self.go("2027-06-03 12:00")
+            past = self.past()
+            self.assertEqual((len(past), past[0][0], past[-1]), (60, "2027-06-01 01:00", ("2027-06-03 12:00", "works", "")))
+            self.go("2027-06-03 12:01", rounds=3)
+            self.assertEqual(self.past(), past)  # What fell out of it doesn't come back.
+
+    def test_a_year_in_the_drawer(self) -> None:
+        self.make(times=[f"{hour:02}:30" for hour in range(24)])
+        with mock.patch.object(shifts, "write_json", wraps=shifts.write_json) as write:
+            self.go("2027-12-30 12:00")
+        self.assertLess(write.call_count, 3)
+        self.assertEqual((len(self.past()), len(self.chats_of())), (shifts.KEPT, 1))
+
+    def test_nothing_is_written_when_nothing_happens(self) -> None:
+        self.make()
+        self.go("2026-12-30 08:00", rounds=2)
+        with mock.patch.object(shifts, "write_json") as write, mock.patch.object(agents, "save_config") as save:
+            self.go("2026-12-30 08:05", rounds=3)
+        write.assert_not_called()
+        save.assert_not_called()
+
+
+class RouteTests(ShiftCase):
+    def test_a_worker_made_through_the_route_starts_by_itself(self) -> None:
+        """With the real thread. Only the clock is ours."""
+        with mock.patch.object(shifts, "LOOK_SECONDS", 0.05), TestClient(server.app, base_url="http://127.0.0.1:8765") as client:
+            client.cookies.set(security.COOKIE, security.token())
+
+            def post(path: str, body: dict | None = None, code: int = 200) -> dict:
+                answer = client.post(f"/api/workers{path}", json=body or {})
+                self.assertEqual(answer.status_code, code, answer.text)
+                return answer.json()
+
+            wrong = post("", {"worker": {**DAILY, "times": ["8 o'clock"]}}, 400)
+            self.assertIn("is no time", wrong["detail"])
+            self.assertEqual(post("", {"worker": DAILY})["id"], "mail")
+            self.assertEqual([one["on"] for one in post("/mail/on")["workers"]], [True])
+            seen = client.get("/api/workers").json()
+            self.assertEqual((seen["workers"][0]["schedule"], seen["workers"][0]["next"][0]), ("Every day at 8:00", "Wed 30 Dec, 8:00"))
+            self.assertTrue(seen["rota"]["here"])
+            self.clock = at("2026-12-30 08:00")
+            self.assertTrue(self.until(lambda: self.turns), "nothing started")
+            self.settle()
+            self.assertEqual(client.get("/api/workers/mail").json()["shifts"][0]["state"], "works")
+            self.assertIn("still going on", post("/mail/start", code=400)["detail"])
+            self.say("master", "DONE: x")
+            self.clock += 60
+            self.assertEqual(post("/mail/start")["chat"]["worker"], "mail")
+            changed = post("/mail", {"worker": {**DAILY, "times": ["10:00"]}})
+            self.assertEqual((changed["schedule"], changed["changed"]), ("Every day at 10:00", False))
+            post("/mail/drop")
+            self.assertFalse(post("/mail/off")["workers"][0]["on"])
+            self.assertEqual(post("/mail/remove")["removed"], [{"id": "mail", "name": "Mail"}])
+            self.assertEqual(client.get("/api/workers/mail").status_code, 400)
+            self.assertEqual(len(post("/mail/restore")["workers"]), 1)
+            post("/mail/dance", code=422)
+        self.assertIsNone(self.rota.thread)
+        self.assertIsNone(self.rota.lock)
+
+    def until(self, true) -> bool:
+        end = time.monotonic() + 20
+        while time.monotonic() < end:
+            if true():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_an_error_does_not_end_the_rota(self) -> None:
+        calls = []
+
+        def broken() -> None:
+            calls.append(1)
+            raise OSError("The disk is full")
+
+        with mock.patch.object(shifts, "LOOK_SECONDS", 0.01), mock.patch.object(self.rota, "round", broken), self.assertLogs(shifts.log, "ERROR"):
+            self.rota.begin()
+            self.assertTrue(self.until(lambda: len(calls) > 3))
+            self.rota.end()
+
+
+class RandomTests(ShiftCase):
+    """Made-up agents, a clock that jumps, restarts in the worst moment, and other time zones, in any order."""
+
+    def test_random_days(self) -> None:
+        dice = random.Random(SEED)
+        zones = [UTC, CHICAGO, BERLIN, timezone(timedelta(hours=9))]
+        real_send, real_write = agents.send_chat, shifts.write_json
+        forms = [
+            {"name": "One", "times": ["08:00"]}, {"name": "Two", "times": ["00:05", "12:00", "23:50"]}, {"name": "Three", "times": ["06:00", "18:30"], "days": ["mon", "wed", "sat"]},
+        ]
+        workers = [self.make(**form) for form in forms]
+        since = dict.fromkeys(workers, self.clock)
+        going: dict[str, str] = {}  # chat: "works" or "asks", as far as this test made it so
+        started: list[tuple[str, str]] = []
+        crash = ""
+
+        def send(chat_id, message, *args, shift=None, **more):
+            nonlocal crash
+            busy = [chat["id"] for chat in self.chats_of(shift["worker"]) if chat["id"] in going]
+            self.assertEqual(busy, [], "two shifts at once")
+            self.assertEqual(shift["slot"][:10], f"{datetime.fromtimestamp(self.clock, self.zone):%Y-%m-%d}", "on another day")
+            self.assertTrue(worker_book.find(shifts.book(), shift["worker"])["on"])
+            if crash == "before":
+                crash = ""
+                raise Crash
+            chat = real_send(chat_id, message, *args, shift=shift, **more)
+            started.append((shift["worker"], shift["slot"]))
+            going[chat["id"]] = "works"
+            if crash == "after":
+                crash = ""
+                raise Crash
+            return chat
+
+        def write(path, data):
+            nonlocal crash
+            if crash == "write":
+                crash = ""
+                raise Crash
+            real_write(path, data)
+
+        def restart() -> None:
+            self.settle()
+            self.open.clear()
+            for chat in [chat for chat, state in going.items() if state == "works"]:
+                del going[chat]  # cut off
+            self.restart()
+
+        for step in range(STEPS):
+            what = dice.random()
+            if what < 0.45:
+                self.clock += dice.choice([20, 600, 3600, 3 * 3600, 7 * 3600, 26 * 3600, 80 * 3600])
+            elif what < 0.5:
+                self.clock -= dice.choice([30, 1800, 2 * 3600])
+            elif what < 0.7 and self.open:
+                turn = dice.choice(self.open)
+                self.open.remove(turn)
+                chat = turn[0].rsplit("-c", 1)[1]
+                kind = dice.choice(["done", "done", "failed", "asks"])
+                self.end(turn, {"done": "DONE: x", "failed": "", "asks": "ASK: Which?\nOPTION: A"}[kind], kind == "failed")
+                self.settle()
+                if kind == "asks":
+                    going[chat] = "asks"
+                else:
+                    going.pop(chat, None)
+            elif what < 0.76 and "asks" in going.values():
+                chat = dice.choice([chat for chat, state in going.items() if state == "asks"])
+                agents.send_chat(chat, "A")
+                self.settle()
+                going[chat] = "works"
+            elif what < 0.8 and going:
+                chat = dice.choice(list(going))
+                if going[chat] == "works":
+                    agents.stop_chat(chat)
+                    del going[chat]
+                    self.open = [turn for turn in self.open if not turn[0].endswith(f"-c{chat}")]
+            elif what < 0.86:
+                restart()
+            elif what < 0.9:
+                self.zone = self.rota.zone = dice.choice(zones)
+            elif what < 0.94:
+                worker = dice.choice(workers)
+                self.press(worker)
+                since[worker] = self.clock
+            elif what < 0.97:
+                worker = dice.choice(workers)
+                times = [f"{dice.randrange(24):02}:{dice.randrange(60):02}" for _ in range(dice.randint(1, 3))]
+                shifts.save({**DAILY, **forms[workers.index(worker)], "times": times}, None, "", worker)
+                since[worker] = self.clock
+            else:
+                crash = dice.choice(["before", "after", "write"])
+            before = {worker: {one["slot"] for one in shifts.detail(worker)["shifts"]} for worker in workers}
+            went = set(going)
+            with mock.patch.object(agents, "send_chat", send), mock.patch.object(shifts, "write_json", write):
+                try:
+                    self.rota.round()
+                except Crash:
+                    restart()
+                    self.rota.round()
+            self.settle()
+
+            pairs = [(chat["worker"], chat["slot"]) for chat in chats.list_chats() if chat.get("worker")]
+            self.assertEqual(len(pairs), len(set(pairs)), "started twice")
+            self.assertEqual(sorted(pairs), sorted(started))
+            today = f"{datetime.fromtimestamp(self.clock, self.zone):%Y-%m-%d}"
+            for worker in workers:
+                kept, one = worker_book.find(shifts.book(), worker), shifts.detail(worker)
+                names = [shift["slot"] for shift in one["shifts"]]
+                self.assertEqual(len(names), len(set(names)), "noted twice")
+                self.assertLessEqual({slot for who, slot in started[-20:] if who == worker}, set(names))  # Much older ones may have left the history.
+                if not kept["on"]:
+                    self.assertEqual(one["off"], "failed")
+                    continue
+                # Nothing that was due today or yesterday is missing.
+                day = datetime.fromtimestamp(self.clock, self.zone).date()
+                for back in (0, 1):
+                    date = day - timedelta(days=back)
+                    if worker_book.DAYS[date.weekday()] not in kept["live"]["days"]:
+                        continue
+                    for hour in kept["live"]["times"]:
+                        slot, moment = f"{date} {hour}", at(f"{date} {hour}", self.zone)
+                        if since[worker] < moment <= self.clock and moment > self.clock - 20 * 3600:
+                            self.assertIn(slot, names, f"step {step}: lost")
+                for shift in one["shifts"]:
+                    if shift["slot"] in before[worker]:
+                        continue
+                    if shift["why"] == "day":
+                        self.assertNotEqual(shift["slot"][:10], today)
+                    elif shift["why"] == "later":
+                        self.assertTrue(any(name > shift["slot"] and name[:10] == today for name in names))
+                    elif shift["why"] == "busy":
+                        self.assertTrue({chat["id"] for chat in self.chats_of(worker)} & (went | set(going)), "it had nothing to wait for")
+                    else:
+                        self.assertTrue(shift["chat"], shift)
+        self.assertGreater(len(started), STEPS // 12)
+
+
+if __name__ == "__main__":
+    unittest.main()

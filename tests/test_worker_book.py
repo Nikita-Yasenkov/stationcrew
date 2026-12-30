@@ -290,6 +290,7 @@ class WritingTests(unittest.TestCase):
             ({**once}, 'needs "days", or a "date"'), ({**once, "days": []}, "list of short texts"), ({**once, "days": ["mon"], "date": "2027-01-05"}, "not both"),
             ({"name": "x", "task": "x", "days": ["mon"]}, '"times" is missing'), ({**once, "days": ["mon"], "times": []}, "list of short texts"), ({**once, "days": ["mon"], "times": [8]}, "list of short texts"),
             *(({**once, "days": ["mon"], "times": [time]}, "is no time") for time in ("8", "8:0", "24:00", "8:60", "08:00:00", "8 am", "-1:00", "٠٨:٠٠")),
+            ({**once, "days": ["mon"], "times": [f"{n // 60:02}:{n % 60:02}" for n in range(25)]}, "24 times a day at most"),
             *(({**once, "date": day}, "is no date") for day in ("tomorrow", "2027-02-30", "2027-1-5", "20270105", "2027-W01-1", "05.01.2027")),
             ({**once, "date": "2026-12-29"}, "2026-12-29 is over. Today is 2026-12-30"), ({**once, "date": "0001-01-01"}, "is over"), ({**once, "date": "9999-12-31"}, "too far away"),
             ({**once, "date": "2026-12-30"}, "2026-12-30 at 9:00 is over"), ({**MAIL, "task": " "}, '"task" has to be a text'), ({**MAIL, "task": 5}, '"task" has to be a text'),
@@ -340,20 +341,31 @@ class BookTests(unittest.TestCase):
 
     def test_only_the_user_switches_on(self) -> None:
         made = worker_book.save(self.book, self.mail)
-        self.assertEqual(made, {"id": "morning-mail", "on": False, "live": None, "draft": self.mail})
+        self.assertEqual(made, {"id": "morning-mail", "on": False, "since": 0.0, "off": "", "live": None, "draft": self.mail})
         on = worker_book.turn_on(self.book, "morning-mail", NOW, UTC)
-        self.assertEqual((on["on"], on["live"], on["draft"]), (True, self.mail, None))
+        self.assertEqual(on, {"id": "morning-mail", "on": True, "since": NOW, "off": "", "live": self.mail, "draft": None})
         # A change waits, and the worker goes on as before.
         changed = worker_book.save(self.book, self.later, "morning-mail")
-        self.assertEqual((changed["on"], changed["live"], changed["draft"]), (True, self.mail, self.later))
+        self.assertEqual((changed["on"], changed["since"], changed["live"], changed["draft"]), (True, NOW, self.mail, self.later))
         self.assertEqual(worker_book.drop_draft(self.book, "morning-mail")["draft"], None)
         worker_book.save(self.book, self.later, "morning-mail")
         self.assertEqual(worker_book.turn_on(self.book, "morning-mail", NOW, UTC)["live"], self.later)
         # The user's own change on the page is a press, too, but doesn't switch on what is off.
-        self.assertEqual(worker_book.save(self.book, self.mail, "morning-mail", by_user=True)["live"], self.mail)
+        pressed = worker_book.save(self.book, self.mail, "morning-mail", by_user=True, now=NOW + 60)
+        self.assertEqual((pressed["live"], pressed["since"]), (self.mail, NOW + 60))
         worker_book.turn_off(self.book, "morning-mail")
-        off = worker_book.save(self.book, self.later, "morning-mail", by_user=True)
-        self.assertEqual((off["on"], off["live"], off["draft"]), (False, self.mail, self.later))
+        off = worker_book.save(self.book, self.later, "morning-mail", by_user=True, now=NOW + 90)
+        self.assertEqual((off["on"], off["since"], off["live"], off["draft"]), (False, NOW + 60, self.mail, self.later))
+
+    def test_why_it_is_off_and_since_when_it_is_on(self) -> None:
+        worker_book.save(self.book, self.mail)
+        worker_book.turn_on(self.book, "morning-mail", NOW, UTC)
+        self.assertEqual(worker_book.begin_again(self.book, "morning-mail", NOW - 60)["since"], NOW - 60)
+        off = worker_book.turn_off(self.book, "morning-mail", "failed")
+        self.assertEqual((off["on"], off["off"]), (False, "failed"))
+        on = worker_book.turn_on(self.book, "morning-mail", NOW, UTC)
+        self.assertEqual((on["on"], on["off"], on["since"]), (True, "", NOW))
+        self.assertEqual(worker_book.turn_off(self.book, "morning-mail")["off"], "")  # that was the user
 
     def test_a_time_that_is_over_cannot_be_switched_on(self) -> None:
         worker_book.save(self.book, check({"name": "Tonight", "task": "x", "times": ["02:00"], "date": "2026-12-31"}))
@@ -366,7 +378,7 @@ class BookTests(unittest.TestCase):
         worker_book.turn_on(self.book, "morning-mail", NOW, UTC)
         worker_book.remove(self.book, "morning-mail")
         self.assertEqual((worker_book.all_workers(self.book), worker_book.removed(self.book)), ([], [{"id": "morning-mail", "name": "Morning mail"}]))
-        for work in (worker_book.turn_off, worker_book.remove, worker_book.drop_draft):
+        for work in (worker_book.turn_off, worker_book.remove, worker_book.drop_draft, lambda book, one: worker_book.begin_again(book, one, NOW)):
             with self.assertRaisesRegex(worker_book.WorkerError, "no longer exists"):
                 work(self.book, "morning-mail")
         with self.assertRaisesRegex(worker_book.WorkerError, "no longer exists"):

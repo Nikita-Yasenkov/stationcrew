@@ -34,7 +34,7 @@ for folder in (ROOT, ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from stationcrew import agents, attachments, browser, certificate, chats, notices, once, outside, push, security, server, views, voice  # noqa: E402
+from stationcrew import agents, attachments, browser, certificate, chats, notices, once, outside, push, security, server, shifts, views, voice, worker_book  # noqa: E402
 from test_workspace import PageTests, use_home  # noqa: E402
 
 FAR = "https://some-name.duckdns.org:8766"
@@ -46,6 +46,7 @@ OPEN = {
     "POST /api/attachments/{key}/discard", "GET /api/voice", "WS /api/voice/listen",
     "GET /api/push", "POST /api/push", "POST /api/push/off", "POST /api/push/test", "GET /api/news", "GET /api/presets", "GET /api/flows",
     "POST /api/flows/{flow_id}/{what}",  # only undo: test_a_phone_can_only_undo_a_flow
+    "GET /api/workers", "GET /api/workers/{worker_id}", "POST /api/workers/{worker_id}/start", "POST /api/workers/{worker_id}/{what}",  # only off: test_what_a_phone_can_do_with_a_worker
 }
 
 
@@ -155,8 +156,8 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
                 continue
             path = route.path
             for method in ["WS"] if isinstance(route, WebSocketRoute) or not hasattr(route, "methods") else sorted(route.methods - {"HEAD"}):
-                filled = path.replace("{action}", "stop") if "agents" in path else path.replace("{action}", "install").replace("{what}", "undo")
-                for name in ("chat_id", "flow_id", "alias", "key", "runtime", "skill_id", "project_id", "variable_id", "provider", "name", "terminal_id", "device_id"):
+                filled = path.replace("{action}", "stop") if "agents" in path else path.replace("{action}", "install").replace("{what}", "off" if "workers" in path else "undo")
+                for name in ("chat_id", "flow_id", "alias", "key", "runtime", "skill_id", "project_id", "variable_id", "worker_id", "provider", "name", "terminal_id", "device_id"):
                     filled = filled.replace("{%s}" % name, "x1")
                 if any(method == one and pattern.fullmatch(filled) for one, pattern in outside.ALLOWED):
                     allowed.add(f"{method} {path}")
@@ -179,6 +180,19 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(agents, "change_flows", return_value=None) as change:
             got = await phone.post("/api/flows/build/undo", json={"version": 3}, headers={"origin": FAR})
         self.assertEqual((got.status_code, change.call_args.args[1:]), (200, ("build", 3)))
+
+    async def test_what_a_phone_can_do_with_a_worker(self) -> None:
+        phone, now = await self.pair(), time.time()
+        for name in ("Mail", "Tests"):
+            shifts.change(worker_book.save, worker_book.check({"name": name, "task": "x", "days": ["mon"], "times": ["08:00"]}, now, {}))
+        shifts.change(worker_book.turn_on, "mail", now)
+        self.assertEqual([one["on"] for one in (await phone.get("/api/workers")).json()["workers"]], [True, False])
+        for path, body in (("", {"worker": {}}), ("/tests", {"worker": {}}), ("/tests/on", {}), ("/mail/drop", {}), ("/mail/remove", {}), ("/mail/restore", {}), ("/tests/start", {"draft": True})):
+            self.assertEqual((await phone.post(f"/api/workers{path}", json=body, headers={"origin": FAR})).status_code, 403, path)
+        with mock.patch.object(shifts.rota, "start_now", return_value=chats.create_chat("x", None)["id"]) as start:
+            self.assertEqual((await phone.post("/api/workers/mail/start", json={}, headers={"origin": FAR})).status_code, 200)
+        self.assertEqual(start.call_args.args, ("mail", False))
+        self.assertEqual((await phone.post("/api/workers/mail/off", headers={"origin": FAR})).json()["workers"][0]["on"], False)
 
     async def test_nobody_can_shut_the_door(self) -> None:
         port, now = outside.status()["port"], asyncio.get_running_loop()
