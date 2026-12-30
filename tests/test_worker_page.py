@@ -382,6 +382,7 @@ class WorkerPageTests(FlowPageTests):
         await self.press("Cancel", "dialog")
         steps = [step.get("name") for step in shifts.book()["post"]["live"]["flow"]["steps"]]
         self.assertNotIn("Send", steps)
+        await self.until("!document.querySelector('dialog')")
         # Changed again while the user looks at it, it isn't what they agree to.
         await self.press("See the changed flow")
         await self.until("document.querySelector('dialog .step')")

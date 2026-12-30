@@ -56,6 +56,7 @@ class FlowPageTests(DevicePageTests):
         await self.size(1440, 1000)
         await self.js("location.hash = '#/new'")
         await self.until("location.hash === '#/new' && !document.querySelector('[aria-current]')")
+        await self.until("document.querySelector('.pick.project').innerText.trim() === 'my shop'")  # the page only learns of it when it asks again
 
     STEPS = "[...document.querySelectorAll('.flow .step')].map(e => [e.querySelector('b').innerText, e.className.split(' ')[1]].join(' '))"
     THINGS = "[...document.querySelectorAll('.thing')].map(e => e.innerText.replace(/\\s+/g, ' ').trim() + (e.getAttribute('aria-pressed') === 'true' ? '*' : ''))"

@@ -201,7 +201,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.browser.stop)
         if own:  # The server runs a Chrome too, for its Browser pane. Two can't share one profile.
             await shared_chrome.start(self.browser, self.home / "test-chrome")
-        web = self.web = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="error"))
+        # On Windows, Python never notices the end of a connection that Chrome cut off. Without a limit the server waits for it for ever, and keeps its files open.
+        web = self.web = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="error", timeout_graceful_shutdown=5))
         thread = threading.Thread(target=web.run, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 30)  # Its Chrome can take a while to close, and holds files in the folder until then.
@@ -247,7 +248,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
     def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "", files: list[str] | None = None, again: bool = False, flow: str = "", instead: dict[str, str] | None = None, make: str = "") -> dict[str, Any]:
         if self.send_error:
             raise agents.AgentError(self.send_error)
-        self.sent.append((number, message))
+        sent = (number, message)
         self.started_with = {"project": project, "models": models}
         self.tagged.append([*(files or []), *(["again"] if again else [])])
         number = number or chats.create_chat(message, project)["id"]
@@ -256,6 +257,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.chats = [{**item, "attachments": chats.get_chat(number).get("attachments")} if item["id"] == number else item for item in self.chats]
         chats.append_event(number, "user", "you", message, **agents.shown_tags(tagged))
         self.working[number] = {"who": "master", "since": datetime.now(timezone.utc).isoformat(), "note": "", "queued": False, "all": [{"who": "master"}]}
+        self.sent.append(sent)  # At the end, because a test may answer as soon as it's there.
         return chats.get_chat(number)
 
     def models(self, runtime: str) -> dict[str, Any]:
@@ -1782,6 +1784,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.browser.press(self.tab, "Escape")
         await self.until("!document.querySelector('dialog[open]')")
         self.assertEqual((self.sent, (api / "other.go").read_text(encoding="utf-8")), ([], "go\n"))
+        await self.until("!document.querySelector('.go').disabled")  # until then the first try isn't over
         await self.browser.press(self.tab, "Enter")
         await self.until("document.querySelector('dialog[open]')")
         await self.js("document.querySelector('dialog[open] [type=submit]').click()")
