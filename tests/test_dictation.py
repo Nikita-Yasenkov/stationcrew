@@ -230,6 +230,7 @@ class DictationTests(PageTests):
             await self.until("document.querySelector('dialog[open]')?.innerText.includes('200 MB')")
             self.assertIsNone(voice._install, "nothing is downloaded before the user says so")
             await self.press("Cancel", "dialog")
+            await self.until("!document.querySelector('dialog')")
             await self.tap(self.MIC)
             await self.press("Download", "dialog")
             await self.until(f"{self.TOAST}.includes('Downloading')")

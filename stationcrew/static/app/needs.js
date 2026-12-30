@@ -21,8 +21,8 @@ export function needsButton({ onAnswer, onDone, onAct, onGive, onSwap, onHand, o
     const kept = (key, make) => { const id = `${chat.id} ${chat.title} ${key}`; if (!cards.has(id)) cards.set(id, make()); return cards.get(id); };
     const give = (who, button) => onGive(who, button, false, chat);
     const found = [
-      ...questions(chat).map((question) => kept(`ask ${question.asked || chat.count}`, () => questionCard({ ...question, chat, place: () => place(chat), onAnswer: async (answer, _question, files) => {
-        if (!await onAnswer(chat, question, answer, files)) return false;
+      ...questions(chat).map((question) => kept(`ask ${question.asked || chat.count}`, () => questionCard({ ...question, chat, place: () => place(chat), onAnswer: async (answer, { spoken }, files) => {
+        if (!await onAnswer(chat, { ...question, spoken }, answer, files)) return false;
         const next = panel?.isConnected && panel.querySelector(".card button:not(:disabled), .card a.tb");
         if (next) next.focus(); else { closeMenu(false); onDone(); }
         return true;

@@ -33,7 +33,7 @@ export function questionCard({ who, text, options = [], asked, chat, onAnswer, p
       spoken = i >= 0;
       buttons.forEach((button, at) => { button.classList.toggle("pri", i < 0 ? !at : at === i); if (at === i) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current"); });
     } }) : null;
-    row.onkeydown = (e) => mic?.key(e);
+    row.onkeydown = (e) => { mic?.key(e); };   // without the braces, its false would cancel every key
     row.replaceChildren(...(options.length
       ? [...buttons, mic.button, write, mic.line]
       : [el("button", { type: "button", class: "tb pri", onclick: writing }, icon("pencil"), t("ask.write"))]));
