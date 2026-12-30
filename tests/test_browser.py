@@ -91,6 +91,10 @@ class AccessTests(StateCase):
                 ("browser_open", {"url": "file:///C:/secret.txt"}, "Only web addresses"),
                 ("browser_open", {"url": 5}, "must be of type string"),
                 ("browser_click", {"what": "x"}, "Unknown argument"),
+                ("browser_click", {"x": 1, "y": 1, "button": "back"}, "Unknown button: back. Use left, right or middle"),
+                ("browser_click", {"x": 1, "y": 1, "modifiers": ["Hyper"]}, "Unknown modifier: Hyper"),
+                ("browser_click", {"x": 1, "y": 1, "modifiers": "Control"}, "must be of type array"),
+                ("browser_drag", {"ref": "1-1", "to": "1-2"}, "Unknown argument: to"),
                 ("browser_snapshot", {}, "browser_open"),
                 ("browser_fly", {}, "no tool"),
             ):
@@ -291,6 +295,23 @@ PAGES = {
       <div><input type="file" id="picker" multiple hidden><button onclick="picker.click()">Select file</button></div>
       <button>Does nothing</button>
       <script>for (const el of [plain, picker]) for (const type of ["input", "change"]) el.addEventListener(type, seen)</script>""",
+    "/gestures": """<title>Gestures</title><p id="log"></p><div id="menu" hidden><button>Rename</button></div>
+      <button id="file" oncontextmenu="event.preventDefault(); menu.hidden = false; note('contextmenu ' + event.button)">File</button>
+      <button id="link" onclick="note('click ctrl=' + event.ctrlKey + ' shift=' + event.shiftKey + ' alt=' + event.altKey)">Link</button>
+      <button id="wheel" onauxclick="note('auxclick ' + event.button)" onclick="note('click')">Wheel</button>
+      <button id="knob" style="position:absolute;left:100px;top:400px">Knob</button>
+      <div role="button" id="card" draggable="true" style="position:absolute;left:100px;top:500px;width:120px;height:40px">Card A</div>
+      <div role="button" id="zone" style="position:absolute;left:600px;top:500px;width:200px;height:100px">Drop here</div>
+      <script>
+        const note = (text) => log.textContent += text + "; ";
+        let held = false;
+        knob.addEventListener("pointerdown", () => { held = true; });
+        addEventListener("pointermove", (e) => { if (held && e.buttons === 1) { knob.style.left = e.clientX - 20 + "px"; knob.style.top = e.clientY - 10 + "px"; } });
+        addEventListener("pointerup", (e) => { if (held) note("knob at " + e.clientX + "," + e.clientY); held = false; });
+        card.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/plain", card.textContent));
+        zone.addEventListener("dragover", (e) => e.preventDefault());
+        zone.addEventListener("drop", (e) => { e.preventDefault(); zone.append(card); note("dropped " + e.dataTransfer.getData("text/plain")); });
+      </script>""",
     "/one": """<title>One</title><p id="log"></p><input type="file" id="only" style="display:none" onchange="log.textContent = 'got ' + this.files[0].name">""",
 }
 
@@ -576,7 +597,7 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         await self.browser._evaluate(tab, "document.title = 'My secret account'")
         await asyncio.sleep(0.3)
         ref = self.ref(page, "Email")
-        calls = [("snapshot", {}), ("screenshot", {}), ("console", {}), ("click", {"ref": ref}), ("type", {"ref": ref, "text": "x"}), ("press", {"key": "a"}), ("scroll", {}), ("hover", {"ref": ref}),
+        calls = [("snapshot", {}), ("screenshot", {}), ("console", {}), ("click", {"ref": ref}), ("type", {"ref": ref, "text": "x"}), ("press", {"key": "a"}), ("scroll", {}), ("hover", {"ref": ref}), ("drag", {"ref": ref, "to_x": 5, "to_y": 5}),
                  ("back", {}), ("wait", {"seconds": 1}), ("open", {"url": f"{self.site}/two"}), ("close", {}), ("close", {"tab": 1}), ("switch", {"tab": 1}), ("select", {"ref": ref, "option": "x"}), ("dialog", {"accept": True}), ("upload", {"ref": ref, "paths": [str(self.files / "cv.pdf")]})]
         self.assertEqual({name for name, _ in calls} | {"tabs"}, {tool["name"].removeprefix("browser_") for tool in browser.TOOLS}, "a new tool needs a line here")
         real = self.browser.cdp.send
@@ -722,6 +743,45 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         steps = [step["text"] for step in self.browser.state(browser.Viewer("1"))["steps"]]
         self.assertIn('Attached "resume.pdf"', steps[-1])
         self.assertIn("Attaching the file did not work", steps)
+
+    async def test_right_middle_and_modifier_clicks_and_dragging(self) -> None:
+        async def log() -> str:
+            return await self.browser._evaluate(self.browser.spaces[("1", "tester")].current, "log.textContent")
+
+        page = await self.use("open", url=f"{self.site}/gestures")
+        self.assertNotIn("Rename", page)
+        # A right-click opens the page's own menu.
+        after = await self.use("click", ref=self.ref(page, "File"), button="right")
+        self.assertIn('Right-clicked "File".', after)
+        self.assertIn("Rename", after)
+        self.assertIn("contextmenu 2", await log())
+        # Keys held while clicking reach the page.
+        after = await self.use("click", ref=self.ref(page, "Link"), modifiers=["Control"])
+        self.assertIn('Clicked "Link" with Control held.', after)
+        self.assertIn("click ctrl=true shift=false alt=false", await log())
+        await self.use("click", ref=self.ref(page, "Link"), modifiers=["shift", "ctrl", "Alt"])
+        self.assertIn("click ctrl=true shift=true alt=true", await log())
+        # A middle-click is an auxclick, not a click.
+        self.assertIn('Middle-clicked "Wheel".', await self.use("click", ref=self.ref(page, "Wheel"), button="middle"))
+        self.assertIn("auxclick 1", await log())
+        self.assertNotIn("; click;", await log())
+        self.assertIn("Double-right-clicked", await self.use("click", ref=self.ref(page, "File"), button="Right", double=True))
+        # Hovering by a point from a screenshot.
+        self.assertIn("Moved to the page.", await self.use("hover", x=10, y=10))
+        # Dragging with the mouse, to a point.
+        after = await self.use("drag", ref=self.ref(page, "Knob"), to_x=420, to_y=300)
+        self.assertIn('Dragged from "Knob" to 420, 300.', after)
+        self.assertIn("knob at 420,300", await log())
+        # Dragging a draggable element onto a drop zone: HTML drag and drop, with its data.
+        after = await self.use("drag", ref=self.ref(page, "Card A"), to_ref=self.ref(page, "Drop here"))
+        self.assertIn('Dragged from "Card A" to "Drop here" (the page took it as a drag and drop).', after)
+        self.assertIn("dropped Card A", await log())
+        self.assertEqual(await self.browser._evaluate(self.browser.spaces[("1", "tester")].current, "card.parentElement.id"), "zone")
+        self.assertIn("Give to_ref, or both to_x and to_y", await self.use("drag", fails=True, ref=self.ref(page, "Knob")))
+        self.assertIn("Give a ref, or both x and y", await self.use("drag", fails=True, to_x=5, to_y=5))
+        steps = [step["text"] for step in self.browser.state(browser.Viewer("1"))["steps"]]
+        self.assertIn('Right-clicked "File"', steps)
+        self.assertIn("Dragging did not work", steps)
 
 
 if __name__ == "__main__":

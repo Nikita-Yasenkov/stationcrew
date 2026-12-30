@@ -100,11 +100,11 @@
     if (!el || !el.isConnected) throw new Error(`${id} is not on the page any more. Call browser_snapshot for current refs.`);
     return el;
   }
-  // Where to click, in the main page's coordinates.
-  function point(id) {
+  // Where to click, in the main page's coordinates. still: measure where it is now, without scrolling it into view.
+  function point(id, still) {
     const el = find(id);
     if (el.disabled) throw new Error(`${id} is disabled.`);
-    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    if (!still) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const box = [...el.getClientRects()].find((r) => r.width > 0 && r.height > 0);
     if (!box) throw new Error(`${id} has no visible area to click.`);
     let x = box.left + box.width / 2, y = box.top + box.height / 2;

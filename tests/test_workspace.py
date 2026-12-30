@@ -2460,6 +2460,29 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         while await inside("document.querySelector('input').value") != "Hi there" and time.monotonic() < end:
             await asyncio.sleep(0.05)
         self.assertEqual(await inside("document.querySelector('input').value"), "Hi there")
+        # On a phone, a finger held still is a right-click; a quick tap stays a click.
+        await inside("window.got = []; for (const type of ['contextmenu', 'click']) addEventListener(type, (e) => got.push(type + ' ' + e.button + ' ' + e.clientX + ',' + e.clientY))")
+
+        async def touch_at(x: float, y: float, seconds: float) -> None:
+            box = await self.js("(b => [b.left, b.top, b.width / 1280])(document.querySelector('canvas').getBoundingClientRect())")
+            point = [{"x": box[0] + x * box[2], "y": box[1] + y * box[2]}]
+            await self.browser.cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": point}, self.tab.session)
+            await asyncio.sleep(seconds)
+            await self.browser.cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []}, self.tab.session)
+
+        await touch_at(300, 300, 0.8)
+        end = time.monotonic() + 5
+        while not await inside("got.length") and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        self.assertEqual(await inside("got.map((g) => g.split(' ').slice(0, 2).join(' '))"), ["contextmenu 2"])
+        x, y = map(float, (await inside("got[0]")).split()[2].split(","))
+        self.assertTrue(abs(x - 300) < 3 and abs(y - 300) < 3, (x, y))
+        await touch_at(300, 300, 0.05)
+        end = time.monotonic() + 5
+        while await inside("got.length") < 2 and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        self.assertEqual(await inside("got.slice(1).map((g) => g.split(' ').slice(0, 2).join(' '))"), ["click 0"])
         # The page asks something, and the answer goes back.
         await press_at(900, 200)
         await self.until("document.querySelector('.asks').offsetParent && document.activeElement.value === 'Sam'")
