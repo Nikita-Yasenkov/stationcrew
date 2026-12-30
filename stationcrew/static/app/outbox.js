@@ -58,7 +58,7 @@ export function post(chat, path, body, more) {
 // Those of the open chat, right above the message box.
 export function outbox() {
   const node = el("ul", { class: "outs", "aria-label": t("out.title") }), rows = new Map();
-  const row = (item) => el("li", {}, el("div", { class: "me" }, item.text), el("p", { class: "mute" }, t("out.waits"), " ", el("button", { type: "button", class: "take", onclick: () => end(item, { back: true }) }, t("out.back"))));
+  const row = (item) => el("li", {}, el("div", { class: "me" }, item.text || item.start?.name || ""), el("p", { class: "mute" }, t("out.waits"), " ", el("button", { type: "button", class: "take", onclick: () => end(item, { back: true }) }, t("out.back"))));
   return { node, draw(chat) {
     const mine = items.filter((item) => item.waits && item.chat === chat);
     for (const key of rows.keys()) if (!mine.some((item) => item.key === key)) rows.delete(key);

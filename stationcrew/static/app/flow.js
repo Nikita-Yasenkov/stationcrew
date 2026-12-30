@@ -1,18 +1,9 @@
 // The flow of one request: who got what, what came back, and who sent it back, from the user's message to the answer.
-import { t, el, icon, setText, setAttr, arrange, clock, agentName, plain } from "./util.js";
+import { t, el, setText, clock, plain } from "./util.js";
 import { itemsOf } from "./conversation.js";
-import { markdown } from "./markdown.js";
 import { showStatus } from "./status.js";
-import { NAMES } from "./models.js";
-import { planned, makePart, backText, whoText, headText } from "./flow-plan.js";
-
-// The last line for the master, such as STATUS: passed, says nothing new to the user. The lines of a list read better without their marks.
-const reportOf = (text) => (text || "").replace(/^[\s*_`]*STATUS[*_`]*:.*$/gim, "").replace(/^[\s*_`>-]*ITEM[*_`]*:[*_`]*\s*(.+)$/gm, (all, line) => `- ${line.replace(" | ", ": ")}`).trim() || text || "";
-// Its first line. After a heading, also the line below it.
-function lineOf(text) {
-  const [first = "", next = ""] = (text || "").split("\n").filter((line) => plain(line));
-  return /^\s*(#|\*\*[^*]+\*\*\s*$)/.test(first) && next ? `${plain(first)}: ${plain(next)}` : plain(first);
-}
+import { planned, partAt, headText } from "./flow-plan.js";
+import { makeLanes } from "./flow-steps.js";
 
 // The requests of a chat, oldest first: {key, text, at, until, end, rows, steps}. A row is {type, key, ...}:
 // "step" is one agent's run, "side" holds the runs of agents that worked at the same time, and "said" is the user or stationcrew.
@@ -30,6 +21,8 @@ export function requestsOf(events, chat) {
       add({ type: "said", key: item.key, who: "you", text: item.text, answer: !!item.told });
       continue;
     }
+    // The master started a flow because the user asked for it: from here on, that is what goes on.
+    if (item.type === "note" && item.flow) { requests.push(now = { key: item.key, text: item.task || item.text, at: item.at, until: null, end: "", rows: [], steps: 0 }); over = false; continue; }
     if (!now) continue;   // imported or older chats can begin in the middle
     if (item.goesOn) {
       // The user wrote something after a stop, and the master went on with the flow: that belongs to its request.
@@ -59,89 +52,12 @@ export function requestsOf(events, chat) {
   return requests;
 }
 
-function makeStep({ onOpen }) {
-  let step = null, open = false, drawn = "";
-  const status = el("span", { class: "st", role: "img" }), name = el("b"), by = el("span", { class: "mute by" }), where = el("span", { class: "where" }), round = el("span", { class: "where" }), time = el("span", { class: "num" });
-  const web = Object.assign(icon("globe"), { hidden: true }), hears = el("span", { class: "sr" });
-  const task = el("span", { class: "el mute" }), result = el("span", { class: "el" }), more = el("div", { class: "in-out" });
-  const button = el("button", { type: "button", class: "did-head", "aria-expanded": "false", onclick: () => { open = !open; show(); } },
-    el("span", { class: "row" }, name, by, where, round, web, hears, el("span", { class: "grow" }), time, icon("chevron-down")), task, result);
-  const part = (label, text) => text ? el("section", {}, el("h3", {}, label), markdown(text)) : null;
-  function show() {
-    setAttr(button, "aria-expanded", String(open));
-    more.hidden = !open;
-    if (!open) return;
-    const now = JSON.stringify([step.task, step.report, step.end, step.files, step.rounds?.length]);
-    if (now === drawn) return;
-    drawn = now;
-    more.replaceChildren(...[
-      part(t("chat.task"), step.does || step.task),
-      part(t(step.asked ? "flow.question" : "flow.result"), reportOf(step.report)),
-      ...(step.rounds || []).slice(0, -1).map((one, i) => el("details", {}, el("summary", {}, t("flow.round", { n: i + 1 })), markdown(reportOf(one.report)))).reverse(),
-      step.files?.length ? el("section", {}, el("h3", {}, t("flow.files")), el("ul", { class: "files" }, ...step.files.map((path) => el("li", {}, path)))) : null,
-      step.who && step.at ? el("button", { type: "button", class: "tb small", onclick: () => onOpen(step.who, step.back) }, icon("scroll-text"), t("fail.open")) : null,
-    ].filter(Boolean));
-  }
-  return Object.assign(el("div", { class: "step" }, status, el("div", { class: "did-box" }, button, more)), { draw(next) {
-    step = next;
-    const live = step.end === "run", did = step.title ? step.hint : lineOf(step.task), got = step.line || lineOf(reportOf(step.report));
-    setAttr(this, "class", `step ${step.end}${step.title ? " named" : ""}`);
-    if (step.here) this.dataset.here = ""; else delete this.dataset.here;
-    showStatus(status, step.end);
-    setText(name, step.title || (step.who ? agentName(step.who) : "stationcrew"));
-    setText(by, step.title ? whoText(step, NAMES[step.runtime]) : NAMES[step.runtime] || "");
-    round.hidden = !(step.rounds?.length > 1);
-    setText(round, round.hidden ? "" : t("flow.round", { n: step.rounds.length }));
-    web.toggleAttribute("hidden", !step.browser);
-    setText(hears, [step.browser && t("flow.browser"), step.title && backText(step, step.sendsTo)].filter(Boolean).map((text) => `, ${text}`).join(""));
-    where.hidden = !step.folder;
-    setText(where, step.folder || "");
-    if (live && step.at) time.dataset.since = step.at; else delete time.dataset.since;
-    setText(time, step.at && (step.until || live) ? clock(step.at, step.until) : "");
-    setText(task, did || (live && step.who === "master" ? t("flow.master") : ""));
-    task.hidden = !task.textContent;
-    setText(result, live ? "" : got);
-    result.hidden = !result.textContent;
-    show();
-  } });
-}
-
-function makeRow(row, actions) {
-  if (row.type === "step") {
-    const link = el("p", { class: "passed sent" }, icon("reply"), el("span")), step = makeStep(actions);
-    return Object.assign(el("li", {}, link, step), { draw(next) {
-      const back = next.returned && !next.title;   // a saved flow has arrows for that
-      link.hidden = !back;
-      setText(link.lastChild, back ? t("flow.returned", { agent: agentName(next.by) }) : "");
-      step.draw(next);
-    } });
-  }
-  if (row.type === "side") {
-    const steps = new Map(), list = el("ul", {});
-    return Object.assign(el("li", { class: "atonce" }, el("p", { class: "mute" }, icon("rows-2"), t("flow.side")), list), { draw(next) {
-      arrange(list, next.runs.map((run) => {
-        if (!steps.has(run.key)) steps.set(run.key, Object.assign(el("li"), { step: makeStep(actions) }));
-        const item = steps.get(run.key);
-        if (!item.firstChild) item.append(item.step);
-        item.step.draw(run);
-        return item;
-      }));
-    } });
-  }
-  if (row.type === "part") return makePart({ makeRow: (inner) => makeRow(inner, actions), choose: actions.choose });
-  const text = el("span");
-  return Object.assign(el("li", {}, el("p", { class: "passed" }, icon(row.who === "master" ? "crown" : row.who ? "user" : "corner-down-right"), text)), { draw(next) {
-    const words = plain(next.text);
-    setText(text, next.ok ? t("flow.ok") : next.who === "master" ? `${agentName("master")}: ${words}` : next.who ? t(next.answer ? "flow.answered" : "flow.said", { text: words }) : words);
-  } });
-}
-
 export function flowView({ onOpen }) {
-  let rows = new Map(), shown = "", chosen = "", requests = [], context = null, atEnd = true, drawnAt = "", item = 0, plan = null;   // item: which one of a list the user looks at. 0 is the current one
+  let shown = "", chosen = "", requests = [], context = null, atEnd = true, drawnAt = "", things = {}, plan = null;   // things: which one of a list the user looks at, by the part of the flow. Without one it is the current one
   const pick = el("select", { class: "in", "aria-label": t("flow.request"), onchange: () => { chosen = pick.value === requests.at(-1).key ? "" : pick.value; draw(); } });
   const about = el("p", { class: "about" }), count = el("span", { class: "mute" }), status = el("span", { class: "st", role: "img" }), time = el("span", { class: "num" });
   const head = el("div", { class: "note" }, status, count, el("span", { class: "grow" }), time);
-  const list = el("ol", { class: "flow", "aria-label": t("top.flow") }), none = el("p", { class: "mute pad" }), body = el("div", { class: "flowing", tabindex: 0, role: "region", "aria-label": t("top.flow") }, pick, about, list);
+  const steps = makeLanes({ onOpen, choose: (part, n) => { things[part] = n; draw(); } }, { "aria-label": t("top.flow") }), none = el("p", { class: "mute pad" }), body = el("div", { class: "flowing", tabindex: 0, role: "region", "aria-label": t("top.flow") }, pick, about, steps.node);
   const node = el("div", { class: "fill" }, head, none, body);
   const toEnd = () => { body.scrollTop = body.scrollHeight; };
   // A saved flow shows what is still to come, so there the step it is at stays in view.
@@ -149,7 +65,6 @@ export function flowView({ onOpen }) {
   function toHere() { const node = hereNow(); if (node) body.scrollTop += node.getBoundingClientRect().top - body.getBoundingClientRect().top - Math.max(0, (body.clientHeight - node.offsetHeight) / 2); }
   body.addEventListener("scroll", () => { atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 60; });
   new ResizeObserver(() => { if (atEnd && !plan) toEnd(); }).observe(body);
-  const actions = { onOpen, choose: (n) => { item = n; draw(); } };
 
   function draw() {
     const { chat, talk } = context, all = requestsOf(talk.events, chat);
@@ -162,7 +77,7 @@ export function flowView({ onOpen }) {
     if (!request) return;
     const key = `${chat.id} ${request.key}`, stay = atEnd || shown !== key;
     const fresh = shown !== key, before = fresh ? null : hereNow(), follow = fresh || !before || inView(before);
-    if (fresh) { rows = new Map(); shown = key; item = 0; drawnAt = ""; }
+    if (fresh) { steps.clear(); shown = key; things = {}; drawnAt = ""; }
     plan = talk.flows?.find((one) => `event-${one.n}` === request.key) || null;
     pick.hidden = requests.length < 2;
     const options = JSON.stringify(requests.map((item) => [item.key, item.text]));
@@ -178,16 +93,13 @@ export function flowView({ onOpen }) {
     if (live) time.dataset.since = request.at; else delete time.dataset.since;
     setText(time, request.until || live ? clock(request.at, request.until) : "");
     setText(about, plain(request.text));
-    const picture = plan && planned(request, plan);
-    if (picture && plan.item + 1 === item && plan.active) item = 0;   // the current one, so go on with it
-    arrange(list, (picture ? picture.rows(item) : request.rows).map((row) => {
-      if (!rows.has(row.key)) rows.set(row.key, makeRow(row, actions));
-      rows.get(row.key).draw(row);
-      return rows.get(row.key);
-    }));
+    about.hidden = !about.textContent;   // a flow can start without a word
+    const picture = plan && planned(request, plan), part = plan && partAt(plan);
+    if (part && plan.active && things[part.id] === plan.item + 1) delete things[part.id];   // the current one, so go on with it
+    steps.draw(picture ? picture.rows(things) : request.rows);
     if (picture) {
       const at = picture.at || (plan.done ? "done" : "");
-      if (follow && at !== drawnAt && !item) picture.at ? toHere() : toEnd();
+      if (follow && at !== drawnAt && !(part && things[part.id])) picture.at ? toHere() : toEnd();
       drawnAt = at;
     } else if (stay && last) toEnd();
   }

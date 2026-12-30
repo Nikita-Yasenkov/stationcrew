@@ -646,7 +646,7 @@ function build() {
   const start = startView({ onChoose: pickFolder, onProject: newProject, onPick: (button) => menuOpen() ? closeMenu() : projectMenu(button), onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };
   down = downScreen({ onTry: () => tick(true) });
-  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, place: () => placeOf() });
+  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, onFlow: toFlow, onFlows: () => openManage("team", "flows"), place: () => placeOf() });
   docked = dock({ onAnswer: answerHere, onOpen: toChat, place: () => placeOf() });
   work = workArea({ group: groupNow, narrow: () => !roomy(), onBack: leave, onChange: draw, onEmpty: () => { if (forTabs) { leave(); return; } side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onAct: act, onGive: giveMenu, onQuestion: (who) => { if (isDocked() || !roomy()) toChat(); log.focusCard(who); }, onFile: (path) => work.openFile(path), onTag: addTag });
   manage = manageArea({ onChange: () => {
@@ -654,12 +654,12 @@ function build() {
     if (!manage.area()) side = work.has() ? sideBefore : "chat";
     draw();
     if (left) box.focus();
-  }, tools: { project, group: groupNow, themes, keyRows } });
+  }, tools: { project, group: groupNow, themes, keyRows, toFlow } });
   const body = $("body"), chatPart = el("section", { class: "chat", "aria-label": t("top.back") });
   // The work side keeps at least 500 pixels.
   chatSize = grip({ vertical: true, label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
   toastFocus(() => { if (forTabs && side === "work") work.areas()[0]?.enter(); else box.focus(true); });
-  box = composer({ onSend: send, onStop: () => stop(openChat()), getModel, setModel, getTeam, place: () => placeOf() });
+  box = composer({ onSend: send, onStop: () => stop(openChat()), onFlows: () => openManage("team", "flows"), getModel, setModel, getTeam, place: () => placeOf() });
   outs = outbox();
   chatPart.append(start.node, name, log.node, docked.node, outs.node, box.node);
   body.append(chatPart, chatSize.node, work.node, manage.node);
@@ -745,6 +745,13 @@ function announce() {
       }
     }
   }
+}
+// Puts a flow into the message box, to start or change it. While the team is at work in this chat, into a new one.
+async function toFlow(choice) {
+  if (!await manage.close()) return;
+  const chat = openChat();
+  if (chat && (chat.working || chat.jobs?.length)) { setFlow(NEW, choice.make ? choice : { ...choice, instead: {} }); newChat(); } else box.flow(choice);
+  toChat();
 }
 function newChat() {
   if (location.hash === "#/new") opened(); else location.hash = "#/new";

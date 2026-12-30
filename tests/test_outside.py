@@ -45,6 +45,7 @@ OPEN = {
     "POST /api/chats/{chat_id}/agents/{alias}/{action}", "GET /api/folders", "GET /api/models/{runtime}", "POST /api/attachments", "GET /api/attachments/{key}",
     "POST /api/attachments/{key}/discard", "GET /api/voice", "WS /api/voice/listen",
     "GET /api/push", "POST /api/push", "POST /api/push/off", "POST /api/push/test", "GET /api/news", "GET /api/presets", "GET /api/flows",
+    "POST /api/flows/{flow_id}/{what}",  # only undo: test_a_phone_can_only_undo_a_flow
 }
 
 
@@ -154,8 +155,8 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
                 continue
             path = route.path
             for method in ["WS"] if isinstance(route, WebSocketRoute) or not hasattr(route, "methods") else sorted(route.methods - {"HEAD"}):
-                filled = path.replace("{action}", "stop") if "agents" in path else path.replace("{action}", "install")
-                for name in ("chat_id", "alias", "key", "runtime", "skill_id", "project_id", "variable_id", "provider", "name", "terminal_id", "device_id"):
+                filled = path.replace("{action}", "stop") if "agents" in path else path.replace("{action}", "install").replace("{what}", "undo")
+                for name in ("chat_id", "flow_id", "alias", "key", "runtime", "skill_id", "project_id", "variable_id", "provider", "name", "terminal_id", "device_id"):
                     filled = filled.replace("{%s}" % name, "x1")
                 if any(method == one and pattern.fullmatch(filled) for one, pattern in outside.ALLOWED):
                     allowed.add(f"{method} {path}")
@@ -170,6 +171,14 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         for path in ("/static/logo.svg", "/static/app/../../server.py", "/static/app/%2e%2e/%2e%2e/server.py", "//api/variables", "/api/chats/x/../../variables", "/mcp/browser/x",
                      "/static/app/%5c%5cevil%5cshare%5cx", "/static/app/C:/x", "/static/app//evil/share", "/static/app/.hidden"):
             self.assertIn((await phone.get(path)).status_code, {403, 404}, path)
+
+    async def test_a_phone_can_only_undo_a_flow(self) -> None:
+        phone = await self.pair()
+        for what in ("rename", "copy", "remove", "restore"):
+            self.assertEqual((await phone.post(f"/api/flows/build/{what}", json={"name": "x"}, headers={"origin": FAR})).status_code, 403, what)
+        with mock.patch.object(agents, "change_flows", return_value=None) as change:
+            got = await phone.post("/api/flows/build/undo", json={"version": 3}, headers={"origin": FAR})
+        self.assertEqual((got.status_code, change.call_args.args[1:]), (200, ("build", 3)))
 
     async def test_nobody_can_shut_the_door(self) -> None:
         port, now = outside.status()["port"], asyncio.get_running_loop()

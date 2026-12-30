@@ -237,7 +237,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             chats.update_chat(number, count=len(rows), read=len(rows), last_kind=events[-1][0], last_text=events[-1][2])
 
-    def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "", files: list[str] | None = None, again: bool = False, flow: str = "", instead: dict[str, str] | None = None) -> dict[str, Any]:
+    def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "", files: list[str] | None = None, again: bool = False, flow: str = "", instead: dict[str, str] | None = None, make: str = "") -> dict[str, Any]:
         if self.send_error:
             raise agents.AgentError(self.send_error)
         self.sent.append((number, message))

@@ -5,6 +5,7 @@ import { questionCard, failureCard, jobCard, silentCard, signCard, pageCard } fr
 import { showStatus, endOf, questions, silent, signs, pagesOf } from "./status.js";
 import { sentTags } from "./tags.js";
 import { turnsOf, worthShowing, timeBar } from "./times.js";
+import { flowCard } from "./flow-card.js";
 
 // Turns the saved events into what is shown: messages, and one group of runs for agents that worked together.
 export function itemsOf(events, chat) {
@@ -43,7 +44,7 @@ export function itemsOf(events, chat) {
       const run = items.flatMap((item) => item.runs || []).findLast((item) => item.who === e.to && item.end === "ask");
       if (run) run.end = "ok";
     }
-    const item = { key: `event-${e.n}`, type: e.kind, who: e.who, text: e.text, at: e.at, again: e.again, step: e.step, item: e.item, going: e.going, ok: e.ok, flow: e.flow, goesOn: e.goes_on };
+    const item = { key: `event-${e.n}`, type: e.kind, who: e.who, text: e.text, at: e.at, again: e.again, step: e.step, item: e.item, going: e.going, ok: e.ok, flow: e.flow, goesOn: e.goes_on, task: e.task, plan: e.plan, makes: e.makes };
     if (e.kind === "user" || e.kind === "answer") item.tags = e.files;
     if (e.kind === "ask") Object.assign(item, { question: e.question, options: e.options });
     if (e.kind === "user" && before?.kind === "ask" && !e.flow) item.told = before.who;
@@ -111,14 +112,15 @@ function makeRuns(actions) {
     }));
   } });
 }
-function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap, onHand, onShow, place }) {
+function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap, onHand, onShow, onFlow, onFlows, place }) {
   const who = (name) => el("span", { class: "sr" }, name + ": ");
   if (item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })), sentTags(item.tags, place().chat));
-  if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text, item.flow ? el("p", { class: "with" }, icon("split"), item.flow) : null, sentTags(item.tags, place().chat));
+  if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text, item.flow || item.makes !== undefined ? el("p", { class: "with" }, icon("split"), item.flow || (item.makes ? t("flow.change", { name: item.makes }) : t("flow.new"))) : null, sentTags(item.tags, place().chat));
   if (item.type === "job") return jobCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "silent") return silentCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "sign") return signCard({ ...item, onSwap, onOpen: () => onOpenRun(item.who[0]) });
   if (item.type === "page") return pageCard({ who: item.who, onHand, onShow });
+  if (item.plan) return flowCard({ plan: item.plan, onFlow, onFlows });
   if (item.type === "note") return el("p", { class: "mute" }, item.text);
   if (item.type === "stopped") {
     if (item.end !== "fail") return el("p", { class: "said" }, icon("circle-stop"), el("span", {}, item.text), item.resume ? el("button", { type: "button", class: "tb small", onclick: () => onAnswer(t("job.goOn"), {}, [], true) }, t("toast.resume")) : null);

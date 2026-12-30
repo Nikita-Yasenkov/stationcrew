@@ -1,30 +1,37 @@
-// The flow a message starts: the button in the message box, and what is shown above the text once one is chosen.
-import { t, el, icon, iconButton, api, setText, agentName } from "./util.js";
+// The flow a message starts, makes or changes: the button in the message box, and what is shown above the text once one is chosen.
+import { t, el, icon, iconButton, setText, agentName, AWAY } from "./util.js";
 import { openMenu, closeMenu, menuOpen } from "./menu.js";
 import { flowOf, setFlow } from "./views.js";
+import { flowsNow, flowById, loadFlows, onFlows } from "./flow-book.js";
+import { needsText, joinsText, sentence } from "./flow-plan.js";
 import { presets } from "./models.js";
 import { say } from "./say.js";
 
-let offered = null, asked = null;   // what the server offers, kept for all chats
-const loadFlows = () => asked ||= api("flows").then((got) => { offered = got.flows; }).finally(() => { asked = null; });
-
+// What is chosen is kept with the message: {id, name, instead} to start a flow, or {make, name}, with "new" or the id of the flow to change.
 // whose() names the message being written, and place() the project it is for. changed() runs when a flow was chosen or left out.
-export function flowPick({ field, whose, place, changed }) {
+export function flowPick({ field, whose, place, changed, onAll }) {
   const button = el("button", { type: "button", class: "ib", "aria-label": t("flow.start"), title: t("flow.start"), "aria-haspopup": "menu", "aria-expanded": "false", onclick: open }, icon("split"));
   const name = el("b", { class: "el grow" }), needs = el("p", { class: "mute" }), joins = el("p", { class: "mute" }), swaps = el("div", { class: "swaps" }), wrong = el("p", { class: "wrong", role: "alert" });
-  const node = el("section", { class: "starts", "aria-label": t("flow.start"), hidden: true }, el("div", { class: "row" }, icon("split"), name, iconButton("x", t("flow.leave"), () => { setFlow(whose(), null); draw(); changed(); field.focus(); })), needs, joins, swaps);
-  let drawn = "";
+  const node = el("section", { class: "starts", "aria-label": t("flow.start"), hidden: true }, el("div", { class: "row" }, icon("split"), name, iconButton("x", t("flow.leave"), () => pick(null))), needs, joins, swaps);
+  let drawn = "", failed = false;
+  const pick = (choice) => { setFlow(whose(), choice); draw(); changed(); field.focus(); };
   // Until the server has answered, only the name is known.
-  const now = () => { const saved = flowOf(whose()); return saved ? { flow: offered?.find((item) => item.id === saved.id) || { id: saved.id, name: saved.name, about: "", new: [], removed: [] }, instead: saved.instead || {} } : null; };
+  function now() {
+    const saved = flowOf(whose());
+    if (!saved) return null;
+    return saved.make ? { make: saved.make, title: saved.make === "new" ? t("flow.new") : t("flow.change", { name: flowById(saved.make)?.name || saved.name }) }
+      : { title: flowById(saved.id)?.name || saved.name, flow: flowById(saved.id), instead: saved.instead || {} };
+  }
 
   async function open() {
     if (menuOpen()) { closeMenu(); return; }
     try { await loadFlows(); } catch { say(t("app.error")); return; }
     if (!button.isConnected) return;
-    const chosen = flowOf(whose())?.id;
+    const chosen = flowOf(whose()), root = place().root;
     openMenu(button, [
       { head: t("flow.start") },
-      ...offered.map((flow) => ({ label: flow.name, title: flow.project && !place().root ? t("flow.noProject") : flow.about, checked: flow.id === chosen, off: flow.project && !place().root, run: () => { setFlow(whose(), { id: flow.id, name: flow.name, instead: {} }); draw(); changed(); field.focus(); } })),
+      ...flowsNow().map((flow) => ({ label: flow.name, title: flow.project && !root ? t("flow.noProject") : flow.about, checked: flow.id === chosen?.id, off: flow.project && !root, run: () => pick({ id: flow.id, name: flow.name, instead: {} }) })),
+      "-", { icon: "plus", label: t("flow.newMenu"), run: () => pick({ make: "new", name: "" }) }, ...(AWAY ? [] : [{ icon: "split", label: t("flow.all"), run: onAll }]),
     ], t("flow.start"));
   }
   function swap({ agent, steps }, instead) {
@@ -34,7 +41,7 @@ export function flowPick({ field, whose, place, changed }) {
     return el("div", { class: "row wrap" }, el("label", { for: id }, t("flow.gone", { agent: agentName(agent), steps: steps.join(", ") })), box);
   }
   function draw() {
-    if (flowOf(whose()) && !offered && !asked) loadFlows().then(() => { draw(); changed(); }).catch(() => {});
+    if (flowOf(whose()) && !flowsNow() && !failed) loadFlows().catch(() => { failed = true; });
     const at = now(), told = JSON.stringify([whose(), at, presets().map((item) => item.name)]);
     if (told === drawn) return;
     drawn = told;
@@ -43,26 +50,30 @@ export function flowPick({ field, whose, place, changed }) {
     wrong.remove();
     if (!at) { swaps.replaceChildren(); return; }
     const { flow, instead } = at, focused = document.activeElement?.id;
-    setText(name, flow.name);
-    needs.hidden = !flow.about;
-    if (flow.about) setText(needs, `${flow.about}. ${t(flow.each ? "flow.needsEach" : "flow.needs", { n: flow.runs, each: flow.each, thing: flow.thing })}`);
-    setText(joins, flow.new.length ? t("flow.joins", { agents: flow.new.map(agentName).join(", ") }) : "");
+    setText(name, at.title);
+    setText(needs, at.make ? t(at.make === "new" ? "flow.newNote" : "flow.changeNote") : flow ? [sentence(flow.about), needsText(flow)].filter(Boolean).join(" ") : flowsNow() ? t("flow.noMore") : "");
+    needs.hidden = !needs.textContent;
+    setText(joins, flow ? joinsText(flow) : "");
     joins.hidden = !joins.textContent;
-    swaps.replaceChildren(...flow.removed.map((gone) => swap(gone, instead)));
+    swaps.replaceChildren(...(flow?.removed || []).map((gone) => swap(gone, instead)));
     if (focused && swaps.querySelector(`#${CSS.escape(focused)}`)) swaps.querySelector(`#${CSS.escape(focused)}`).focus();
   }
+  onFlows(() => { draw(); changed(); });
   return {
-    node, button, draw,
-    name: () => now()?.flow.name || "",
+    node, button, draw, pick,
+    // What the message box asks for, if a flow is chosen.
+    asks() { const at = now(); return !at ? "" : at.make ? t(at.make === "new" ? "flow.newBox" : "flow.changeBox") : at.flow?.ask || t("flow.addBox"); },
+    // A flow that asks for nothing can start without a word.
+    bare: () => { const flow = now()?.flow; return !!flow && !flow.ask; },
     // Whether the message can be sent: somebody has to do every step.
     ready() {
-      const at = now(), open = at?.flow.removed.find((gone) => !at.instead[gone.agent]);
+      const at = now(), open = at?.flow?.removed.find((gone) => !at.instead[gone.agent]);
       if (!open) return true;
       setText(wrong, t("flow.chooseFirst", { agent: agentName(open.agent) }));
       node.append(wrong);
       swaps.querySelector(`#${CSS.escape(`swap-${open.agent}`)}`)?.focus();
       return false;
     },
-    sending: () => { const saved = flowOf(whose()); return saved ? { flow: saved.id, instead: saved.instead } : {}; },
+    sending: () => { const saved = flowOf(whose()); return !saved ? {} : saved.make ? { make: saved.make } : { flow: saved.id, instead: saved.instead }; },
   };
 }
