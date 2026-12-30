@@ -1,6 +1,7 @@
 // A workbook or a CSV as a table. Only the rows and columns on the screen are in the page; the rest stays with the worker.
 import { t, el, setText, setAttr } from "./util.js";
 import { cover } from "./cover.js";
+import { toast } from "./toast.js";
 
 const ROW = 26, HEAD = 26, SIDE = 56, BLOCK = 200, MOST = 600000;   // more rows would be taller than browsers allow
 const AGAIN = 3000, PATIENCE = 60000;
@@ -9,16 +10,19 @@ let ids = 0;
 // How this computer writes a short date. Excel leaves that open in the file.
 const dateFormat = () => new Intl.DateTimeFormat(undefined, { year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date()).map(({ type, value }) => ({ year: "yyyy", month: "mm", day: "dd" }[type] || value)).join("").replace(/[^ymd./\- ]/g, "");
 
-// show({url, key, table, old}) or show({text, key, table}) shows a file, and with another key its next version at the same place.
-export function sheetView({ label, extra }) {
+// save(change) saves a cell, and undo() the last change; without them the table can only be read. show({url, key, table, old, edit}) or show({text, key, table}) shows a file, and with another key its next version at the same place.
+export function sheetView({ label, extra, save, undo }) {
   const id = `sheet${++ids}`, spot = el("span", { class: "spot" }), value = el("output", { class: "formula", tabindex: 0, "aria-label": t("sheet.cell") });
+  const field = el("input", { class: "in formula", type: "text", hidden: true, "aria-label": t("sheet.cell"), title: t("sheet.how"), autocomplete: "off", autocapitalize: "off", spellcheck: "false" }), result = el("span", { class: "mute result el", hidden: true });
   const top = el("div", { class: "grid-top", role: "row", "aria-rowindex": 1 }), inner = el("div", { class: "grid-all", role: "presentation" }, top);
   const box = el("div", { class: "grid", tabindex: 0, role: "grid", "aria-label": label, "aria-readonly": "true" }, inner);
   const tabs = el("div", { class: "sheets", role: "tablist", "aria-label": t("sheet.sheets") });
   const cape = cover(() => box.focus()), about = el("p", { class: "mute sheet-about", role: "status" });
-  const node = el("div", { class: "doc-view" }, el("div", { class: "cell-bar" }, spot, value, extra), cape.line, about, el("div", { class: "stage" }, box, cape.over), tabs);
+  const node = el("div", { class: "doc-view" }, el("div", { class: "cell-bar" }, spot, value, field, result, extra), cape.line, about, el("div", { class: "stage" }, box, cape.over), tabs);
   let worker = null, jobs = new Map(), number = 0, wanted = null, shown = null, busy = "", broken = "", failedAt = 0, ended = false;
   let book = null, at = 0, starts = [0], blocks = new Map(), drawn = new Map(), places = new Map(), frame = 0;
+  // editing is the cell being typed in, as "row col".
+  let editable = false, editing = "", saving = false;
   about.hidden = tabs.hidden = true;
 
   /* ---------- the worker ---------- */
@@ -45,13 +49,17 @@ export function sheetView({ label, extra }) {
         bytes = await res.arrayBuffer();
       }
       late = setTimeout(() => { for (const job of next.waiting.values()) job.fail(new Error("large")); }, PATIENCE);
-      const got = await ask(next, { job: "open", bytes, text: file.text, table: file.table, old: file.old, date: dateFormat() }, bytes && [bytes]);
+      const got = await ask(next, { job: "open", bytes, text: file.text, table: file.table, old: file.old, edit: !!file.edit, date: dateFormat(), comma: (1.5).toLocaleString().includes(",") }, bytes && [bytes]);
       if (ended) { next.end(); return; }
       const name = book?.sheets[at]?.name;
       keep();
       worker?.end();
       worker = next;
       book = got;
+      editable = !!file.edit;
+      field.hidden = !editable;
+      value.hidden = editable;
+      setAttr(box, "aria-readonly", !editable);
       shown = file.key;
       failedAt = 0;
       cape.warn("");
@@ -87,6 +95,7 @@ export function sheetView({ label, extra }) {
   }
   function pick(which) {
     if (which !== at) keep();
+    if (which !== at) editing = "";
     at = which;
     blocks = new Map();
     [...tabs.children].forEach((tab, i) => { setAttr(tab, "aria-selected", i === at); tab.tabIndex = i === at ? 0 : -1; });
@@ -177,9 +186,55 @@ export function sheetView({ label, extra }) {
   function drawValue() {
     const { name, cell } = current();
     setText(spot, name);
+    if (editable) {
+      const has = !!cell?.formula && !cell.waits;
+      if (!editing && !saving && field.value !== (cell?.typed || "")) field.value = cell?.typed || "";
+      result.hidden = !has;
+      setText(result, has ? `→ ${cell.text}` : "");
+      field.disabled = !count();
+      return;
+    }
     // The formula, and what comes out of it.
     setText(value, cell ? cell.formula && !cell.waits ? `${cell.formula}  →  ${cell.text}` : cell.text : "");
   }
+
+  /* ---------- changing a cell ---------- */
+  function edit(text) {
+    if (!editable || saving || !count()) return;
+    const { row, col } = placeOf();
+    field.focus();
+    if (text !== undefined) { field.value = text; editing = `${at} ${row} ${col}`; }
+    field.setSelectionRange(field.value.length, field.value.length);
+  }
+  function drop() { editing = ""; drawValue(); }
+  // Resolves to true when nothing is left to save. What can't be saved stays in the field.
+  let job = null;   // leaving the field and clicking a cell happen together, and are one save
+  const commit = () => job ||= saveCell().finally(() => { job = null; });
+  async function saveCell() {
+    if (!editing) return true;
+    const [sheetAt, row, col] = editing.split(" ").map(Number), text = field.value, name = book.sheets[sheetAt].name, was = blocks.get(Math.floor(row / BLOCK))?.[row % BLOCK]?.cells[col];
+    if (sheetAt === at && text === (was?.typed || "")) { drop(); return true; }
+    saving = true;
+    field.readOnly = true;
+    node.classList.add("saving");
+    let good = false, error = "";
+    try { const change = await ask(worker, { job: "typed", sheet: sheetAt, row, col, text }); await save({ ...change, sheet: name }); good = true; } catch (problem) { error = problem instanceof TypeError ? t("file.notSaved") : problem.message; }
+    saving = field.readOnly = false;
+    node.classList.remove("saving");
+    if (good) editing = "";
+    else if (!ended) { toast(error); go(row, col); field.focus(); }
+    return good;
+  }
+  async function done(down, right) { const { row, col } = placeOf(); if (await commit()) { box.focus(); go(row + down, col + right); } }
+  field.addEventListener("input", () => { const { row, col } = placeOf(); editing ||= `${at} ${row} ${col}`; });
+  field.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    if (e.key === "Enter" || (e.key === "Tab" && editing)) { e.preventDefault(); done(...(e.key === "Tab" ? [0, e.shiftKey ? -1 : 1] : [e.shiftKey ? -1 : 1, 0])); }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); drop(); box.focus(); }
+  });
+  // Going on to something else in stationcrew saves. Another window doesn't.
+  field.addEventListener("blur", () => { if (document.hasFocus() && !ended && node.isConnected) commit(); });
+  box.addEventListener("dblclick", () => edit());
 
   /* ---------- going from cell to cell ---------- */
   function go(row, col) {
@@ -195,8 +250,13 @@ export function sheetView({ label, extra }) {
     draw();
   }
   box.addEventListener("keydown", (e) => {
+    if (editable && count() && !e.isComposing) {
+      const mod = e.ctrlKey || e.metaKey;
+      const act = mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z" ? undo : mod ? null : e.key === "Enter" || e.key === "F2" ? edit : e.key === "Delete" || e.key === "Backspace" ? () => { edit(""); done(0, 0); } : e.key.length === 1 && !e.altKey && e.key !== " " ? () => edit(e.key) : null;
+      if (act) { e.preventDefault(); act(); return; }
+    }
     if (!count() || e.altKey) return;
-    const { row, col } = placeOf(), ctrl = e.ctrlKey || e.metaKey, page = Math.max(1, Math.floor(box.clientHeight / ROW) - 2), joined = joinedAt(row, col), end = [count() - 1, sheet().columns.length - 1];
+    const { row, col } = placeOf(), ctrl = e.ctrlKey || e.metaKey, page = Math.max(1, Math.floor(box.clientHeight / ROW) - 2), joined = joinedAt(row, col), end = sheet().used.map((n) => Math.max(0, n - 1));
     const to = {
       ArrowDown: ctrl ? [end[0], col] : [(joined?.bottom ?? row) + 1, col], ArrowUp: ctrl ? [0, col] : [row - 1, col], ArrowRight: ctrl ? [row, end[1]] : [row, (joined?.right ?? col) + 1], ArrowLeft: ctrl ? [row, 0] : [row, col - 1],
       PageDown: [row + page, col], PageUp: [row - page, col], Home: ctrl ? [0, 0] : [row, 0], End: ctrl ? end : [row, end[1]],
@@ -206,7 +266,7 @@ export function sheetView({ label, extra }) {
     e.stopPropagation();
     go(...to);
   });
-  box.addEventListener("click", (e) => { const cell = e.target.closest("[data-r]"); if (cell && getSelection().isCollapsed) go(+cell.dataset.r, +cell.dataset.c); });
+  box.addEventListener("click", async (e) => { const cell = e.target.closest("[data-r]"); if (cell && getSelection().isCollapsed && await commit()) go(+cell.dataset.r, +cell.dataset.c); });
   box.addEventListener("copy", (e) => { const { cell } = current(); if (!getSelection().isCollapsed || !cell) return; e.clipboardData.setData("text/plain", cell.text); e.preventDefault(); });
   box.addEventListener("scroll", () => { keep(); later(); }, { passive: true });
   new ResizeObserver(() => { if (!ended && book && box.clientWidth) { back(); later(); } }).observe(box);
@@ -216,6 +276,7 @@ export function sheetView({ label, extra }) {
     node,
     focus: () => box.focus(),
     show(file) { wanted = file; load(); },
+    dirty: () => !!editing,
     scrollBack() { if (book && box.clientWidth) { back(); draw(); } },
     end() { ended = true; worker?.end(); cancelAnimationFrame(frame); },
   };

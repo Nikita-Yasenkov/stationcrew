@@ -431,6 +431,9 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .cell-bar { flex: none; display: flex; align-items: center; gap: 12px; min-height: 39px; padding: 5px 12px 5px 16px; border-bottom: 1px solid var(--line); }
 .spot { flex: none; min-width: 48px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .formula { flex: 1; max-height: 63px; overflow: auto; font-family: var(--mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.in.formula { height: 29px; white-space: nowrap; }
+.result { flex: 0 1 auto; max-width: 30%; }
+.saving .in.formula { opacity: .6; }
 .sheet-about { flex: none; padding: 6px 16px; border-bottom: 1px solid var(--line); }
 .grid { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; background: var(--bg); font-size: 13px; line-height: 25px; }
 .grid:focus-visible { outline-offset: -2px; }
@@ -457,6 +460,7 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
   .pdf-tools .in { height: 40px; font-size: 16px; }
   .pdf-find .in { max-width: none; }
   .sheet { height: 44px; }
+  .in.formula { height: 40px; font-size: 16px; }
   .pdf-tools > .tb, .cell-bar > .tb { display: none; }   /* it is in the menu too */
 }
 .code { flex: 1; min-width: 0; min-height: 0; overflow: hidden; position: relative; }

@@ -7,11 +7,14 @@ import hashlib
 import os
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import agents
+from . import cells
+from . import copies
 from . import edits
 from . import programs
 from . import team
@@ -42,6 +45,10 @@ WORDS = (".docx", ".docm")
 
 class FileError(Exception):
     """Raised for user-facing explorer errors."""
+
+
+class Changed(FileError):
+    """Raised when a document is no longer the version the user was looking at."""
 
 
 class TooLarge(FileError):
@@ -358,11 +365,11 @@ def open_path(root: str, path: str, seen: float = 0, exact: bool = False, group:
         if full.suffix.lower() in IMAGES:
             return {**out, "kind": "image"}
         if full.suffix.lower() == ".pdf":
-            return {**out, "kind": "pdf"}
+            return {**out, "kind": "pdf", "original": copies.original(full, stat.st_mtime)}
         if full.suffix.lower() in SHEETS:
-            return {**out, "kind": "sheet"}
+            return {**out, "kind": "sheet", "original": copies.original(full, stat.st_mtime)}
         if full.suffix.lower() in WORDS:
-            return {**out, "kind": "word"}
+            return {**out, "kind": "word", "original": copies.original(full, stat.st_mtime)}
         with full.open("rb") as fh:
             raw = fh.read(TEXT_LIMIT)
     except OSError as exc:
@@ -388,6 +395,11 @@ def document(root: str, path: str, seen: float) -> tuple[Path, str]:
         raise FileError("This file has changed.")
     if suffix == ".pdf":
         return full, "application/pdf"
+    _measure(full, modified)
+    return full, "application/octet-stream"
+
+
+def _measure(full: Path, modified: float) -> None:
     key = str(full), modified
     if key not in _measured:
         if len(_measured) > 100:
@@ -395,7 +407,78 @@ def document(root: str, path: str, seen: float) -> tuple[Path, str]:
         _measured[key] = unpack.fits(full)
     if not _measured[key]:
         raise TooLarge("This file is too large to be shown here.")
-    return full, "application/octet-stream"
+
+
+def _opened_elsewhere(full: Path) -> bool:
+    """Excel, Word and LibreOffice put a file beside one that is open. On Windows the file itself is locked too."""
+    names = [f"~${full.name}", f"~${full.name[2:]}", f".~lock.{full.name}#"]
+    return any((full.parent / name).exists() for name in names)
+
+
+def change_document(root: str, path: str, seen: float, make: Callable[[Path, bytes], bytes]) -> dict[str, Any]:
+    """Replace a document, but only the version the user was looking at. make gets it as it is, and returns the new one."""
+    full = _exact(root, path)[1]
+    newer = "This file was changed by someone else in the meantime, so your change was not saved. Look at the new version and try again."
+    taken = f"{full.name} is open in another program. Close it there, then try again."
+    try:
+        if full.stat().st_mtime != seen:
+            raise Changed(newer)
+        if full.suffix.lower() != ".pdf":
+            _measure(full, seen)
+        old = full.read_bytes()
+        new = make(full, old)
+        with SAVE_LOCK:
+            if new == old:
+                return {"modified": seen, "original": copies.original(full, seen)}
+            if _opened_elsewhere(full):
+                raise FileError(taken)
+            # Written in place, so the file keeps its permissions and links to it still work.
+            with full.open("r+b") as fh:
+                if fh.read() != old:
+                    raise Changed(newer)
+                copies.before(full, old)
+                try:
+                    fh.seek(0)
+                    fh.write(new)
+                    fh.truncate()
+                    fh.flush()
+                except OSError:
+                    fh.seek(0)
+                    fh.write(old)
+                    fh.truncate()
+                    raise
+            modified = full.stat().st_mtime
+            copies.after(full, new, modified)
+            return {"modified": modified, "original": copies.original(full, modified)}
+    except FileNotFoundError as exc:
+        raise FileError("This file was deleted.") from exc
+    except PermissionError as exc:
+        raise FileError(taken if os.name == "nt" else f"Can't save {full.name}: {exc.strerror}") from exc
+    except OSError as exc:
+        raise FileError(f"Can't save {full.name}: {exc.strerror}") from exc
+
+
+def change_cell(root: str, path: str, seen: float, sheet: str, cell: str, kind: str, value: Any) -> dict[str, Any]:
+    def make(full: Path, old: bytes) -> bytes:
+        if full.suffix.lower() not in (".xlsx", ".xlsm"):
+            raise FileError("Only .xlsx and .xlsm files can be changed here.")
+        try:
+            return cells.change(old, sheet, cell, kind, value)
+        except cells.CellError as exc:
+            raise FileError(str(exc)) from exc
+
+    return change_document(root, path, seen, make)
+
+
+def go_back(root: str, path: str, seen: float, which: str) -> dict[str, Any]:
+    """Undo the last change, or all since the first copy. The version before this step becomes the last copy, so this can be undone too."""
+    def make(full: Path, old: bytes) -> bytes:
+        found = copies.get(full, which, old)
+        if found is None:
+            raise Changed("This file has changed since then, so going back would lose the newer changes.")
+        return found
+
+    return change_document(root, path, seen, make)
 
 
 def launch(root: str, path: str) -> None:

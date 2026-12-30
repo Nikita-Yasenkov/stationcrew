@@ -197,7 +197,7 @@ export function fileView(path, { onOpen, onTag }) {
   const button = (label, onclick, more = {}) => el("button", { type: "button", class: `tb small ${more.pri ? "pri" : ""}`, title: more.title, onclick }, label);
   function compare(on) { wanted = on; show(); bars.querySelector("button")?.focus(); }
   function listBars() {
-    if (!doc?.state) return [];
+    if (!doc?.state) return doc?.info?.original && !doc.gone && !error ? [{ key: `original ${doc.info.original}`, icon: "pencil", text: t("file.original", { at: new Date(doc.info.original).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) }), buttons: () => [button(t("file.toOriginal"), () => back("first"))] }] : [];
     const { theirs, by } = doc;
     if (theirs) return [{ key: `both ${comparing ? 1 : 0} ${conflictText(theirs.by)}`, icon: "triangle-alert", text: conflictText(theirs.by), buttons: () => [
       button(t(comparing ? "file.back" : "file.compare"), () => compare(!comparing)),
@@ -248,13 +248,29 @@ export function fileView(path, { onOpen, onTag }) {
     try { await api("files/launch", at(got)); toast(t("toast.launched")); } catch (problem) { toast(problem instanceof TypeError ? t("app.error") : problem.message); }
   }
   const launchButton = (small) => el("button", { type: "button", class: `tb ${small || ""}`, onclick: launch }, t("file.launch"));
+  // Changes to a document are saved right away. The version it was made from goes along, so nobody's newer one is lost.
+  async function sendChange(to, body) {
+    const got = await api(`files/${to}`, { ...at(doc.info), v: doc.info.modified, ...body });
+    Object.assign(doc.info, got);   // the next change starts from this version, even before it is read again
+    read();
+  }
+  async function change(cell) {
+    await sendChange("cell", cell);
+    toast(t("sheet.saved", { cell: cell.cell }), () => back("last"));
+  }
+  async function back(which) {
+    const from = doc;
+    try { await sendChange("back", { which }); } catch (problem) { failed(problem); return; }
+    toast(t(which === "first" ? "toast.original" : "toast.undone"), () => { if (doc === from) back("last"); });
+    focus();
+  }
   // A PDF, a Word file or a table, in a viewer of its own. A table shows text that isn't saved yet too.
   function showPaper(got) {
     const kind = { pdf: pdfView, word: wordView }[got.kind] || sheetView;
-    if (paper?.kind !== kind) { dropPaper(); paper = { kind, ...kind({ label: path, extra: launchButton("small") }) }; main.append(paper.node); }
+    if (paper?.kind !== kind) { dropPaper(); paper = { kind, ...kind({ label: path, extra: launchButton("small"), save: change, undo: () => back("last") }) }; main.append(paper.node); }
     paper.node.hidden = false;
     if (doc.dirty && doc.state.doc !== paper.typed) { paper.typed = doc.state.doc; texts += 1; }
-    paper.show(doc.dirty ? { text: textOf(doc), key: `text ${texts}`, table: true } : { url: `/api/files/document?${query({ ...at(got), v: got.modified })}`, key: `${got.full} ${got.modified}`, size: got.size, table: isTable(path), old: /\.xls$/i.test(path) });
+    paper.show(doc.dirty ? { text: textOf(doc), key: `text ${texts}`, table: true } : { url: `/api/files/document?${query({ ...at(got), v: got.modified })}`, key: `${got.full} ${got.modified}`, size: got.size, table: isTable(path), old: /\.xls$/i.test(path), edit: got.kind === "sheet" && /\.xls[xm]$/i.test(got.name) });
     if (place !== node.parentNode) { paper.scrollBack(); place = node.parentNode; }
   }
   function dropPaper() { paper?.end(); paper?.node.remove(); paper = null; }

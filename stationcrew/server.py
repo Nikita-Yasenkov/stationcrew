@@ -586,6 +586,38 @@ def get_document(root: str, path: str, v: float) -> FileResponse:
     return FileResponse(full, media_type=kind, headers=SANDBOX)
 
 
+class DocumentBody(BaseModel):
+    root: str
+    path: str = Field(min_length=1)
+    v: float  # the version the user was looking at
+
+
+class CellBody(DocumentBody):
+    sheet: str
+    cell: str = Field(max_length=10)
+    kind: Literal["number", "text", "bool", "formula", "empty"]
+    value: bool | float | str = ""
+
+
+class BackBody(DocumentBody):
+    which: Literal["first", "last"]
+
+
+@app.exception_handler(files.Changed)
+def handle_changed(_request: Request, exc: files.Changed) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.post("/api/files/cell")
+def post_cell(body: CellBody) -> dict:
+    return files.change_cell(body.root, body.path, body.v, body.sheet, body.cell, body.kind, body.value)
+
+
+@app.post("/api/files/back")
+def post_back(body: BackBody) -> dict:
+    return files.go_back(body.root, body.path, body.v, body.which)
+
+
 class LaunchBody(BaseModel):
     root: str
     path: str = Field(min_length=1)
