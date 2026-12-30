@@ -120,6 +120,22 @@ class StartTests(ShiftCase):
         self.go("2026-12-31 08:00")
         self.assertIn("The last shift was that of 2026-12-30 08:00, and it ended like this: done.", self.last()[1])
 
+    def test_how_soon_the_next_shift_is(self) -> None:
+        self.go("2026-12-30 07:00")
+        self.assertFalse(self.rota.soon(float("inf")))  # there is no worker
+        self.make(on=False)
+        self.assertFalse(self.rota.soon(float("inf")))
+        self.press("mail")
+        self.assertEqual([self.rota.soon(seconds) for seconds in (3599, 3600, float("inf"))], [False, True, True])
+        self.make(name="Early", times=["07:30"])
+        self.assertTrue(self.rota.soon(1800))
+        shifts.change(worker_book.turn_off, "early")
+        self.assertFalse(self.rota.soon(1800))
+        self.clock = at("2026-12-30 08:00", self.zone)  # it is due now, and the next one is tomorrow
+        self.assertEqual([self.rota.soon(seconds) for seconds in (86399, 86400)], [False, True])
+        self.rota.release()
+        self.assertFalse(self.rota.soon(float("inf")))  # another stationcrew starts them
+
     def test_a_flow_starts_when_it_is_due(self) -> None:
         agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
         self.make(name="Morning mail", task="", flow="answer-mail", times=["08:00", "17:30"])

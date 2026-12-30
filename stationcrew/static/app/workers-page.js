@@ -1,11 +1,12 @@
 // Scheduled workers: which there are and what comes next, one worker with its past shifts, and switching it on.
-import { t, el, icon, api, setAttr, setText, AWAY } from "./util.js";
+import { t, el, icon, api, setAttr, setText, load as kept, save as keep, AWAY } from "./util.js";
 import { action, line, lister, group, nothing, field, area } from "./form.js";
 import { workersNow, removedWorkers, rotaNow, loadWorkers, changeWorker, changeNote, workerDetail, startShift, onWorkers } from "./worker-book.js";
 import { loadFlows } from "./flow-book.js";
 import { act, offText, cardOf, changeWaits, facts, flowSteps, warnings, signs, changeParts, newerLine } from "./worker-card.js";
 import { workerForm, placesOf } from "./worker-form.js";
 import { checkAll, poll, watch } from "./providers.js";
+import { computerPart } from "./computer.js";
 import { showStatus } from "./status.js";
 import { form as formDialog } from "./dialog.js";
 import { toast } from "./toast.js";
@@ -25,7 +26,8 @@ const needs = (one) => one.waits || one.off === "failed" || changeWaits(one);
 
 // showChat(id) opens a chat, and project() and group() say where the user is now.
 export function workersPage({ changed, leave, reload, showChat, project, group: groupNow }) {
-  const list = el("div", { class: "page workers" }), about = el("div", { class: "page pad worker" }), node = el("div", { class: "fill" }, list), show = lister(list), showOne = lister(about);
+  const list = el("div", { class: "page workers" }), about = el("div", { class: "page pad worker", tabindex: -1 }), node = el("div", { class: "fill" }, list), show = lister(list), showOne = lister(about);
+  const computer = AWAY ? null : computerPart(), offer = AWAY ? null : computerPart();   // below the list, and once on the page of a worker that is on
   const unfolded = new Set();   // the pictures of flows that the user opened, "now" or "change"
   let open = "", detail = null, form = null, all = false;   // open: the id of the worker on screen. all: show every past shift
 
@@ -79,6 +81,10 @@ export function workersPage({ changed, leave, reload, showChat, project, group: 
     return el("section", { class: "card", "aria-label": t("worker.change") }, el("h3", {}, icon("message-circle-question-mark"), t("worker.change")), ...changeParts(one, unfolded).filter(Boolean),
       AWAY ? null : el("div", { class: "row wrap" }, button("worker.take", () => switchOn(one), true), button("worker.try", () => start(one, true)), button("worker.drop", () => press(one, "drop"))));
   }
+  // Offered when the first worker is on and nothing else about it needs the user. Afterwards both are below the list, and in the settings.
+  const OFFERED = "workersOffer", offered = (one) => !!offer && one.on && !changeWaits(one) && !kept(OFFERED);
+  const offerCard = () => { offer.load().catch(() => {}); return el("section", { class: "card made", "aria-label": t("computer.offer") }, el("h3", {}, icon("calendar-clock"), t("computer.offer")), offer.node,
+    el("div", { class: "row" }, el("button", { type: "button", class: "tb", "data-key": "offered", onclick: () => { keep(OFFERED, true); drawOne(); about.focus(); } }, t("computer.done")))); };
   /* ---------- the note for its next shift ---------- */
   function noted(worker) { if (open !== worker.id) return; detail = worker; draw(); }
   // The button that was pressed is gone when the page was drawn again. Then the keyboard goes to the one that took its place.
@@ -112,9 +118,10 @@ export function workersPage({ changed, leave, reload, showChat, project, group: 
   }
   function drawOne() {
     const one = detail, card = cardOf(one), shifts = all ? one.shifts : one.shifts.slice(0, SOME);
-    showOne(JSON.stringify([one, all, rotaText(), signs(one)]), () => [
+    showOne(JSON.stringify([one, all, rotaText(), signs(one), offered(one)]), () => [
       rotaLine(),
       el("p", { class: "row state" }, one.on ? icon("calendar-clock") : icon("power"), el("b", {}, one.on ? t("worker.on") : offText(one)), one.off === "failed" ? el("button", { type: "button", class: "tb small", "data-key": "leave off", onclick: () => press(one, "off") }, t("worker.leaveOff")) : null),
+      offered(one) ? offerCard() : null,
       changeWaits(one) ? changeCard(one) : null,
       warnings(card), facts(one, card),
       newerLine(one, (saved) => { if (open !== saved.id) return; detail = saved; draw(); }),
@@ -154,6 +161,7 @@ export function workersPage({ changed, leave, reload, showChat, project, group: 
       el("p", { class: "mute pad" }, t("worker.page")), workers.length ? rotaLine() : null, workers.length || !AWAY ? null : nothing(t("worker.noneAway")),
       ...part("st.ask", asks), ...part("worker.dueNext", next), ...part("worker.isOff", off),
       ...part("worker.removed", gone, (one) => line({ id: one.id, mark: icon("calendar-clock"), name: one.name, extra: [el("button", { type: "button", class: "tb small", "data-key": `${one.id} back`, onclick: () => restore(one) }, t("agent.restore"))] })),
+      ...(workers.length && computer ? [group(t("computer.title")), computer.node] : []),
     ]);
   }
   function draw() {
@@ -187,7 +195,7 @@ export function workersPage({ changed, leave, reload, showChat, project, group: 
     failed: (text) => { if (!workersNow()) list.replaceChildren(nothing(text)); },
     async load() {
       if (form) return;
-      await Promise.all([loadWorkers(), open ? refresh().catch((error) => { if (error instanceof TypeError) throw error; close(); }) : null, open && !AWAY ? loadFlows() : null, open && !AWAY ? poll() : null]);
+      await Promise.all([loadWorkers(), open ? refresh().catch((error) => { if (error instanceof TypeError) throw error; close(); }) : null, open && !AWAY ? loadFlows() : null, open && !AWAY ? poll() : null, (open ? offer : computer)?.load()]);
       draw();
     },
   };

@@ -767,6 +767,10 @@ p.bad { color: var(--bad); }
 .worker > * { flex: none; width: 100%; max-width: 720px; }
 .worker > .tb { align-self: flex-start; width: auto; }
 .worker > .part { padding: 6px 0 0; }
+.form > .part { padding: 6px 0 0; }
+.computer { display: flex; flex-direction: column; gap: 18px; }
+.workers > .computer { max-width: 752px; padding: 4px 16px 20px; }
+.computer b { font-weight: 500; }
 .worker .state svg, .rota svg, .notes svg { flex: none; width: 18px; height: 18px; color: var(--icon); }
 .worker .state { gap: 10px; }
 .rota { gap: 10px; align-items: flex-start; color: var(--bad); }

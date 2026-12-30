@@ -19,6 +19,7 @@ from starlette.requests import ClientDisconnect
 
 from . import agent_files
 from . import agents
+from . import at_login
 from . import attachments
 from . import awake
 from . import browser
@@ -324,6 +325,7 @@ def earlier_pages() -> RedirectResponse:
 @app.exception_handler(outside.OutsideError)
 @app.exception_handler(push.PushError)
 @app.exception_handler(worker_book.WorkerError)
+@app.exception_handler(at_login.LoginError)
 def user_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
@@ -354,7 +356,8 @@ def post_restart_silent(body: FlagBody) -> dict:
 
 
 class AwakeBody(BaseModel):
-    mode: Literal["never", "work", "devices"]
+    mode: Literal["never", "work", "devices"] | None = None
+    shifts: Literal["never", "before", "always"] | None = None  # before a worker's next shift
 
 
 @app.get("/api/awake")
@@ -364,8 +367,27 @@ def get_awake() -> dict:
 
 @app.post("/api/awake")
 def post_awake(body: AwakeBody) -> dict:
-    awake.set_mode(body.mode)
+    if body.mode:
+        awake.set_mode(body.mode)
+    if body.shifts:
+        awake.set_for_shifts(body.shifts)
     return awake.awake.status()
+
+
+class LoginBody(BaseModel):
+    on: bool
+
+
+# Whether stationcrew starts when the user logs in to this computer. Not for their other devices.
+@app.get("/api/at-login")
+def get_at_login() -> dict:
+    return at_login.status()
+
+
+@app.post("/api/at-login")
+def post_at_login(body: LoginBody) -> dict:
+    at_login.turn(body.on)
+    return at_login.status()
 
 
 # The user's other devices. None of this is on the list in outside.py, so it only works on this computer.

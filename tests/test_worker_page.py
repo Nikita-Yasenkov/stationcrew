@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from stationcrew import agents, chats, flow_book, shifts, worker_book  # noqa: E402
+from stationcrew import agents, at_login, chats, flow_book, launch, shifts, worker_book  # noqa: E402
 from test_flow_page import FlowPageTests  # noqa: E402
 from test_flows import MAIL  # noqa: E402
 
@@ -25,7 +25,7 @@ SHOWN = "(document.querySelector('.manage .worker')?.innerText || '')"
 FACTS = "[...document.querySelectorAll('.worker > .facts dt')].map(e => [e.innerText, e.nextElementSibling.innerText])"
 SHIFTS = "[...document.querySelectorAll('.shifts .open')].map(e => e.innerText.replace(/\\n+/g, ' | '))"
 ROWS = "[...document.querySelectorAll('.workers .li .open')].map(e => e.innerText.replace(/\\n+/g, ' | '))"
-HEADS = "[...document.querySelectorAll('.workers .part')].map(e => e.innerText.replace(/\\s+/g, ' '))"
+HEADS = "[...document.querySelectorAll('.workers .part')].map(e => e.innerText.replace(/\\s+/g, ' ')).filter(e => e !== 'This computer')"  # of the workers
 BUTTONS = "[...document.querySelectorAll('.manage .own button')].map(e => e.getAttribute('aria-label') || e.innerText)"
 LIST = "[...document.querySelectorAll('#chats .ch b')].map(e => e.innerText)"
 SPOKEN = {"button", "link", "textbox", "combobox", "checkbox", "switch", "tab", "menuitem", "image", "img", "dialog", "InputTime", "Date", "group", "region", "spinbutton"}
@@ -341,14 +341,15 @@ class WorkerPageTests(FlowPageTests):
         await self.workers()
         await self.until(f"{HEADS}.join() === 'Needs you 1' && {ROWS}[0].includes('A change waits for you')")
         await self.item("Mail")
-        card = "document.querySelector('.worker .card')?.innerText.replace(/\\s+/g, ' ')"
+        card = "document.querySelector('.worker .card:not(.made)')?.innerText.replace(/\\s+/g, ' ')"
         await self.until(card)
+        self.assertFalse(await self.js(self.OFFER))  # what needs the user comes first
         # Only what differs, next to what counts until now.
         self.assertEqual(await self.js(card), "A change waits for you Until you decide, the worker goes on as before. Job Sort it, and answer. Until now: Sort today's mail. When Every day at 9:00 Until now: Every day at 8:00 "
                          "Next, with the change Wed 30 Dec, 9:00 · Thu 31 Dec, 9:00 · Fri 1 Jan, 9:00 Use the change Try it now Drop the change")
         # Switched off now, an undo would also let the change in. So there is none.
         await self.press("Drop the change")
-        await self.until(f"!{card}")
+        await self.until(f"!{card} && {self.OFFER}")
         self.assertEqual((shifts.book()["mail"]["draft"], shifts.book()["mail"]["live"]["times"]), (None, ["08:00"]))
         change(times=["09:00"])
         await self.until(card, 12)
@@ -516,6 +517,70 @@ class WorkerPageTests(FlowPageTests):
         self.assertEqual(shifts.note_of("mail")["text"], "Start at 5,000.")
         await self.say(("master", "DONE: Two more."))
         await self.until(f"{self.SECTION}.includes('Clear the note')")
+
+    LOGIN = "(e => e && [e.getAttribute('aria-checked'), e.checkVisibility()])([...document.querySelectorAll('.manage .sw')].find(e => e.ariaLabel === 'Start stationcrew when I log in'))"
+    OFFER = "!!document.querySelector('.worker > .card.made')"
+
+    async def test_what_this_computer_does_for_workers(self) -> None:
+        for name, value in (("_works_here", True), ("_command", [sys.executable, "-c", ""])):
+            patch = mock.patch.object(at_login, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.make(on=False)
+        await self.workers()
+        await self.until("[...document.querySelectorAll('.workers .part')].at(-1)?.innerText === 'This computer' && document.querySelector('.workers > .computer').checkVisibility()")
+        await self.item("Mail")
+        await self.until("document.querySelector('.worker > .facts')")
+        self.assertFalse(await self.js(self.OFFER))
+        # Offered when it is switched on, and off until the user wants it.
+        await self.press("Switch on")
+        await self.until(f"{self.OFFER} && {self.LOGIN}?.[1]")
+        self.assertEqual(await self.js(self.LOGIN), ["false", True])
+        self.assertEqual((at_login.status()["on"], agents.load_config().get("awake_shifts")), (False, None))
+        await self.js("document.querySelector('.worker .sw').focus()")
+        self.assertRegex(await self.js("document.getElementById(document.activeElement.getAttribute('aria-describedby')).innerText"), r"^After a restart, no worker starts until stationcrew runs again\..*Before you log in, nothing starts\.")
+        await self.key("Space")
+        await self.wait_for(lambda: at_login.status()["on"])
+        self.assertEqual(await self.js(self.LOGIN), ["true", True])
+        self.assertEqual(await self.js("[...document.querySelector('.worker select').options].map(e => e.innerText)"), ["No", "From 8 hours before a shift until it is done", "As long as a worker is on"])
+        await self.fill("Stay awake for workers", "before")
+        await self.wait_for(lambda: agents.load_config().get("awake_shifts") == "before")
+        await self.press("Done")
+        await self.until(f"!{self.OFFER}")
+        self.assertTrue(await self.js("document.activeElement.matches('.worker')"))
+        # Below the list both stay, and in the settings.
+        await self.press("Back")
+        await self.until(f"{self.LOGIN}?.join() === 'true,true' && document.querySelector('.workers select').value === 'before'")
+        with mock.patch.object(at_login, "turn", side_effect=at_login.LoginError("This computer refused it.")):
+            await self.press("Start stationcrew when I log in")
+            await self.until("document.querySelector('.toasts').innerText.includes('This computer refused it.')")
+            self.assertEqual(await self.js(self.LOGIN), ["true", True])
+        await self.press("Start stationcrew when I log in")
+        await self.wait_for(lambda: not at_login.status()["on"])
+        await self.manage("Settings", "Agents")
+        await self.until(f"{self.LOGIN}?.join() === 'false,true'")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.manage select')].map(e => e.value)"), ["never", "before"])
+        # The offer doesn't come back.
+        shifts.change(worker_book.turn_off, "mail")
+        await self.workers("Mail")
+        await self.press("Switch on")
+        await self.until(f"{BUTTONS}.at(-1) === 'Switch off'")
+        self.assertFalse(await self.js(self.OFFER))
+
+    async def test_where_the_computer_does_not_do_it(self) -> None:
+        self.make()
+        shown = "document.querySelector('.workers .computer')?.innerText || ''"
+        with mock.patch.object(at_login, "status", return_value={"possible": True, "on": True, "blocked": True, "command": "x"}):
+            await self.workers()
+            await self.until(f"({shown}).includes('switched this off')")
+            self.assertEqual(await self.js(self.LOGIN), ["true", True])
+        with mock.patch.object(at_login, "_works_here", return_value=False):
+            await self.manage("Settings", "Agents")
+            await self.workers()
+            await self.until(f"({shown}).includes('Add this command to what your system runs when you log in.')")
+            self.assertFalse((await self.js(self.LOGIN))[1])
+            self.assertEqual(await self.js("document.querySelector('.workers .cmd code').innerText"), launch.command())
+            self.assertNotIn("switched this off", await self.js(shown))
 
     async def test_only_what_is_new(self) -> None:
         self.make()
@@ -694,6 +759,7 @@ class WorkerPageTests(FlowPageTests):
         shifts.change_note("mail", "Up to 7. " + "x" * 300, "")
         phone = await self.phone()
         rows, buttons = ROWS, BUTTONS
+        computer = "!!document.querySelector('.computer')"
         await phone.until("document.querySelectorAll('.cr').length === 4")
         await phone.size(320, 640)
         self.assertEqual(await phone.do("[...document.querySelectorAll('.foot .mg')].map(e => e.getAttribute('aria-label')).join()"), "Workers")
@@ -707,6 +773,7 @@ class WorkerPageTests(FlowPageTests):
         await phone.do("document.querySelector('.manage .head .ib').click()")
         await phone.until(f"{rows}.length === 2")
         self.assertEqual(await phone.do("[document.querySelector('.manage h1').innerText, document.querySelector('.manage .sub').checkVisibility(), document.querySelectorAll('.manage .own button').length]"), ["Workers", False, 0])
+        self.assertFalse(await phone.do(computer))  # that is for the computer to say
         # One that was never on can only be looked at.
         await phone.do("[...document.querySelectorAll('.manage .open')].find(e => e.innerText.startsWith('Post')).click()")
         await phone.until("document.querySelector('.manage h1').innerText === 'Post' && document.querySelector('.worker > .facts')")

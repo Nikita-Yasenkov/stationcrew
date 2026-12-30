@@ -189,6 +189,9 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([one["on"] for one in (await phone.get("/api/workers")).json()["workers"]], [True, False])
         for path, body in (("", {"worker": {}}), ("/tests", {"worker": {}}), ("/tests/on", {}), ("/mail/drop", {}), ("/mail/remove", {}), ("/mail/restore", {}), ("/tests/start", {"draft": True}), ("/mail/note", {"text": "x"})):
             self.assertEqual((await phone.post(f"/api/workers{path}", json=body, headers={"origin": FAR})).status_code, 403, path)
+        for path, body in (("at-login", {"on": True}), ("awake", {"shifts": "always"})):
+            self.assertEqual((await phone.post(f"/api/{path}", json=body, headers={"origin": FAR})).status_code, 403, path)
+            self.assertEqual((await phone.get(f"/api/{path}")).status_code, 403, path)
         with mock.patch.object(shifts.rota, "start_now", return_value=chats.create_chat("x", None)["id"]) as start:
             self.assertEqual((await phone.post("/api/workers/mail/start", json={}, headers={"origin": FAR})).status_code, 200)
         self.assertEqual(start.call_args.args, ("mail", False, None))

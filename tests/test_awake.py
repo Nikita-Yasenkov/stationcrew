@@ -15,7 +15,7 @@ for folder in (ROOT, ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from stationcrew import agents, awake, outside  # noqa: E402
+from stationcrew import agents, awake, outside, shifts  # noqa: E402
 from test_workspace import use_home  # noqa: E402
 
 WAITS = [sys.executable, "-c", "import sys; sys.stdin.read()"]
@@ -27,8 +27,10 @@ class AwakeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         use_home(self, Path(tmp.name).resolve() / "home")
         self.awake, self.now, self.working = awake.Awake(), 1000.0, False
+        self.chat, self.next = {}, 9 * 3600.0  # what the working chat is, and how long until the next shift
         for patch in (mock.patch.object(awake, "awake", self.awake), mock.patch.object(awake.time, "monotonic", side_effect=lambda: self.now),
-                      mock.patch.object(agents, "list_chats", side_effect=lambda: [{"working": None}, {"working": {"who": "master"} if self.working else None}])):
+                      mock.patch.object(agents, "list_chats", side_effect=lambda: [{"working": None}, {"working": {"who": "master"} if self.working else None, **self.chat}]),
+                      mock.patch.object(shifts.rota, "soon", side_effect=lambda seconds: self.next <= seconds)):
             patch.start()
             self.addCleanup(patch.stop)
         self.addCleanup(self.awake.release)
@@ -53,6 +55,36 @@ class AwakeTests(unittest.TestCase):
         agents.save_config({**agents.load_config(), "awake": ["?"]})
         self.assertEqual(awake.mode(), "never")
 
+    def test_for_the_shifts_of_workers(self) -> None:
+        wanted = self.awake.wanted
+        self.next = 1.0
+        self.assertFalse(wanted())  # off until the user turns it on
+        awake.set_for_shifts("before")
+        self.assertTrue(wanted())
+        self.next, self.now = 8 * 3600 + 1.0, self.now + awake.REST_SECONDS
+        self.assertFalse(wanted())
+        self.next -= 1
+        self.assertTrue(wanted())
+        # The shift is due: until its chat works, and then until it is done.
+        self.next, self.now = 24 * 3600.0, self.now + awake.REST_SECONDS - 1
+        self.assertTrue(wanted())
+        self.working, self.chat, self.now = True, {"worker": "mail"}, self.now + 3600
+        self.assertTrue(wanted())
+        self.chat, self.now = {}, self.now + awake.REST_SECONDS
+        self.assertFalse(wanted())  # any other chat has a choice of its own
+        awake.set_mode("work")
+        self.assertTrue(wanted())
+        awake.set_mode("never")
+        self.working, self.now = False, self.now + awake.REST_SECONDS
+        awake.set_for_shifts("always")
+        self.assertTrue(wanted())
+        self.next, self.now = float("nan"), self.now + awake.REST_SECONDS  # no worker is on
+        self.assertFalse(wanted())
+        self.assertRaises(agents.AgentError, awake.set_for_shifts, "work")
+        for wrong in ("work", ["?"], 8):
+            agents.save_config({**agents.load_config(), "awake_shifts": wrong})
+            self.assertEqual(awake.for_shifts(), "never")
+
     def test_a_program_holds_it_on_other_systems(self) -> None:
         awake.set_mode("work")
         self.working = True
@@ -74,7 +106,7 @@ class AwakeTests(unittest.TestCase):
                 self.awake.round()
                 self.awake.process.wait(20)
                 self.awake.round()
-            self.assertEqual(self.awake.status(), {"mode": "work", "held": False, "problem": "failed"})
+            self.assertEqual(self.awake.status(), {"mode": "work", "shifts": "never", "held": False, "problem": "failed"})
             with mock.patch.object(awake, "_command", return_value=["no-such-program-here"]) as command:
                 self.awake.round()
                 command.assert_not_called()

@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from stationcrew import agents  # noqa: E402
+from stationcrew import at_login  # noqa: E402
 from stationcrew import attachments  # noqa: E402
 from stationcrew import browser  # noqa: E402
 from stationcrew import chats  # noqa: E402
@@ -80,6 +81,10 @@ def use_home(test: unittest.TestCase, home: Path) -> None:
                 patch = mock.patch.object(module, name, home / value.relative_to(real))
                 patch.start()
                 test.addCleanup(patch.stop)
+    # Nothing that a test does may start with the user's computer.
+    patch = mock.patch.object(at_login, "_folder", return_value=home / "at login")
+    patch.start()
+    test.addCleanup(patch.stop)
     test.passwords = Passwords()
     patch = mock.patch.object(variables, "store", side_effect=lambda: test.passwords)  # never the user's own password store
     patch.start()

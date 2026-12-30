@@ -313,6 +313,14 @@ class Rota:
                 self._archive(now)
             self.looked = now
 
+    def soon(self, seconds: float) -> bool:
+        """Whether a shift starts here within this time."""
+        if not self.lock:
+            return False  # another stationcrew does it
+        now = self.now()
+        coming = [worker_book.coming(worker["live"], now, 1, self.zone) for worker in worker_book.all_workers(book()) if worker["on"]]
+        return any(slot.at - now <= seconds for slots in coming for slot in slots)
+
     def _look(self, worker: dict[str, Any], state: dict[str, dict[str, Any]], now: float) -> None:
         since = worker["since"]
         if since > now + DAY:  # The clock was wrong when it was switched on.
