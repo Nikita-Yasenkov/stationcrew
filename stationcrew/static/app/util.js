@@ -8,6 +8,7 @@ export async function loadTexts() {
     return res.json();
   }));
   texts = Object.assign({}, ...files);
+  if (AWAY) texts["down.title"] = texts["away.down"];
 }
 
 // The logo is drawn inside the page, so that it has the color of the text around it, and is there when the server is not.
@@ -62,11 +63,15 @@ export function arrange(parent, children) {
   if (focused !== document.activeElement && parent.contains(focused)) focused.focus({ preventScroll: true });
 }
 
+const LONGEST = 12000;   // from another device: without its VPN, a request would hang for a minute
 export async function api(path, body, options = {}) {
-  const res = await fetch("/api/" + path, body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), ...options,
-  });
-  const data = await res.json().catch(() => ({}));
+  let res, data;
+  try {
+    res = await fetch("/api/" + path, { ...(AWAY ? { signal: AbortSignal.timeout(LONGEST) } : {}), ...(body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), ...options,
+    }) });
+    data = await res.json().catch((error) => { if (AWAY && res.ok) throw error; return {}; });
+  } catch (error) { throw AWAY && (!res || res.ok) && !options.signal?.aborted ? new TypeError(error.message) : error; }   // as if there was no connection
   if (!res.ok) {
     const error = new Error(typeof data.detail === "string" ? data.detail : t("app.error"));
     error.status = res.status;
@@ -87,6 +92,11 @@ export const keys = (key, shift) => (MAC ? (shift ? "⌘⇧" : "⌘") : shift ? 
 export function clock(iso, until) {
   const s = Math.max(0, Math.floor(((until ? new Date(until) : Date.now()) - new Date(iso)) / 1000)), two = (n) => String(n).padStart(2, "0");
   return s < 3600 ? `${Math.floor(s / 60)}:${two(s % 60)}` : `${Math.floor(s / 3600)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+}
+// A time of today, or a day and a time.
+export function moment(at) {
+  const day = new Date(at), today = day.toDateString() === new Date().toDateString();
+  return day.toLocaleString([], today ? { timeStyle: "short" } : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 export const agentName = (alias) => alias ? alias[0].toUpperCase() + alias.slice(1) : "";
 export const plain = (text) => (text || "").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim();

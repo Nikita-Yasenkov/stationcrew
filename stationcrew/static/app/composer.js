@@ -1,5 +1,5 @@
 // The message box: drafts per chat, the lists at / and @, model choice, stop and send. It is built once and never redrawn.
-import { t, el, icon, iconButton, api, keys } from "./util.js";
+import { t, el, icon, iconButton, api, keys, AWAY } from "./util.js";
 import { draftOf, setDraft, tagsOf, setTags } from "./views.js";
 import { suggest } from "./suggest.js";
 import { tagging, sending as toSend } from "./tags.js";
@@ -39,7 +39,7 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
   /* the / list: skills the master's provider has */
   async function loadSkills() {
     const runtime = model.runtime();
-    if (runtime === skillsFor) return;
+    if (AWAY || runtime === skillsFor) return;   // the list at / is not there
     skillsFor = runtime;
     try { const found = (await api(`skills?runtime=${runtime}`)).skills; if (runtime === skillsFor) { skills = found; list.draw(); } } catch { skillsFor = ""; }
   }
@@ -52,7 +52,7 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
     sending = true;
     ready();
     let files = [], sent = false;
-    if (await tags.ready() && from === key) { files = tagsOf(from); sent = await onSend(text, toSend(files), said.has(from)); }
+    if (await tags.ready() && from === key) { files = tagsOf(from); sent = await onSend(text, toSend(files), said.has(from), files); }
     sending = false;
     if (sent) {
       said.delete(from);
@@ -74,8 +74,8 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
 
   return {
     node,
-    // On a phone this opens the keyboard, so there only when the user asked for it.
-    focus(asked) { if (asked || matchMedia("(hover: hover)").matches) box.focus(); },
+    // On a phone this opens the keyboard, so there only when the user asked for it. Away from the computer, they tap it.
+    focus(asked) { if ((asked && !AWAY) || matchMedia("(hover: hover)").matches) box.focus(); },
     // A new chat keeps its draft under "new".
     open(name) {
       if (name === key) return;

@@ -72,6 +72,7 @@ ALLOWED = [(method, re.compile(pattern)) for method, pattern in (
     ("GET", r"/api/push"),
     ("POST", r"/api/push(/off|/test)?"),
     ("GET", r"/api/news"),
+    ("GET", r"/api/presets"),
 )]
 
 _code: dict[str, Any] = {}  # the code for pairing: only here, never on the disk

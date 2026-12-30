@@ -1,5 +1,5 @@
 // Notifications on the user's other devices. The server wakes the device, and sw.js asks what happened and shows it.
-import { t, el, api, AWAY, setText, setAttr, iconButton } from "./util.js";
+import { t, el, icon, api, AWAY, setText } from "./util.js";
 import { toast } from "./toast.js";
 
 const able = () => "PushManager" in window && "Notification" in window && "serviceWorker" in navigator;
@@ -22,8 +22,8 @@ async function turnOff() {
 }
 
 export function bell() {
-  const button = iconButton("bell", t("push.off"), open, { class: "ib bell", hidden: !AWAY });
-  const draw = () => { const text = t(on ? "push.on" : "push.off"); setAttr(button, "aria-label", text); setAttr(button, "title", text); button.classList.toggle("off", !on); };
+  const text = el("span", { class: "el" }), button = el("button", { type: "button", class: "tb bell", onclick: open }, icon("bell"), text);
+  const draw = () => { setText(text, t(on ? "push.on" : "push.off")); button.classList.toggle("off", !on); };
   async function look() {
     ({ on, key } = await api("push"));
     // The browser still has it, and the server lost it, for example with its settings.
@@ -55,9 +55,7 @@ export function bell() {
     box.showModal();
   }
   draw();
-  if (AWAY) {
-    look().catch(() => { /* asked again with the next start */ });
-    navigator.serviceWorker?.addEventListener("message", ({ data }) => { if (data?.open) location.hash = `#/chat/${data.open}`; });
-  }
+  look().catch(() => { /* asked again with the next start */ });
+  navigator.serviceWorker?.addEventListener("message", ({ data }) => { if (data?.open) location.hash = `#/chat/${data.open}`; });
   return button;
 }

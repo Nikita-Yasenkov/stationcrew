@@ -25,8 +25,10 @@ export function openPanel(button, panel, at) {
   document.getElementById("layer").append(panel);
   if (!folds) button.setAttribute("aria-expanded", "true");
   const box = button.getBoundingClientRect(), [left, below, above] = at ? [at[0], at[1], at[1]] : [box.left, box.bottom + 4, box.top - 4];
-  panel.style.left = Math.max(space, Math.min(left, innerWidth - panel.offsetWidth - space)) + "px";
-  panel.style.top = Math.max(space, below + panel.offsetHeight > innerHeight - space ? above - panel.offsetHeight : below) + "px";
+  // The page leaves out the edges of a phone, and what its keyboard covers.
+  const page = document.body.getBoundingClientRect(), { paddingLeft, paddingRight } = getComputedStyle(document.body);
+  panel.style.left = Math.max(space + parseFloat(paddingLeft), Math.min(left, innerWidth - parseFloat(paddingRight) - panel.offsetWidth - space)) + "px";
+  panel.style.top = Math.max(space + page.top, below + panel.offsetHeight > page.bottom - space ? above - panel.offsetHeight : below) + "px";
   document.addEventListener("pointerdown", outside, true);
   addEventListener("resize", resized);
   return true;

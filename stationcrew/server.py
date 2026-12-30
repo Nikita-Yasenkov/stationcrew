@@ -29,6 +29,7 @@ from . import launch
 from . import security
 from . import mcps
 from . import notices
+from . import once
 from . import outside
 from . import programs
 from . import providers
@@ -122,6 +123,7 @@ class SendBody(BaseModel):
     message: str = Field(min_length=1)
     files: list[str | TaggedLines | AttachedFile] = []  # Full paths the user tagged, lines of a file, or a file that was attached.
     again: bool = False  # Go on with the last request, with what was tagged for it.
+    key: str = Field("", max_length=64, pattern=r"^[\w-]*$")  # See once.py.
 
 
 class MemoryBody(BaseModel):
@@ -149,6 +151,7 @@ class AgentBody(BaseModel):
     text: str = Field("", max_length=100_000)
     asked: int = 0
     files: list[str | TaggedLines | AttachedFile] = []
+    key: str = Field("", max_length=64, pattern=r"^[\w-]*$")  # See once.py.
 
 
 class NameBody(BaseModel):
@@ -506,7 +509,8 @@ async def post_chat(body: NewChatBody, request: Request) -> dict:
         # On this computer the user can pick any folder. From outside only those that are known already.
         if body.project not in {item["path"] for item in (await asyncio.to_thread(agents.list_folders))["folders"]}:
             raise HTTPException(403, "This folder isn't one of your projects.")
-    chat = await asyncio.to_thread(agents.send_chat, None, body.message, body.project, body.models, body.group, files=tagged(body.files, request))
+    given = tagged(body.files, request)
+    chat = chats.get_chat(await asyncio.to_thread(once.once, body.key, lambda: agents.send_chat(None, body.message, body.project, body.models, body.group, files=given)["id"]))
     shared = getattr(app.state, "browser", None)
     # Pages the user opened before the first message belong to the chat now, and its agents can go on in them.
     space = shared and shared.spaces.pop((views.NEW_CHAT, browser.USER), None)
@@ -599,7 +603,8 @@ def tagged(items: list[str | TaggedLines | AttachedFile], request: Request) -> l
 
 @app.post("/api/chats/{chat_id}/send")
 def post_chat_message(chat_id: str, body: SendBody, request: Request) -> dict:
-    return {"chat": agents.send_chat(chat_id, body.message, files=tagged(body.files, request), again=body.again)}
+    given = tagged(body.files, request)
+    return {"chat": chats.get_chat(once.once(body.key, lambda: agents.send_chat(chat_id, body.message, files=given, again=body.again)["id"]))}
 
 
 @app.post("/api/chats/{chat_id}/stop")
@@ -618,7 +623,8 @@ def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", 
         agents.swap_provider(chat_id, alias, body.to)
         return {"ok": True}
     if action == "answer":
-        agents.answer_job(chat_id, alias, body.text, body.asked, tagged(body.files, request))
+        given = tagged(body.files, request)
+        once.once(body.key, lambda: agents.answer_job(chat_id, alias, body.text, body.asked, given) or "")
         return {"ok": True}
     {"stop": agents.stop_job, "resume": agents.resume_job, "skip": agents.skip_job, "restart": agents.restart_agent, "wait": agents.keep_waiting}[action](chat_id, alias)
     return {"ok": True}
@@ -1039,7 +1045,9 @@ def post_provider_sign_in(provider: str) -> dict:
 
 
 @app.get("/api/presets")
-def get_presets() -> dict:
+def get_presets(request: Request) -> dict:
+    if request.scope.get("outside"):  # Only what it takes to show the crew, and to give a task to another agent.
+        return {"presets": [{**agents.preset_view(item), "instructions": ""} for item in agents.presets()], "removed": []}
     return {
         "presets": [agents.preset_view(item) for item in agents.presets()],
         "removed": [agents.preset_view(item) for item in agents.team_agents().values() if item["killed"]],

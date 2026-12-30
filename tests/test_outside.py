@@ -10,6 +10,7 @@ import os
 import ssl
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,7 +31,7 @@ for folder in (ROOT, ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from stationcrew import agents, attachments, browser, certificate, chats, notices, outside, push, security, server, voice  # noqa: E402
+from stationcrew import agents, attachments, browser, certificate, chats, notices, once, outside, push, security, server, voice  # noqa: E402
 from test_workspace import PageTests, use_home  # noqa: E402
 
 FAR = "https://some-name.duckdns.org:8766"
@@ -40,7 +41,7 @@ OPEN = {
     "GET /api/chats/{chat_id}/attachments", "POST /api/chats/{chat_id}/send", "POST /api/chats/{chat_id}/stop", "POST /api/chats/{chat_id}/read",
     "POST /api/chats/{chat_id}/agents/{alias}/{action}", "GET /api/folders", "GET /api/models/{runtime}", "POST /api/attachments", "GET /api/attachments/{key}",
     "POST /api/attachments/{key}/discard", "GET /api/voice", "WS /api/voice/listen",
-    "GET /api/push", "POST /api/push", "POST /api/push/off", "POST /api/push/test", "GET /api/news",
+    "GET /api/push", "POST /api/push", "POST /api/push/off", "POST /api/push/test", "GET /api/news", "GET /api/presets",
 }
 
 
@@ -177,6 +178,7 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         known.mkdir()
         other.mkdir()
         agents.pin_folder(str(known), True)
+        self.assertEqual(chats.create_chat("Hi", None)["id"], "1")
         with mock.patch.object(agents, "send_chat", return_value={"id": "1"}) as send:
             self.assertEqual((await self.post("/api/chats", {"message": "Hi", "project": str(other)}, phone)).status_code, 403)
             send.assert_not_called()
@@ -208,6 +210,42 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
             replies = [await self.post(f"/api/chats/{chat}/agents/tester/answer", {"text": text, "asked": 3}, one) for text, one in (("Yes", phone), ("No", tablet))]
         self.assertEqual(([reply.status_code for reply in replies], answered), ([200, 400], ["Yes"]))
         self.assertEqual([call.args[3] for call in job.call_args_list], [3, 3])
+
+    async def test_a_message_that_arrives_twice_counts_once(self) -> None:
+        phone, chat = await self.pair(), chats.create_chat("Hi", None)["id"]
+        sent: list[Any] = []
+
+        def send(number: str | None, message: str, *_: Any, **__: Any) -> dict[str, Any]:
+            if message == "refused":
+                sent.append("refused")
+                raise agents.AgentError("Not now.")
+            time.sleep(0.1)  # the second one comes while the first is on its way
+            sent.append((number, message))
+            return chats.get_chat(number) if number else chats.create_chat(message, None)
+
+        with mock.patch.object(agents, "send_chat", side_effect=send), mock.patch.object(agents, "answer_job", side_effect=lambda *call: sent.append(call[2])):
+            both = await asyncio.gather(*[self.post("/api/chats", {"message": "New", "key": "a-1"}, phone) for _ in range(2)])
+            self.assertEqual({reply.json()["chat"]["id"] for reply in both}, {"2"})
+            for _ in range(2):
+                self.assertEqual((await self.post(f"/api/chats/{chat}/send", {"message": "More", "key": "a-2"}, phone)).json()["chat"]["id"], chat)
+                self.assertEqual((await self.post(f"/api/chats/{chat}/agents/tester/answer", {"text": "Yes", "asked": 3, "key": "a-3"}, phone)).status_code, 200)
+            self.assertEqual(sent, [(None, "New"), (chat, "More"), "Yes"])
+            # Refused is not sent, so it can be tried again. Without a key, or with another one, each counts.
+            for body in ({"message": "refused", "key": "a-4"}, {"message": "refused", "key": "a-4"}, {"message": "More"}, {"message": "More"}, {"message": "More", "key": "a-5"}):
+                await self.post(f"/api/chats/{chat}/send", body, phone)
+            self.assertEqual(sent[3:], ["refused", "refused", *[(chat, "More")] * 3])
+            self.assertEqual((await self.post(f"/api/chats/{chat}/send", {"message": "More", "key": "../x"}, phone)).status_code, 422)
+        with mock.patch.object(once, "MOST", 2):
+            for number in range(4):
+                once.once(f"b-{number}", lambda: "x")
+        self.assertEqual(list(once._load()), ["b-2", "b-3"])
+
+    async def test_what_the_agents_are_told_stays_here(self) -> None:
+        phone = await self.pair()
+        seen = (await phone.get("/api/presets")).json()
+        self.assertTrue(seen["presets"])
+        self.assertTrue(any(item["instructions"] for item in server.get_presets(mock.Mock(scope={}))["presets"]))
+        self.assertEqual(({item["instructions"] for item in seen["presets"]}, seen["removed"]), ({""}, []))
 
     async def test_notifications_for_a_device(self) -> None:
         phone, tablet = await self.pair(), await self.pair("Tablet")
@@ -771,7 +809,7 @@ class DevicePageTests(PageTests):
         for gone in ("Files", "Browser", "Terminal", "Settings", "Connections", "Team", "New project"):
             self.assertNotIn(gone, " ".join(shown).replace("Find a chat", ""), shown)
         await self.browser._evaluate(phone, "(() => { const box = document.querySelector('.comp textarea'); box.value = 'From my phone'; box.dispatchEvent(new Event('input')); document.querySelector('.go').click(); })()")
-        await self.wait_for(lambda: ("1", "From my phone") in self.sent)
+        await self.wait_for(lambda: ("2", "From my phone") in self.sent)
         self.assertFalse(outside.waiting())
         await self.press("Sign out My phone")
         await self.press("Sign out", "dialog")
@@ -783,6 +821,126 @@ class DevicePageTests(PageTests):
         for width in (1440, 390):
             await self.size(width)
             self.assertTrue(await self.js("document.documentElement.scrollWidth <= innerWidth"), width)
+
+    async def phone(self, width: int = 390, height: int = 844) -> Any:
+        """A paired phone with stationcrew open. It gets do(code), until(code), size(width, height) and cut(work)."""
+        await outside.door.turn(server.app, True)
+        address, cdp = f"http://127.0.0.1:{outside.status()['port']}", self.browser.cdp
+        self.pretend(address)
+        phone = await self.browser.new_page(await self.browser.space("2", "phone"))
+
+        async def do(code: str) -> Any:
+            return await self.browser._evaluate(phone, code)
+
+        async def until(code: str, seconds: float = 10) -> None:
+            end = time.monotonic() + seconds
+            while not await do(f"!!({code})"):
+                if time.monotonic() > end:
+                    self.fail(f"never true on the phone: {code}\n{await do('document.body.innerText')}\n{list(phone.console)[-5:]}")
+                await asyncio.sleep(0.05)
+
+        async def size(width: int, height: int) -> None:
+            await cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 2, "mobile": True}, phone.session)
+            sides = {"top": 0, "bottom": 21, "left": 47, "right": 47} if width > height else {"top": 47, "bottom": 34, "left": 0, "right": 0}
+            await cdp.send("Emulation.setSafeAreaInsetsOverride", {"insets": {**sides, **{f"{side}Max": size for side, size in sides.items()}}}, phone.session)
+            await until(f"screen.width === {width} && (innerWidth === {width} || !document.querySelector('meta[name=viewport]'))")
+
+        phone.do, phone.until, phone.size, phone.address = do, until, size, address
+        await cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True}, phone.session)
+        await size(width, height)
+        await self.browser.navigate(phone, f"{address}/#pair={outside.new_code()['code'].replace(' ', '')}")
+        await until("document.querySelector('#code').value")
+        await do("document.querySelector('button').click()")
+        await until("document.querySelectorAll('.cr').length === 4")
+        return phone
+
+    async def write_on(self, phone: Any, text: str) -> None:
+        await phone.do(f"(() => {{ const box = document.querySelector('.comp textarea'); box.value = {json.dumps(text)}; box.dispatchEvent(new Event('input')); document.querySelector('.go').click(); }})()")
+
+    async def test_the_phone_page_stays_inside_the_edges(self) -> None:
+        long = "https://example.com/" + "averylongpathwithoutanybreak" * 6
+        self.write("1", [("user", "you", "w" * 200), ("reply", "master", f"`src/{'verylongname' * 8}.ts` {long}\n\n| Name | What it does | Where | Notes |\n|---|---|---|---|\n| one | something quite long | src/app/one.ts | - |\n\n```ts\n{'const answer = 1; ' * 12}\n```")])
+        self.write("2", [("user", "you", "Go"), ("ask", "master", "Which one?", {"question": "Which " + "option" * 20, "options": ["A long first option with many words so that it has to wrap somewhere", "No"]})])
+        phone = await self.phone()
+        # The chats come first, and above them those that wait for the user. The keyboard stays closed.
+        self.assertEqual(await phone.do("document.querySelector('.grp').innerText.trim()"), "Needs you")
+        self.assertTrue(await phone.do("document.querySelector('.cr').innerText.includes('Master: ')"))
+        self.assertEqual(await phone.do("[document.querySelector('.chats').offsetWidth, document.activeElement.matches('input, textarea')]"), [390, False])
+        # Everything that can be pressed, typed in or read is clear of the edges, and nothing makes the page wider.
+        outside_of = """(() => { const [up, right, low, left] = ["up", "rt", "low", "lt"].map((side) => { const probe = document.body.appendChild(document.createElement("i")); probe.style.cssText = `position:fixed;height:var(--${side})`; const size = probe.offsetHeight; probe.remove(); return size; });
+            if (!up && !left) return "no safe area";
+            return [...document.querySelectorAll("button, a, input, textarea, h1, .me, .md, .card, .comp form")].filter((e) => e.checkVisibility() && !e.closest(".sr, [inert]") && !(e.closest(".scroll, .log, .needs") && !e.matches(".card"))).map((e) => [e, e.getBoundingClientRect()])
+              .filter(([e, box]) => box.width && (box.left < left - 0.5 || box.right > innerWidth - right + 0.5 || (!e.closest(".log") && (box.top < up - 0.5 || box.bottom > innerHeight - low + 0.5)))).map(([e, box]) => `${e.tagName} ${e.className} ${JSON.stringify(box)}`).concat(document.documentElement.scrollWidth > innerWidth ? ["too wide"] : [], document.querySelector(".top").offsetHeight > up + 60 ? ["more than one row"] : [],
+              [...document.querySelectorAll("input:not([type=file]), textarea")].filter((e) => parseFloat(getComputedStyle(e).fontSize) < 16).map((e) => `an iPhone zooms in on ${e.className}`)).join("\\n"); })()"""
+        for width, height in ((320, 568), (430, 932), (844, 390)):
+            await phone.size(width, height)
+            for go, there in (("location.hash = '#/new'", "document.querySelector('.start').checkVisibility()"), ("location.hash = '#/chat/1'", "document.querySelector('.md')"), ("location.hash = '#/chat/2'", "document.querySelector('.log .card')"),
+                              ("document.querySelector('.att').click()", "document.querySelector('.needs')"), ("(document.querySelector('.att').click(), document.querySelector('[aria-controls=chats]').click())", "document.querySelector('.chats').checkVisibility()")):
+                await phone.do(go)
+                await phone.until(there)
+                self.assertEqual(await phone.do(outside_of), "", (width, go))
+        await phone.size(390, 844)
+        # The project can be picked where a chat begins.
+        await phone.do("location.hash = '#/new'")
+        await phone.until("document.querySelector('.which').checkVisibility()")
+        await phone.do("document.querySelector('.which').click()")
+        await phone.until("document.querySelectorAll('[role=menu] [role=menuitemradio]').length > 1")
+        await phone.do("[...document.querySelectorAll('[role=menu] button')].find(e => e.innerText.trim() === 'docs').click()")
+        await phone.until("document.querySelector('.start h1').innerText.includes('docs')")
+        # With the keyboard open, the page takes what is left.
+        await self.browser.cdp.send("Runtime.evaluate", {"expression": "Object.defineProperty(visualViewport, 'height', { value: 500, configurable: true }); Object.defineProperty(visualViewport, 'offsetTop', { value: 60, configurable: true }); visualViewport.dispatchEvent(new Event('resize'))"}, phone.session)
+        self.assertEqual(await phone.do("(() => { const box = document.body.getBoundingClientRect(), form = document.querySelector('.comp form').getBoundingClientRect(); return [box.top, box.bottom, form.bottom > 530 && form.bottom <= 560]; })()"), [60, 560, True])
+        await self.browser.cdp.send("Runtime.evaluate", {"expression": "delete visualViewport.height; delete visualViewport.offsetTop; visualViewport.dispatchEvent(new Event('resize'))"}, phone.session)
+        self.assertEqual(await phone.do("document.body.getBoundingClientRect().bottom"), 844)
+
+    async def test_messages_wait_for_the_computer(self) -> None:
+        phone = await self.phone()
+        await phone.until("navigator.serviceWorker.controller")
+        await phone.do("location.hash = '#/chat/3'")
+        await phone.until("document.querySelector('.log').childElementCount")
+        await outside.door._close()
+        for text in ("First", "Second", "Third"):
+            await self.write_on(phone, text)
+            await phone.until(f"[...document.querySelectorAll('.outs .me')].some(e => e.innerText === '{text}') && !document.querySelector('.comp textarea').value")
+        # The chat can still be read, and the page says since when.
+        await phone.until("/hasn’t answered since \\d/.test(document.querySelector('#notice').innerText)")
+        self.assertTrue(await phone.do("!document.querySelector('dialog') && !!document.querySelector('.log').childElementCount"))
+        await phone.do("[...document.querySelectorAll('.outs li')][1].querySelector('button').click()")
+        await phone.until("document.querySelector('.comp textarea').value === 'Second' && document.querySelectorAll('.outs li').length === 2")
+        await phone.do("location.hash = '#/new'")
+        await phone.until("document.querySelector('.outs').hidden")
+        await self.write_on(phone, "A new one")
+        await phone.until("document.querySelector('.outs .me')?.innerText === 'A new one'")
+        # The phone closes the app. Without the computer it still opens, and knows what waits.
+        await self.browser.cdp.send("Page.reload", {}, phone.session)
+        await phone.until("document.querySelector('dialog.down')?.innerText.includes('3 messages wait here')")
+        self.assertRegex(await phone.do("document.querySelector('dialog.down').innerText"), r"Your computer can’t be reached\s+Last reached: \d")
+        self.assertNotIn("terminal", await phone.do("document.querySelector('dialog.down').innerText"))
+        self.assertEqual(self.sent, [])
+        await outside.door._open()
+        await phone.do("document.querySelector('dialog.down .pri').click()")
+        await self.wait_for(lambda: len(self.sent) == 3)
+        self.assertEqual(self.sent, [("3", "First"), ("3", "Third"), (None, "A new one")])
+        await phone.until("location.hash.startsWith('#/chat/') && [...document.querySelectorAll('.log .me')].some(e => e.innerText.includes('A new one')) && document.querySelector('.outs').hidden && document.querySelector('#notice').hidden")
+        self.assertEqual(await phone.do("localStorage.getItem('stationcrew.outbox')"), "[]")
+
+    async def test_a_lost_answer_sends_nothing_twice(self) -> None:
+        phone = await self.phone()
+        await phone.do("location.hash = '#/chat/2'")
+        await phone.until("document.querySelector('.log .card')")
+        # It arrives, and the connection ends before the phone hears of it.
+        await self.browser.cdp.send("Runtime.evaluate", {"expression": "{ const real = fetch; let left = 1; window.fetch = async (url, options) => { const answer = await real(url, options); if (String(url).endsWith('/send') && left-- > 0) throw new TypeError('gone'); return answer; }; }"}, phone.session)
+        await self.write_on(phone, "Only once")
+        await self.wait_for(lambda: self.sent)
+        await phone.until("document.querySelector('.outs').hidden && [...document.querySelectorAll('.log .me, .log .said')].some(e => e.innerText.includes('Only once'))")
+        self.assertEqual(self.sent, [("2", "Only once")])
+        # What the computer refuses goes back to the message box.
+        await outside.door._close()
+        await self.write_on(phone, "Not this")
+        await phone.until("document.querySelector('.outs .me')")
+        self.send_error = "The disk is full."
+        await outside.door._open()
+        await phone.until("document.querySelector('#notice').innerText.includes('The disk is full.') && document.querySelector('.comp textarea').value === 'Not this' && document.querySelector('.outs').hidden")
 
     async def signal(self, phone: Any, address: str, known: dict[str, str]) -> list[list[str]]:
         """Wake the page's worker, and return the title and text of every notification that is shown."""
@@ -839,7 +997,7 @@ class DevicePageTests(PageTests):
         await self.browser.navigate(phone, f"{address}/#pair={outside.new_code()['code'].replace(' ', '')}")
         await until("document.querySelector('#code').value")
         await on_phone("document.querySelector('button').click()")
-        await until("document.querySelectorAll('.cr').length === 4 && document.querySelector('.bell.off')")
+        await until("document.querySelectorAll('.cr').length === 4 && document.querySelector('.bell.off').innerText === 'Notifications are off'")
         await on_phone("document.querySelector('.bell').click()")
         await until("document.querySelector('dialog').innerText.includes('empty signal')")
         await on_phone("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Turn on').click()")
@@ -862,7 +1020,7 @@ class DevicePageTests(PageTests):
         await until("document.querySelector('.bell.off')")
         self.assertEqual(outside.wanted(), {})
         # The computer's own page has no bell.
-        self.assertTrue(await self.js("document.querySelector('.bell').hidden"))
+        self.assertTrue(await self.js("!document.querySelector('.bell')"))
 
     async def test_an_old_code_offers_a_new_one(self) -> None:
         await self.manage("Settings", "Devices")

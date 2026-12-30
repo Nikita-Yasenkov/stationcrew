@@ -1,5 +1,5 @@
 // The workspace: top bar, chat list and the open chat.
-import { t, el, icon, iconButton, api, load, save, keys, MAC, leaf, agentName, plain, loadTexts, loadLogos, logo, setText, setAttr, clock, AWAY } from "./util.js";
+import { t, el, icon, iconButton, api, load, save, keys, MAC, leaf, agentName, plain, loadTexts, loadLogos, logo, setText, setAttr, clock, moment, AWAY } from "./util.js";
 import { openMenu, closeMenu, menuOpen } from "./menu.js";
 import { chatList } from "./chat-list.js";
 import { conversation } from "./conversation.js";
@@ -10,10 +10,12 @@ import { startView } from "./start.js";
 import { downScreen } from "./down.js";
 import { keepPage, badge } from "./install.js";
 import { bell } from "./notify.js";
+import { post, sendWaiting, watchOutbox, outbox } from "./outbox.js";
+import { fitKeyboard } from "./keyboard.js";
 import { loadModels, presets, NAMES } from "./models.js";
 import { crewOf } from "./crew.js";
 import { dock } from "./dock.js";
-import { loadViews, sendViews, forgetView, watchViews, NEW } from "./views.js";
+import { loadViews, sendViews, forgetView, watchViews, draftOf, setDraft, tagsOf, setTags, NEW } from "./views.js";
 import { windowId, windows, windowOf, setWindow, dropWindow, newWindow, showWindow, putBack, tabsOf, watchWindows, callRoll, lostWindows, mayPlace } from "./windows.js";
 import { tell, hear, hearStorage } from "./link.js";
 import { loadTerminals, terminalsOf, watchTerminals, appKey } from "./terminal.js";
@@ -35,8 +37,10 @@ import { questions, held, needsYou, endOf, silent, signs, signText, pagesOf, pag
 
 const $ = (id) => document.getElementById(id), root = document.documentElement;
 const wide = matchMedia("(min-width: 1000px)");
+// On the user's phone the chat list is the first page.
+const listFirst = () => AWAY && !location.hash && matchMedia("(max-width: 599.98px)").matches;
 let chats = [], projects = [], folder = null, group = "", loaded = false, floating = false;
-let bar, list, view, log, box, needs, work, manage, docked, chatSize, wantCard = "", side = "chat";   // side: what a narrow window shows
+let bar, list, view, log, box, outs, needs, work, manage, docked, chatSize, wantCard = "", side = "chat";   // side: what a narrow window shows
 let terminalsLoaded = false;
 let talk = null, newModels = {};   // the open chat with its events; the models picked for the next new chat
 let down, startCommand = load("command") || "stationcrew", places = { folders: [], nearby: [], projects: [] };
@@ -165,7 +169,7 @@ function foldList(show, focus = true) {
   if (!listFloats()) { root.dataset.list = show ? "open" : "closed"; save("list", show); }
   else floating = show;
   drawList();
-  if (show && listFloats() && focus) list.find.focus();
+  if (show && listFloats() && focus && matchMedia("(hover: hover)").matches) list.find.focus();   // on a phone this opens the keyboard
   else if (!show && inside && focus) bar.fold.focus();
 }
 
@@ -270,7 +274,8 @@ async function openManage(area, tab) {
   manage.focus();
 }
 async function toggleManage(area) { if (manage.area() === area && workShown()) { if (await manage.close()) box.focus(); } else openManage(area); }
-const manageButtons = () => AWAY ? [] : Object.entries(PAGES).map(([area, page]) => Object.assign(iconButton(page.icon, t(page.label), () => toggleManage(area), { "aria-pressed": "false", class: "ib mg" }), { area }));
+const themeButton = () => { const button = iconButton("sun-moon", t("set.theme"), () => { const { now, pick, options } = themes(); openMenu(button, options.map(([value, name, label]) => ({ icon: name, label, checked: value === now, run: () => pick(value) })), t("set.theme")); }, { "aria-haspopup": "menu", "aria-expanded": "false" }); return button; };
+const manageButtons = () => AWAY ? [bell(), el("span", { class: "grow" }), themeButton()] : Object.entries(PAGES).map(([area, page]) => Object.assign(iconButton(page.icon, t(page.label), () => toggleManage(area), { "aria-pressed": "false", class: "ib mg" }), { area }));
 // The frame of an installed app has the colour of the top bar.
 const applyTheme = (value) => { if (value) root.dataset.theme = value; else delete root.dataset.theme; colorWindow(); };
 const colorWindow = () => document.querySelector("meta[name=theme-color]").setAttribute("content", getComputedStyle($("top")).backgroundColor);
@@ -374,14 +379,14 @@ const pin = (path, pinned) => run(async () => {
   places = await api("folders/pin", { path, pinned });
   toast(t(pinned ? "project.isPinned" : "project.isUnpinned", { project: leaf(path) }), pinned || places.folders.some((item) => item.path === path && item.exists) ? () => pin(path, !pinned) : undefined);
 });
-async function projectMenu() {
+async function projectMenu(button = bar.project) {
   await run(async () => {
     places = await api("folders");
     const here = project(), id = groupNow(), now = id ? null : places.folders.find((item) => item.path === here), lost = places.folders.filter((item) => item.pinned && !item.exists);
-    if (AWAY) { openMenu(bar.project, folderItems(here, id, (path, other) => run(() => useFolder(path, other))).filter((item, n, all) => item !== "-" || n < all.length - 1), t("top.project", { project: nameOf(id, here) })); return; }
-    openMenu(bar.project, [
-      { icon: "plus", label: t("folders.new"), run: () => newProject() },
-      ...(here ? [{ icon: "layers", label: t(id ? "folders.menu" : "folders.addTo", { project: nameOf(id, here) }), run: () => editFolders() }] : []),
+    if (AWAY) { openMenu(button, folderItems(here, id, (path, other) => run(() => useFolder(path, other))).filter((item, n, all) => item !== "-" || n < all.length - 1), t("top.project", { project: nameOf(id, here) })); return; }
+    openMenu(button, [
+      { icon: "plus", label: t("folders.new"), run: () => newProject(button) },
+      ...(here ? [{ icon: "layers", label: t(id ? "folders.menu" : "folders.addTo", { project: nameOf(id, here) }), run: () => editFolders(here, id, button) }] : []),
       "-",
       ...folderItems(here, id, (path, other) => run(() => useFolder(path, other))),
       { icon: "folder-open", label: t("project.open"), run: pickFolder },
@@ -440,7 +445,7 @@ const moveMenu = (chat, button, at) => run(async () => {
 function chatMenu(chat, button, at) {
   if (!chat) return;
   const act = (path, body) => () => run(async () => { await api(`chats/${chat.id}/${path}`, body); await tick(true); });
-  if (AWAY) { openMenu(button, [{ icon: "circle-stop", label: t("list.stop"), off: !busy(chat), run: () => stop(chat) }], t("list.more", { chat: chat.title }), at); return; }
+  if (AWAY) { if (busy(chat)) openMenu(button, [{ icon: "circle-stop", label: t("list.stop"), run: () => stop(chat) }], t("list.more", { chat: chat.title }), at); return; }
   openMenu(button, [
     { icon: "pencil", label: t("list.rename"), run: async () => {
       const title = await ask({ title: t("list.renameTitle"), label: t("list.name"), value: chat.title, yes: t("list.rename") });
@@ -462,12 +467,25 @@ function chatMenu(chat, button, at) {
 }
 
 /* ---------- sending ---------- */
-async function send(text, files, spoken) {
+// From another device, a message can wait until the computer answers again. Then {waits: true, over} comes back.
+async function deliver(chat, path, body, more) {
+  if (!AWAY) return { got: await api(path, body) };
+  const how = await post(chat, path, body, more);
+  if (how.error) throw how.error;
+  return how;
+}
+// tagged: the files as the message box shows them, to put them back there.
+async function send(text, files, spoken, tagged) {
   const chat = openChat();
   return run(async () => {
-    if (chat) { await api(`chats/${chat.id}/send`, { message: text, files }); heardFrom(chat.id, spoken); } else {
-      const from = foldersOf(chatHere())[0]?.path || "", made = (await api("chats", { message: text, files, project: folder, group: groupNow(), models: newModels })).chat;
+    if (chat) {
+      const { waits } = await deliver(chat.id, `chats/${chat.id}/send`, { message: text, files }, { text, tagged });
+      heardFrom(chat.id, spoken);
+      if (waits) return;
+    } else {
+      const from = foldersOf(chatHere())[0]?.path || "", { got, waits } = await deliver(NEW, "chats", { message: text, files, project: folder, group: groupNow(), models: newModels }, { text, tagged }), made = got?.chat;
       newModels = {};
+      if (waits) return;
       heardFrom(made.id, spoken);
       await tick(true);
       const first = await api(`chats/${made.id}`).catch(() => null);
@@ -483,9 +501,14 @@ async function send(text, files, spoken) {
 // again: the message goes on with the last request, with everything that was tagged for it.
 async function answer(chat, question, text, files = [], again = false) {
   const agent = agentName(question.who || chat.last_who), here = chat.id === openId();
+  let later = null;
   const sent = await run(async () => {
-    try { await (question.asked ? api(`chats/${chat.id}/agents/${encodeURIComponent(question.who)}/answer`, { text, files, asked: question.asked }) : api(`chats/${chat.id}/send`, { message: text, files, again })); } finally { await tick(true); }
+    try {
+      const how = await deliver(chat.id, ...(question.asked ? [`chats/${chat.id}/agents/${encodeURIComponent(question.who)}/answer`, { text, files, asked: question.asked }] : [`chats/${chat.id}/send`, { message: text, files, again }]), { text });
+      if (how.waits) later = how.over;
+    } finally { if (!later) await tick(true); }
   });
+  if (later) return !!(await later).got;   // the card stays locked until then
   if (sent && "spoken" in question) heardFrom(chat.id, question.spoken);
   if (sent && here) { say(t("say.sent", { agent })); log.toEnd(); }
   else if (sent) toast(t("toast.answered", { agent, chat: chat.title }));
@@ -496,6 +519,24 @@ async function answerHere(text, question = {}, files = [], again = false) {
   if (sent) box.focus(true);
   return sent;
 }
+// Messages that waited for the computer: they arrived, or go back to the message box.
+watchOutbox({
+  changed: () => draw(),
+  async arrived(item, { chat }) {
+    await tick(true);
+    if (item.chat !== NEW) return;
+    if (!openId() && !listShown()) location.hash = `#/chat/${chat.id}`; else toast(t("out.sent", { chat: chat.title }));
+  },
+  // The card of a question still has the words. After a reload, nobody else has them.
+  refused({ chat, text, tagged }, error, live) {
+    if (tagged || !live) {
+      setDraft(chat, [text, draftOf(chat)].filter(Boolean).join("\n\n"));
+      setTags(chat, [...(tagged || []), ...tagsOf(chat)]);
+      box.follow();
+    }
+    if (error) { problem = error.message; drawNotice(); }
+  },
+});
 // A request also counts as running while it waits for the user to decide about a stopped agent.
 const busy = (chat) => !!chat.working || held(chat);
 async function stop(chat) {
@@ -573,10 +614,10 @@ function build() {
   const fold = iconButton("panel-left", `${t("top.list")} (${keys("B")})`, () => foldList(!listShown()), { "aria-controls": "chats" });
   const projectName = el("span", { class: "el" }), chatName = el("span", { class: "el" });
   const projectButton = el("button", { type: "button", class: "pick project", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => menuOpen() ? closeMenu() : projectMenu() }, icon("folder"), projectName, icon("chevron-down"));
-  const settings = el("span", { class: "row settings", role: "group", "aria-label": t("app.manage") }, ...manageButtons());
+  const settings = el("span", { class: "row settings", role: "group", "aria-label": t("app.manage") }, ...(AWAY ? [] : manageButtons()));
   const chatButton = el("button", { type: "button", class: "pick", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => chatMenu(openChat(), chatButton) }, icon("message-square"), chatName, icon("chevron-down"));
   needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true), onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, place: placeOf });
-  const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette);
+  const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette, { class: "ib search" });
   const back = iconButton("message-square", t("top.back"), () => { if (forTabs && side === "chat") { side = "work"; draw(); work.areas()[0]?.enter(); } else toChat(); }, { "aria-pressed": "false" });
   const toolButtons = Object.entries(TOOLS).map(([kind, [name, label]]) => Object.assign(iconButton(name, t(label), () => toggleTool(kind), { "aria-pressed": "false" }), { kind }));
   for (const button of toolButtons) if (TOOL_KEYS[button.kind]) button.title += ` (${TOOL_KEYS[button.kind]()})`;
@@ -586,9 +627,9 @@ function build() {
   bar = { door, back, toolButtons, tools, chat: chatButton, fold, project: projectButton, projectName, chatName, windows: ownWindows };
   if (windowId) {
     $("top").append(chatButton, el("span", { class: "grow" }), back, el("button", { type: "button", class: "tb small", title: t("win.backNote"), onclick: leave }, icon("minimize-2"), t("win.back")));
-  } else $("top").append(...[logo("symbol")].filter(Boolean), fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, door, bell(), ownWindows, search, settings, tools);
+  } else $("top").append(...[logo("symbol")].filter(Boolean), fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, door, ownWindows, search, settings, tools);
   list = chatList($("chats"), { onNew: newChat, manageButtons, onMenu: chatMenu, onFolders: editFolders, onProject: newProject, onNewIn: (item) => run(() => useFolder(item.folders[0].path, item.id)) });
-  const start = startView({ onChoose: pickFolder, onProject: newProject, onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
+  const start = startView({ onChoose: pickFolder, onProject: newProject, onPick: (button) => menuOpen() ? closeMenu() : projectMenu(button), onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };
   down = downScreen({ onTry: () => tick(true) });
   log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, place: () => placeOf() });
@@ -605,7 +646,8 @@ function build() {
   chatSize = grip({ vertical: true, label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
   toastFocus(() => { if (forTabs && side === "work") work.areas()[0]?.enter(); else box.focus(true); });
   box = composer({ onSend: send, onStop: () => stop(openChat()), getModel, setModel, getTeam, place: () => placeOf() });
-  chatPart.append(start.node, name, log.node, docked.node, box.node);
+  outs = outbox();
+  chatPart.append(start.node, name, log.node, docked.node, outs.node, box.node);
   body.append(chatPart, chatSize.node, work.node, manage.node);
   $("veil").addEventListener("click", () => foldList(false));
 }
@@ -618,7 +660,7 @@ function draw() {
   setAttr(bar.project, "title", parts ? parts.map((item) => item.path).join("\n") : where || name);
   setText(bar.chatName, chat ? chat.title : t("list.new"));
   setAttr(bar.chat, "aria-label", t("top.chat", { chat: chat ? chat.title : t("list.new") }));
-  bar.chat.disabled = !chat;
+  bar.chat.disabled = !chat || (AWAY && !busy(chat));   // nothing else in its menu works there
   const ready = talkReady(), here = chatHere();
   // The chat moved to another project, or the last tab is gone.
   if (windowId && ready && windowOf() && !leaving && (windowOf().root !== (foldersOf(here)[0]?.path || "") || (forTabs && !tabsOf(windowOf()).length))) { leave(); return; }
@@ -640,6 +682,7 @@ function draw() {
   docked.draw(chat, dockIt);
   place();
   if (workShown() && !manage.area()) work.draw({ chat: here, talk: talkHere(), folders: foldersOf(here), crew: crewOf(here, talkHere(), presets()) }); else work.rest();
+  outs.draw(here.id);
   box.open(here.id);
   box.draw(!!chat && busy(chat));
   const unread = chats.reduce((sum, item) => sum + (item.archived ? 0 : item.unread), 0);
@@ -694,7 +737,7 @@ function newChat() {
 }
 function opened() {
   closeMenu(false);
-  if (floating) foldList(false, false);
+  if (floating !== listFirst()) foldList(!floating, false);
   if (manage.area() && !manage.dirty()) manage.close(true);   // unsaved changes stay open beside the chat
   view.start.again();
   side = "chat";
@@ -705,7 +748,7 @@ function opened() {
 }
 
 /* ---------- keeping up with the server ---------- */
-let current = null, failures = 0;
+let current = null, failures = 0, reached = load("reached") || 0, noted = 0;
 // One check at a time. After an action, wait for the running check and then look again.
 async function tick(again = false) {
   if (current) { if (!again) return current; await current; if (current) return current; }
@@ -716,7 +759,7 @@ async function loadTalk() {
   const chat = openChat();
   if (!chat) { talk = null; return; }
   if (talk?.chat.id !== chat.id || talk.chat.count !== chat.count) talk = await api(`chats/${chat.id}`);
-  if (chat.unread && !document.hidden && document.hasFocus() && !(forTabs && side === "work")) {
+  if (chat.unread && !document.hidden && (AWAY || document.hasFocus()) && !(forTabs && side === "work")) {
     await api(`chats/${chat.id}/read`, { upto: talk.chat.count });
     chat.unread = 0;
   }
@@ -734,6 +777,9 @@ async function check() {
     loaded = true;
     failures = 0;
     lost = "";
+    reached = Date.now();
+    if (AWAY && reached - noted > 30000) save("reached", noted = reached);
+    if (down.shown() && AWAY) { loadModels(draw); loadPlaces(); }   // they could not be asked before
     down.hide();
     if (windowId) keepWindow(); else if (openId() && !openChat()) location.replace("#/new");
     for (const item of windows()) if (!windowId && item.chat !== NEW && !chats.some((chat) => chat.id === item.chat)) dropWindow(item.id);
@@ -744,10 +790,15 @@ async function check() {
     draw();
     sendViews();
     sendEdits();
+    sendWaiting();
   } catch (error) {
     failures += 1;
     if (error.status === 401) lost = t("app.signedOut");
-    else if (error instanceof TypeError) { if (failures > 1) { problem = ""; down.show(startCommand); } }
+    else if (error instanceof TypeError) {
+      // On another device, what is there can still be read. That happens a lot there: the VPN is off, or the computer sleeps.
+      if (AWAY && loaded) { if (failures > 1) lost = t("away.lost", { at: moment(reached) }); }
+      else if (failures > 1 || AWAY) { problem = ""; down.show(AWAY ? reached && moment(reached) : startCommand); }
+    }
     else { console.error(error); lost = error.message; }
     if (!(error instanceof TypeError)) down.hide();   // it answers again, if only to say no
   }
@@ -838,14 +889,17 @@ addEventListener("keydown", (e) => {
   }
 });
 keepPage();
-await loadTerminals();
+fitKeyboard();
+if (listFirst()) foldList(true, false);
+if (!AWAY) await loadTerminals();
 await tick();
 if (forTabs) work.areas()[0]?.enter(); else box.focus();
 // Which windows are still open? Three quick questions, so the notice about the others comes soon.
 if (windows().length) for (const wait of [300, 600, 900]) setTimeout(() => { callRoll(); drawNotice(); }, wait);
 loadModels(draw);
 loadPlaces();
-api("start").then(({ command }) => { startCommand = command; save("command", command); }).catch(() => {});
+if (!AWAY) api("start").then(({ command }) => { startCommand = command; save("command", command); }).catch(() => {});
+else document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(true); });
 // While stationcrew can't be reached, that screen does the trying.
-setInterval(() => { if (down.shown()) return; tick(); if (!document.hidden) manage.tick(); }, 1500);
+setInterval(() => { if (down.shown() || (AWAY && document.hidden)) return; tick(); if (!document.hidden) manage.tick(); }, 1500);
 setInterval(() => { for (const node of document.querySelectorAll("[data-since]")) setText(node, clock(node.dataset.since)); }, 1000);
