@@ -138,7 +138,7 @@ class FileTests(unittest.TestCase):
 @unittest.skipUnless(has_browser(), "needs Chrome or Edge")
 class PageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         use_home(self, Path(tmp.name) / "home")
         self.sent: list[tuple[str | None, str]] = []

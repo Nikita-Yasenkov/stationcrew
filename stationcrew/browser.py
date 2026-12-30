@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import hashlib
 import hmac
 import itertools
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import time
 from collections import deque
+from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -106,6 +108,143 @@ def find_browser() -> str:
     if found:
         return found
     raise BrowserError("The browser needs Google Chrome or Microsoft Edge installed.")
+
+
+def _chrome_temp(profile: Path) -> Path:
+    """Chrome's own temp folder, kept inside the profile so a test can delete it with the rest."""
+    folder = profile / "tmp"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _chrome_env(profile: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    folder = str(_chrome_temp(profile))
+    env["TMP"] = env["TEMP"] = env["TMPDIR"] = folder
+    return env
+
+
+def _end_tree(proc: subprocess.Popen[bytes]) -> None:
+    """End Chrome and every process it started. Killing only the parent leaves children holding the profile."""
+    if os.name == "nt":
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, check=False)
+    else:
+        try:
+            os.killpg(proc.pid, 9)
+        except ProcessLookupError:
+            if proc.poll() is None:
+                proc.kill()
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(5)
+
+
+def _holding(profile: Path) -> list[int]:
+    """PIDs of Chrome or Edge still using this profile."""
+    needle = str(profile)
+    found: list[int] = []
+    if os.name == "nt":
+        raw = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.CommandLine }"],
+            capture_output=True, text=True, check=False,
+        ).stdout
+        lines = raw.splitlines()
+        sep = "|"
+    else:
+        raw = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, check=False).stdout
+        lines = raw.splitlines()
+        sep = " "
+    for line in lines:
+        pid, _, command = line.strip().partition(sep)
+        if pid.isdigit() and needle in command:
+            found.append(int(pid))
+    return found
+
+
+def _end_holding(profile: Path) -> None:
+    """Chrome sometimes outlives the process we started, so stop whoever still holds the profile."""
+    for pid in _holding(profile):
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False)
+        else:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+
+class _KillOnCloseJob:
+    """A Windows job that ends every Chrome child when the browser stops, even if the parent already exited."""
+
+    def __init__(self) -> None:
+        self.handle = None
+        if os.name != "nt":
+            return
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            return
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(handle)
+            return
+        self.handle = handle
+        self._kernel32 = kernel32
+
+    def add(self, pid: int) -> None:
+        if not self.handle:
+            return
+        # AssignProcessToJobObject needs PROCESS_SET_QUOTA | PROCESS_TERMINATE.
+        process = self._kernel32.OpenProcess(0x0101, False, pid)
+        if process:
+            self._kernel32.AssignProcessToJobObject(self.handle, process)
+            self._kernel32.CloseHandle(process)
+
+    def close(self) -> None:
+        if self.handle:
+            self._kernel32.TerminateJobObject(self.handle, 1)
+            self._kernel32.CloseHandle(self.handle)
+            self.handle = None
+
+
+if os.name == "nt":
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
 
 
 class Cdp:
@@ -269,6 +408,8 @@ class Browser:
     def __init__(self) -> None:
         self.cdp: Cdp | None = None
         self.proc: subprocess.Popen[bytes] | None = None
+        self.profile: Path | None = None
+        self.job = _KillOnCloseJob()
         self.spaces: dict[tuple[str, str], Space] = {}
         self.viewers: set[Viewer] = set()
         self.starting = asyncio.Lock()
@@ -284,6 +425,7 @@ class Browser:
                 return self.cdp
             profile = agents.STATE_DIR / "browser-profile"
             profile.mkdir(parents=True, exist_ok=True)
+            self.profile = profile
             port_file = profile / "DevToolsActivePort"
             # If the controller was killed, its Chrome still holds this profile. Close that one first.
             left = await self._attach(port_file)
@@ -309,6 +451,12 @@ class Browser:
 
     async def _launch(self, profile: Path, port_file: Path) -> Cdp:
         port_file.unlink(missing_ok=True)
+        self.profile = profile
+        if self.proc:
+            _end_tree(self.proc)
+            self.proc = None
+        self.job.close()
+        self.job = _KillOnCloseJob()
         self.proc = subprocess.Popen(
             [
                 find_browser(),
@@ -328,21 +476,29 @@ class Browser:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=_chrome_env(profile),
+            **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}),
         )
+        self.job.add(self.proc.pid)
         for _ in range(100):
             cdp = await self._attach(port_file)
             if cdp:
                 return cdp
             await asyncio.sleep(0.15)
-        self.proc.kill()
+        _end_tree(self.proc)
+        self.job.close()
         raise BrowserError("The browser did not start. Try again; if it keeps failing, restart the controller.")
 
     def _wait_for_exit(self) -> None:
+        if not self.proc:
+            return
         try:
             self.proc.wait(10)
         except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait(5)
+            _end_tree(self.proc)
+        self.job.close()
+        if self.profile:
+            _end_holding(self.profile)
 
     async def _attach(self, port_file: Path) -> Cdp | None:
         try:
@@ -363,7 +519,7 @@ class Browser:
         if self.reaper:
             self.reaper.cancel()
             self.reaper = None
-        cdp, proc, self.cdp, self.proc = self.cdp, self.proc, None, None
+        cdp, proc, profile, self.cdp, self.proc = self.cdp, self.proc, self.profile, None, None
         self._forget()
         if cdp and cdp.open:
             await self._quit(cdp)
@@ -371,7 +527,18 @@ class Browser:
             try:
                 await asyncio.to_thread(proc.wait, 5)
             except subprocess.TimeoutExpired:
+                pass
+            await asyncio.to_thread(_end_tree, proc)
+        self.job.close()
+        self.job = _KillOnCloseJob()
+        if proc:
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
                 proc.kill()
+        if profile:
+            _end_holding(profile)
+            shutil.rmtree(profile / "tmp", ignore_errors=True)
 
     def _forget(self) -> None:
         """The browser closed, and every tab with it."""

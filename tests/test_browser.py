@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -188,10 +192,55 @@ def has_browser() -> bool:
         return False
 
 
+GUID_TMP = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.tmp$")
+
+
+def chrome_temp_leftovers(folder: Path) -> set[str]:
+    """Chrome writes extension install files here: scoped_dir*, GUID.tmp, chrome_chrome_*."""
+    found: set[str] = set()
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return found
+    for path in entries:
+        name = path.name
+        if name.startswith(("scoped_dir", "chrome_chrome_")) or GUID_TMP.match(name):
+            found.add(name)
+    return found
+
+
+def browser_commands() -> list[tuple[int, str]]:
+    """PID and command line of each Chrome or Edge process."""
+    found: list[tuple[int, str]] = []
+    if os.name == "nt":
+        raw = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.CommandLine }"],
+            text=True, stderr=subprocess.DEVNULL,
+        )
+        for line in raw.splitlines():
+            pid, _, command = line.partition("|")
+            if pid.isdigit() and command:
+                found.append((int(pid), command))
+    else:
+        raw = subprocess.check_output(["ps", "-ax", "-o", "pid=,command="], text=True, stderr=subprocess.DEVNULL)
+        for line in raw.splitlines():
+            pid, _, command = line.strip().partition(" ")
+            if pid.isdigit() and command:
+                found.append((int(pid), command))
+    return found
+
+
+def browsers_using(profile: Path) -> list[str]:
+    """Command lines of Chrome or Edge still holding this profile."""
+    needle = str(profile)
+    return [command for _, command in browser_commands() if needle in command]
+
+
 @unittest.skipUnless(has_browser(), "needs Chrome or Edge")
 class RealPageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         patch = mock.patch.object(agents, "STATE_DIR", Path(tmp.name))
         patch.start()
@@ -499,6 +548,21 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(1)
         self.assertIn("browser_open", await self.use("snapshot", fails=True))
         self.assertIn("# Shop", await self.use("open", url=self.site))
+
+    async def test_stopping_chrome_leaves_no_temporary_files(self) -> None:
+        system_temp = Path(tempfile.gettempdir())
+        before = chrome_temp_leftovers(system_temp)
+        await self.use("open", url=self.site)
+        profile = Path(agents.STATE_DIR) / "browser-profile"
+        self.assertTrue((profile / "tmp").is_dir())
+        pids = {pid for pid, command in browser_commands() if str(profile) in command}
+        self.assertTrue(pids)
+        leaked = {name for name in chrome_temp_leftovers(system_temp) - before if any(f"{pid}_" in name for pid in pids)}
+        self.assertEqual(leaked, set())
+        await self.browser.stop()
+        self.assertEqual(browsers_using(profile), [])
+        self.assertFalse((profile / "tmp").exists())
+        shutil.rmtree(profile)
 
 
 if __name__ == "__main__":
