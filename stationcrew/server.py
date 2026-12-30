@@ -397,6 +397,11 @@ def post_outside_firewall() -> dict:
     return outside.open_firewall()
 
 
+@app.delete("/api/outside/firewall")
+def delete_outside_firewall() -> dict:
+    return outside.close_firewall()
+
+
 @app.post("/api/outside/code")
 def post_outside_code() -> dict:
     return outside.new_code()
@@ -531,7 +536,8 @@ async def post_chat(body: NewChatBody, request: Request) -> dict:
     chat = chats.get_chat(await asyncio.to_thread(once.once, body.key, lambda: agents.send_chat(None, body.message, body.project, body.models, body.group, files=given)["id"]))
     shared = getattr(app.state, "browser", None)
     # Pages the user opened before the first message belong to the chat now, and its agents can go on in them.
-    space = shared and shared.spaces.pop((views.NEW_CHAT, browser.USER), None)
+    # They were opened on this computer, so a chat that another device starts doesn't get them.
+    space = shared and not request.scope.get("outside") and shared.spaces.pop((views.NEW_CHAT, browser.USER), None)
     if space:
         space.chat = chat["id"]
         shared.spaces[(space.chat, space.who)] = space
@@ -539,8 +545,10 @@ async def post_chat(body: NewChatBody, request: Request) -> dict:
 
 
 @app.get("/api/folders")
-def get_folders() -> dict:
-    return agents.list_folders()
+def get_folders(request: Request) -> dict:
+    found = agents.list_folders()
+    # Folders next to the user's projects are only offered on this computer. The others needn't know their names.
+    return {**found, "nearby": []} if request.scope.get("outside") else found
 
 
 @app.post("/api/folders/pin")

@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -40,7 +41,11 @@ FILE = paths.STATE_DIR / "devices.json"
 COOKIE = "stationcrew_device"
 COOKIE_SECONDS = 400 * 24 * 60 * 60  # browsers keep none longer
 CODE_SECONDS = 5 * 60
-CODE_TRIES = 5
+CODE_TRIES = 5  # wrong codes from one address
+CODE_TRIES_ALL = 50  # and from all of them. A code has 40 bits, so this is still far from guessing it.
+WRONG = "That code is wrong or no longer valid. Make a new one on your computer."  # the same for both, so nobody learns whether there is one
+FIRST_SECONDS = 15  # for a new connection to ask for something
+MOST, MOST_ONE = 256, 64  # open connections, all together and from one address
 LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # without those that look alike
 SEEN_SECONDS = 60
 WATCH_SECONDS = 15
@@ -53,7 +58,7 @@ LOCK = threading.RLock()
 ALLOWED = [(method, re.compile(pattern)) for method, pattern in (
     ("GET", r"/"),
     ("GET", r"/sw\.js"),
-    ("GET", r"/static/app/.+"),
+    ("GET", r"/static/app(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+"),  # no \ and no :, which Windows could take for another computer
     ("GET", r"/api/settings"),
     ("GET", r"/api/chats"),
     ("POST", r"/api/chats"),
@@ -78,6 +83,7 @@ ALLOWED = [(method, re.compile(pattern)) for method, pattern in (
 _code: dict[str, Any] = {}  # the code for pairing: only here, never on the disk
 _seen: dict[str, str] = {}
 _live: dict[str, set[asyncio.Event]] = {}  # the open connections of each device, to end them
+_busy: dict[str, set[asyncio.Event]] = {}  # the same for its requests that are being answered
 
 
 class OutsideError(Exception):
@@ -193,34 +199,54 @@ def _powershell(script: str) -> subprocess.CompletedProcess[str]:
 
 
 def firewall() -> dict[str, Any]:
-    """The rule that lets the devices reach the door, and whether it is there. Other systems have none that is known here."""
+    """The rule that lets the devices reach the door, and whether it is there. Other systems have none that is known here.
+
+    left: it is still there, but nothing uses it.
+    """
     data = _load()
-    if os.name != "nt" or not data["name"]:
-        return {"needed": False, "there": False, "command": ""}
-    ip, port = str(ipaddress.ip_address(data["ip"])), int(data["port"])
+    if os.name != "nt":
+        return {"needed": False, "there": False, "left": False, "command": ""}
     script = f"$r = Get-NetFirewallRule -Name {RULE} -ErrorAction SilentlyContinue; if ($r) {{ \"$(($r | Get-NetFirewallAddressFilter).LocalAddress) $(($r | Get-NetFirewallPortFilter).LocalPort) $($r.Enabled) $($r.Action)\" }}"
     try:
-        there = _powershell(script).stdout.strip() == f"{ip} {port} True Allow"
+        found = _powershell(script).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
-        there = False
+        found = ""
+    if not data["on"] or not data["name"]:
+        return {"needed": False, "there": False, "left": bool(found), "command": f"Remove-NetFirewallRule -Name {RULE}"}
+    ip, port = str(ipaddress.ip_address(data["ip"])), int(data["port"])
     command = f"New-NetFirewallRule -Name {RULE} -DisplayName 'stationcrew: your devices' -Direction Inbound -Action Allow -Protocol TCP -LocalAddress {ip} -LocalPort {port}"
-    return {"needed": True, "there": there, "command": command}
+    return {"needed": True, "there": found == f"{ip} {port} True Allow", "left": False, "command": command}
 
 
-def open_firewall() -> dict[str, Any]:
-    """Add the rule. Windows asks the user first."""
-    found = firewall()
-    if not found["needed"] or found["there"]:
-        return found
-    inside = f"Remove-NetFirewallRule -Name {RULE} -ErrorAction SilentlyContinue; {found['command']}"
-    coded = base64.b64encode(inside.encode("utf-16-le")).decode()
+def _as_admin(script: str) -> None:
+    """Windows asks the user first. Whether it worked is checked afterwards."""
+    coded = base64.b64encode(script.encode("utf-16-le")).decode()
     try:
         _powershell(f"Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{coded}'")
     except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+def open_firewall() -> dict[str, Any]:
+    """Add the rule."""
+    found = firewall()
+    if not found["needed"] or found["there"]:
+        return found
+    _as_admin(f"Remove-NetFirewallRule -Name {RULE} -ErrorAction SilentlyContinue; {found['command']}")
     found = firewall()
     if not found["there"]:
         raise OutsideError("Windows didn't add the rule. Try again and choose Yes when Windows asks.")
+    return found
+
+
+def close_firewall() -> dict[str, Any]:
+    """Take a rule back out that nothing uses any more."""
+    found = firewall()
+    if found["left"]:
+        _as_admin(found["command"])
+        found = firewall()
+        if found["left"]:
+            raise OutsideError("Windows didn't remove the rule. Try again and choose Yes when Windows asks.")
     return found
 
 
@@ -235,7 +261,7 @@ def new_code() -> dict[str, Any]:
     code = "".join(secrets.choice(LETTERS) for _ in range(8))
     with LOCK:
         _code.clear()
-        _code.update(code=code, until=time.monotonic() + CODE_SECONDS, tries=CODE_TRIES)
+        _code.update(code=code, until=time.monotonic() + CODE_SECONDS, tries=Counter())
     link = f"{address}/#pair={code}"  # After the #, so it is in no request and no log.
     picture = segno.make(link, error="m", micro=False).svg_data_uri(scale=6, border=4, light="#fff")
     return {"code": f"{code[:4]} {code[4:]}", "link": link, "picture": picture, "seconds": CODE_SECONDS}
@@ -251,19 +277,19 @@ def waiting() -> bool:
         return bool(_code) and time.monotonic() < _code["until"]
 
 
-def pair(code: str, name: str) -> str:
-    """What the new device keeps as its cookie. The code works once, and only a few wrong ones are taken."""
+def pair(code: str, name: str, who: str = "") -> str:
+    """What the new device keeps as its cookie. The code works once, and only a few wrong ones are taken from each address."""
     given = re.sub(r"[\s-]", "", code).upper()
     with LOCK:
         if not waiting():
             _code.clear()
-            raise OutsideError("There is no code to use right now. Make a new one on your computer.")
-        if not secrets.compare_digest(given.encode(), _code["code"].encode()):
-            _code["tries"] -= 1
-            if not _code["tries"]:
+            raise OutsideError(WRONG)
+        tries = _code["tries"]
+        if tries[who] >= CODE_TRIES or not secrets.compare_digest(given.encode(), _code["code"].encode()):
+            tries[who] += 1
+            if tries.total() >= CODE_TRIES_ALL:
                 _code.clear()
-                raise OutsideError("That was wrong too often. Make a new code on your computer.")
-            raise OutsideError("That code is wrong.")
+            raise OutsideError(WRONG)
         _code.clear()
         key, data = secrets.token_urlsafe(32), _load()
         device = {"id": secrets.token_hex(6), "name": " ".join(name.encode("utf-8", "replace").decode().split())[:40] or "Device", "key": _hash(key), "made": _now(), "seen": _now()}
@@ -337,6 +363,7 @@ def status() -> dict[str, Any]:
 
 # ---------- the door ----------
 
+SIGNED_OUT = "This device is signed out. Open stationcrew again to connect it."
 PAIR_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>stationcrew</title>
 <link rel="icon" href="/static/app/logo/favicon.svg"><link rel="apple-touch-icon" href="/static/app/logo/apple-touch-icon-180.png"><link rel="manifest" href="/static/app/manifest.webmanifest">
 <style nonce="{nonce}">:root{{color-scheme:light dark}}body{{font:17px/1.5 system-ui;max-width:24rem;margin:12vh auto;padding:0 1.25rem}}h1{{font-size:1.5rem}}label{{display:block;margin:1rem 0 .3rem;font-weight:600}}input,button{{box-sizing:border-box;width:100%;font:inherit;padding:.7rem;border-radius:8px;border:1px solid #888}}#code{{font-family:ui-monospace,monospace;letter-spacing:.15em;text-transform:uppercase}}button{{margin-top:1.5rem;border:0;background:#1c1c1c;color:#fff;font-weight:600}}@media(prefers-color-scheme:dark){{button{{background:#ececea;color:#1c1c1c}}}}#problem{{color:light-dark(#b3261e,#ff958c)}}</style>
@@ -344,6 +371,7 @@ PAIR_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="
 <form><label for="code">Code</label><input id="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="11" required>
 <label for="name">Name of this device</label><input id="name" maxlength="40" required autocomplete="off"><p id="problem" role="alert"></p><button>Connect</button></form>
 <script nonce="{nonce}">
+if ({gone}) localStorage.clear();  // signed out, so nothing the user wrote stays here
 const [code, name, problem, form] = ["code", "name", "problem"].map((id) => document.getElementById(id)).concat(document.forms[0]);
 const fill = () => {{ const given = /^#pair=(\\w+)$/.exec(location.hash); if (given) {{ code.value = given[1]; history.replaceState(null, "", "/"); }} }};
 fill(); addEventListener("hashchange", fill);
@@ -380,11 +408,13 @@ class Door:
 
     @property
     def open(self) -> bool:
-        return bool(self.server and self.server.started and not self.server.should_exit)
+        return bool(self.server and self.server.taking and not self.server.taking.done() and not self.server.should_exit)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] not in {"http", "websocket"}:
             return
+        if self.server and scope.get("client"):
+            self.server.silent.discard(tuple(scope["client"]))
         answer = await self._check(scope, receive)
         if isinstance(answer, str):
             await self._through(answer, scope, receive, send)
@@ -416,8 +446,8 @@ class Door:
         if path == "/":
             nonce = secrets.token_urlsafe(16)
             policy = f"default-src 'none'; img-src 'self'; manifest-src 'self'; connect-src 'self'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-            return HTMLResponse(PAIR_PAGE.format(nonce=nonce), status_code=401, headers={"Content-Security-Policy": policy, "Cache-Control": "no-store"})
-        return _refuse(401, "This device is signed out. Open stationcrew again to connect it.")
+            return HTMLResponse(PAIR_PAGE.format(nonce=nonce, gone=str(COOKIE in request.cookies).lower()), status_code=401, headers={"Content-Security-Policy": policy, "Cache-Control": "no-store"})
+        return _refuse(401, SIGNED_OUT)
 
     async def _pair(self, request: Request, address: str) -> Response:
         try:
@@ -427,9 +457,9 @@ class Door:
                 if len(body) > 2000:
                     return _refuse(413, "That is too long.")
             data = json.loads(body)
-            cookie = await asyncio.to_thread(pair, str(data["code"]), str(data["name"]))
+            cookie = await asyncio.to_thread(pair, str(data["code"]), str(data["name"]), request.client.host if request.client else "")
         except (ValueError, KeyError, TypeError, RecursionError):
-            return _refuse(400, "That code is wrong.")
+            return _refuse(400, WRONG)
         except OutsideError as exc:
             await asyncio.sleep(1)
             return _refuse(400, str(exc))
@@ -440,33 +470,43 @@ class Door:
     async def _through(self, device: str, scope: dict[str, Any], receive: Any, send: Any) -> None:
         # Only the server can write into the scope, so what is behind can rely on it.
         scope = {**scope, "outside": device}
-        if scope["type"] == "http":
+        if device == "page":
             await self.app(scope, receive, send)
             return
-        gone = asyncio.Event()
-        _live.setdefault(device, set()).add(gone)
+        gone, web, begun = asyncio.Event(), scope["type"] == "http", False
+        open_ones = (_busy if web else _live).setdefault(device, set())
+        open_ones.add(gone)
         if not any(item["id"] == device for item in _load()["devices"]):
             gone.set()  # Signed out since it was checked.
-        work, end = asyncio.ensure_future(self.app(scope, receive, send)), asyncio.ensure_future(gone.wait())
+
+        async def answer(message: dict[str, Any]) -> None:
+            nonlocal begun
+            begun = True
+            await send(message)
+
+        work, end = asyncio.ensure_future(self.app(scope, receive, answer)), asyncio.ensure_future(gone.wait())
         try:
             await asyncio.wait([work, end], return_when=asyncio.FIRST_COMPLETED)
             if gone.is_set() and not work.done():
                 work.cancel()
                 await asyncio.gather(work, return_exceptions=True)
                 with contextlib.suppress(Exception):  # it may have closed by itself just now
-                    await send({"type": "websocket.close", "code": 1008})
+                    if not web:
+                        await send({"type": "websocket.close", "code": 1008})
+                    elif not begun:
+                        await _refuse(401, SIGNED_OUT)(scope, receive, send)
             else:
                 await work
         finally:
             work.cancel()
             end.cancel()
-            _live[device].discard(gone)
+            open_ones.discard(gone)
 
     def end(self, device: str = "") -> None:
         """Close the open connections of one device, or of all."""
 
         def close() -> None:
-            for id, events in _live.items():
+            for id, events in [*_live.items(), *_busy.items()]:
                 if not device or id == device:
                     for event in list(events):
                         event.set()
@@ -486,6 +526,8 @@ class Door:
     async def _open(self) -> None:
         if self.open:
             return
+        if self.server:
+            await self._close()  # it stopped by itself, and would keep the port
         data, self.problem = _load(), ""
         ip = data["ip"] if data["name"] else "127.0.0.1"
         secure: dict[str, Any] = {}
@@ -498,6 +540,7 @@ class Door:
                 return
             secure = {"ssl_certfile": str(certificate.file())}
         listener = socket.socket()
+        listener.setblocking(False)
         try:
             if os.name == "nt":
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -519,7 +562,7 @@ class Door:
             _save({**data, "port": port, **({"address": f"https://{host_of(data['name'])}:{port}"} if data["name"] else {})})
         # Its own signals would keep Ctrl+C from the real server, and the real one looks after starting and stopping.
         # Headers about where a request came from are not believed.
-        self.server = _Quiet(uvicorn.Config(self, lifespan="off", proxy_headers=False, access_log=False, log_level="warning", server_header=False, log_config=None, ws_max_size=1_000_000, **secure))
+        self.server = _Server(uvicorn.Config(self, lifespan="off", proxy_headers=False, access_log=False, log_level="warning", server_header=False, log_config=None, ws_max_size=1_000_000, **secure))
         self.task = asyncio.create_task(self.server.serve(sockets=[listener]))
         while not self.server.started and not self.task.done():
             await asyncio.sleep(0.01)
@@ -622,10 +665,70 @@ class Door:
             await self.start(app)
 
 
-class _Quiet(uvicorn.Server):
+class _Server(uvicorn.Server):
+    """Takes the connections itself. On Windows, asyncio closes the port for good when one is reset right after it was made,
+    and nothing there limits how many may be open, or for how long before the first request."""
+
+    def __init__(self, config: uvicorn.Config) -> None:
+        super().__init__(config)
+        self.taking: asyncio.Task | None = None
+        self.silent: set[tuple[str, int]] = set()  # connections without a request yet
+        self.opened: list[tuple[str, socket.socket]] = []
+        self.begun: set[asyncio.Task] = set()
+
     @contextlib.contextmanager
     def capture_signals(self) -> Any:
         yield
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        listener = (sockets or [])[0]
+        listener.listen(self.config.backlog)
+        await super().startup(sockets=[])
+        self.taking = asyncio.create_task(self._take(listener))
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        if self.taking:
+            self.taking.cancel()
+            await asyncio.gather(self.taking, return_exceptions=True)
+        for task in list(self.begun):
+            task.cancel()
+        await super().shutdown(sockets)
+
+    async def _take(self, listener: socket.socket) -> None:
+        loop = asyncio.get_running_loop()
+        while listener.fileno() != -1:
+            try:
+                sock, peer = await loop.sock_accept(listener)
+            except OSError as exc:
+                if exc.errno in {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}:
+                    await asyncio.sleep(1)  # too much is open; some of it closes
+                continue  # otherwise only this connection failed
+            self.opened = [item for item in self.opened if item[1].fileno() != -1]
+            if len(self.opened) >= MOST or sum(host == peer[0] for host, _ in self.opened) >= MOST_ONE:
+                sock.close()
+                continue
+            self.opened.append((peer[0], sock))
+            task = asyncio.create_task(self._begin(sock, peer[:2]))
+            self.begun.add(task)
+            task.add_done_callback(self.begun.discard)
+
+    async def _begin(self, sock: socket.socket, peer: tuple[str, int]) -> None:
+        loop, config = asyncio.get_running_loop(), self.config
+        secure = {"ssl": config.ssl, "ssl_handshake_timeout": FIRST_SECONDS} if config.ssl else {}
+        self.silent.add(peer)
+        try:
+            transport, _ = await loop.connect_accepted_socket(lambda: config.http_protocol_class(config=config, server_state=self.server_state, app_state=self.lifespan.state), sock, **secure)
+        except (OSError, asyncio.CancelledError):  # it left, or doesn't speak https
+            sock.close()
+            self.silent.discard(peer)
+            return
+
+        def check() -> None:
+            if peer in self.silent:
+                self.silent.discard(peer)
+                transport.abort()
+
+        loop.call_later(FIRST_SECONDS, check)
 
 
 door = Door()

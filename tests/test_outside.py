@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
+import socket
 import ssl
+import struct
 import sys
 import tempfile
 import time
@@ -31,7 +34,7 @@ for folder in (ROOT, ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from stationcrew import agents, attachments, browser, certificate, chats, notices, once, outside, push, security, server, voice  # noqa: E402
+from stationcrew import agents, attachments, browser, certificate, chats, notices, once, outside, push, security, server, views, voice  # noqa: E402
 from test_workspace import PageTests, use_home  # noqa: E402
 
 FAR = "https://some-name.duckdns.org:8766"
@@ -52,7 +55,7 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = Path(tmp.name).resolve()
         use_home(self, self.tmp / "home")
         self.assertTrue(outside.FILE.is_relative_to(self.tmp))
-        for patch in (mock.patch.object(outside, "_code", {}), mock.patch.object(outside, "_seen", {}), mock.patch.object(outside, "_live", {}), mock.patch.object(outside, "door", outside.Door()),
+        for patch in (mock.patch.object(outside, "_code", {}), mock.patch.object(outside, "_seen", {}), mock.patch.object(outside, "_live", {}), mock.patch.object(outside, "_busy", {}), mock.patch.object(outside, "door", outside.Door()),
                       mock.patch.object(browser, "PORT", -1), mock.patch.object(asyncio, "sleep", self.sleep)):  # -1: any free port
             patch.start()
             self.addCleanup(patch.stop)
@@ -112,19 +115,26 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
             reply = await self.post("/pair", {"code": code, "name": "x"})
             return reply.status_code, reply.json().get("detail", "")
 
-        self.assertIn("no code", (await tried("ABCD2345"))[1])
+        # The answer never says whether there is a code.
+        self.assertEqual((await tried("ABCD2345"))[1], outside.WRONG)
         first, second = outside.new_code()["code"], outside.new_code()["code"]
-        self.assertEqual((await tried(first))[1], "That code is wrong.")
+        self.assertEqual((await tried(first))[1], outside.WRONG)
         self.assertEqual((await tried(second.lower().replace(" ", "-")))[0], 200)
-        self.assertIn("no code", (await tried(second))[1])
+        self.assertEqual((await tried(second))[1], outside.WRONG)
         code = outside.new_code()["code"]
         with mock.patch.object(outside.time, "monotonic", return_value=outside._code["until"] + 1):
             self.assertRaises(outside.OutsideError, outside.pair, code, "x")
         code = outside.new_code()["code"]
-        answers = [(await tried("WRONG"))[1] for _ in range(outside.CODE_TRIES)]
-        self.assertIn("too often", answers[-1])
-        self.assertIn("no code", (await tried(code))[1])
+        self.assertEqual({(await tried("WRONG"))[1] for _ in range(outside.CODE_TRIES)}, {outside.WRONG})
+        self.assertEqual((await tried(code))[1], outside.WRONG)
         self.assertEqual(len(outside.status()["devices"]), 1)
+        # Whoever guesses keeps out only their own address, until all of them together tried too often.
+        self.assertTrue(outside.pair(code, "x", "10.8.0.4"))
+        code = outside.new_code()["code"]
+        for number in range(outside.CODE_TRIES_ALL):
+            self.assertTrue(outside.waiting())
+            self.assertRaises(outside.OutsideError, outside.pair, "WRONG", "x", f"10.8.1.{number}")
+        self.assertRaises(outside.OutsideError, outside.pair, code, "x", "10.8.0.4")
         for body in ("[]", "{}", "x", '{"code": 1, "name": 2}', "[" * 1900):
             self.assertEqual((await self.http.post("/pair", content=body, headers={"origin": FAR})).status_code, 400, body[:20])
         self.assertEqual((await self.http.post("/pair", content="x" * 3000, headers={"origin": FAR})).status_code, 413)
@@ -157,8 +167,71 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         for method, path in answers:
             if method != "WS":
                 self.assertEqual((await phone.request(method, path, headers={"origin": FAR})).status_code, 403, f"{method} {path}")
-        for path in ("/static/logo.svg", "/static/app/../../server.py", "/static/app/%2e%2e/%2e%2e/server.py", "//api/variables", "/api/chats/x/../../variables", "/mcp/browser/x"):
+        for path in ("/static/logo.svg", "/static/app/../../server.py", "/static/app/%2e%2e/%2e%2e/server.py", "//api/variables", "/api/chats/x/../../variables", "/mcp/browser/x",
+                     "/static/app/%5c%5cevil%5cshare%5cx", "/static/app/C:/x", "/static/app//evil/share", "/static/app/.hidden"):
             self.assertIn((await phone.get(path)).status_code, {403, 404}, path)
+
+    async def test_nobody_can_shut_the_door(self) -> None:
+        port, now = outside.status()["port"], asyncio.get_running_loop()
+        now.set_exception_handler(lambda *_: None)  # asyncio reports each of these connections
+
+        await asyncio.to_thread(reset, port)
+        self.assertEqual(((await self.http.get("/")).status_code, outside.door.open), (401, True))
+        # If it stops anyway, it says so and opens again at the same place.
+        with mock.patch.object(outside, "_is_here", return_value=True):
+            outside.door.server.taking.cancel()
+            await self.until(lambda: not outside.door.open)
+            await outside.door._open()
+        self.assertEqual((outside.door.open, outside.status()["port"], (await self.client().get("/")).status_code), (True, port, 401))
+
+    async def test_silent_and_too_many_connections_are_closed(self) -> None:
+        phone = await self.pair()
+        await outside.door._close()
+        with mock.patch.object(outside, "FIRST_SECONDS", 0.5), mock.patch.object(outside, "MOST_ONE", 6):
+            await outside.door._open()
+            port = outside.status()["port"]
+            silent = [await asyncio.open_connection("127.0.0.1", port) for _ in range(5)]
+            silent[0][1].write(b"GET / HTTP/1.1\r\nHost: x")
+            self.assertEqual((await phone.get("/api/chats")).status_code, 200)  # it takes the last place
+            late, _ = await asyncio.open_connection("127.0.0.1", port)
+            for reader in (late, *(one for one, _ in silent)):
+                with contextlib.suppress(ConnectionError):
+                    self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+            self.assertEqual((await phone.get("/api/chats")).status_code, 200)
+            await self.until(lambda: not outside.door.server.silent)
+
+    async def test_what_belongs_to_this_computer_stays_there(self) -> None:
+        phone = await self.pair()
+        found = {"folders": [], "nearby": [str(self.tmp / "private")], "default": "", "projects": []}
+        space = mock.Mock(chat=views.NEW_CHAT, who=browser.USER)
+        shared = mock.Mock(spaces={(views.NEW_CHAT, browser.USER): space})
+        with mock.patch.object(agents, "list_folders", return_value=found), mock.patch.object(server.app.state, "browser", shared, create=True), mock.patch.object(agents, "send_chat", return_value={"id": chats.create_chat("Hi", None)["id"]}):
+            self.assertEqual((await phone.get("/api/folders")).json()["nearby"], [])
+            self.assertEqual((await self.post("/api/chats", {"message": "Hi"}, phone)).status_code, 200)
+            self.assertEqual(list(shared.spaces), [(views.NEW_CHAT, browser.USER)])
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(server.app), base_url="http://127.0.0.1:8765", headers={"cookie": f"{security.COOKIE}={security.token()}", "origin": "http://127.0.0.1:8765"}) as here:
+                self.assertEqual(len((await here.get("/api/folders")).json()["nearby"]), 1)
+                self.assertEqual((await here.post("/api/chats", json={"message": "Hi"})).status_code, 200)
+            self.assertEqual(list(shared.spaces), [("1", browser.USER)])
+
+    async def test_signing_out_ends_requests_and_clears_the_device(self) -> None:
+        phone = await self.pair()
+        begun = asyncio.Event()
+
+        async def slowly() -> Any:
+            yield b"part"
+            begun.set()
+            await asyncio.Event().wait()
+
+        sending = asyncio.create_task(phone.post("/api/attachments", params={"name": "a.txt"}, content=slowly(), headers={"origin": FAR}))
+        await asyncio.wait_for(begun.wait(), 5)
+        await self.until(lambda: any(outside._busy.values()))
+        self.assertIn("if (false) localStorage", (await self.http.get("/")).text)  # a device that is new here
+        await asyncio.to_thread(outside.sign_out, outside.status()["devices"][0]["id"])
+        await self.until(lambda: not any(outside._busy.values()))
+        sending.cancel()
+        self.assertEqual([path for path in attachments._waiting().rglob("*") if path.is_file()], [])  # nothing half-sent stays
+        self.assertIn("if (true) localStorage", (await self.client(cookie=phone.headers["cookie"]).get("/")).text)
 
     async def test_other_addresses_and_websites_are_refused(self) -> None:
         phone = await self.pair()
@@ -340,6 +413,14 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(outside, "_save") as save:
             await phone.get("/api/settings")
         save.assert_not_called()
+
+
+def reset(port: int) -> None:
+    """Connections that are gone the moment they are made."""
+    for _ in range(150):
+        with socket.socket() as one:
+            one.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+            one.connect(("127.0.0.1", port))
 
 
 async def connect(base: str, origin: str, cookie: str, path: str = "/api/voice/listen") -> Any:
@@ -535,6 +616,22 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
             reply = await client.get(f"https://127.0.0.1:{port}/", headers={"host": f"{HOST}:{port}"}, extensions={"sni_hostname": HOST})
         return reply.status_code
 
+    async def test_connections_that_never_speak(self) -> None:
+        await self.door.connect(server.app, "some-name", "token")
+        port = outside.status()["port"]
+        asyncio.get_running_loop().set_exception_handler(lambda *_: None)
+        await asyncio.to_thread(reset, port)
+        self.assertEqual(await self.ask(), 401)
+        with mock.patch.object(outside, "FIRST_SECONDS", 0.3):
+            silent = [await asyncio.open_connection("127.0.0.1", port) for _ in range(3)]
+            silent[1][1].write(b"GET / HTTP/1.1\r\n\r\n")  # not https
+            silent[2][1].write(b"\x16\x03\x01")  # the start of it
+            for reader, _ in silent:
+                with contextlib.suppress(ConnectionError):
+                    await asyncio.wait_for(reader.read(), 5)
+        await self.until(lambda: not self.door.server.silent and all(one.fileno() == -1 for _, one in self.door.server.opened))
+        self.assertEqual(await self.ask(), 401)
+
     async def test_connecting_with_a_name(self) -> None:
         await self.door.connect(server.app, " https://Some-Name.duckdns.org/ ", TOKEN)
         now = outside.status()
@@ -620,7 +717,7 @@ class NameTests(unittest.TestCase):
             ran.append(script)
             return mock.Mock(stdout=said[0])
 
-        with mock.patch.object(outside, "_load", return_value={"name": "some-name", "ip": "10.8.0.7", "port": 8766}), mock.patch.object(outside, "_powershell", side_effect=run):
+        with mock.patch.object(outside, "_load", return_value={"on": True, "name": "some-name", "ip": "10.8.0.7", "port": 8766}) as saved, mock.patch.object(outside, "_powershell", side_effect=run):
             found = outside.firewall()
             self.assertEqual((found["needed"], found["there"]), (True, False))
             self.assertIn("-LocalAddress 10.8.0.7 -LocalPort 8766", found["command"])
@@ -633,6 +730,17 @@ class NameTests(unittest.TestCase):
             self.assertFalse(any("RunAs" in script for script in ran))
             said[0] = "Any 8766 True Allow"  # a wider rule is not ours
             self.assertFalse(outside.firewall()["there"])
+            # Once nothing uses it, it can go.
+            self.assertFalse(outside.close_firewall()["left"])
+            self.assertFalse(any("RunAs" in script for script in ran))
+            for unused in ({"on": False, "name": "some-name"}, {"on": True, "name": ""}):
+                saved.return_value = {"ip": "10.8.0.7", "port": 8766, **unused}
+                said[0] = "10.8.0.7 8766 True Allow"
+                self.assertTrue(outside.firewall()["left"])
+                self.assertRaisesRegex(outside.OutsideError, "didn't remove", outside.close_firewall)
+                self.assertEqual(base64.b64decode(next(script for script in ran if "RunAs" in script).split("'")[-2]).decode("utf-16-le"), f"Remove-NetFirewallRule -Name {outside.RULE}")
+                said[0] = ""
+                self.assertFalse(outside.firewall()["left"])
 
 
 class CertificateTests(unittest.TestCase):
@@ -725,7 +833,9 @@ class CertificateTests(unittest.TestCase):
 
 class DevicePageTests(PageTests):
     async def asyncSetUp(self) -> None:
-        for patch in (mock.patch.object(outside, "_code", {}), mock.patch.object(outside, "_seen", {}), mock.patch.object(outside, "_live", {}), mock.patch.object(outside, "door", outside.Door()), mock.patch.object(browser, "PORT", -1)):
+        # The computer that runs the tests may have a rule of its own.
+        no_rule = mock.patch.object(outside, "_powershell", return_value=mock.Mock(stdout=""))
+        for patch in (mock.patch.object(outside, "_code", {}), mock.patch.object(outside, "_seen", {}), mock.patch.object(outside, "_live", {}), mock.patch.object(outside, "_busy", {}), mock.patch.object(outside, "door", outside.Door()), mock.patch.object(browser, "PORT", -1), no_rule):
             patch.start()
             self.addCleanup(patch.stop)
         await super().asyncSetUp()
@@ -738,6 +848,15 @@ class DevicePageTests(PageTests):
         patch.start()
         self.addCleanup(patch.stop)
         outside.set_address(address)
+
+    async def test_a_rule_that_is_left_over(self) -> None:
+        left = {"needed": False, "there": False, "left": True, "command": "x"}
+        with mock.patch.object(outside, "firewall", return_value=left), mock.patch.object(outside, "close_firewall", side_effect=[outside.OutsideError("Windows didn't."), {**left, "left": False}]):
+            await self.manage("Settings", "Devices")
+            await self.press("Remove rule")
+            await self.until("document.body.innerText.includes('Windows didn')")
+            await self.press("Remove rule")
+            await self.until("document.body.innerText.includes('Rule removed') && !document.querySelector('.manage').innerText.includes('Windows Firewall')")
 
     async def test_connecting_with_a_name(self) -> None:
         async def connect(_app: Any, name: str, token: str) -> None:
@@ -806,7 +925,7 @@ class DevicePageTests(PageTests):
 
         await on_phone(f"document.querySelector('#code').value === {json.dumps(code.replace(' ', ''))} && location.hash === ''")
         await self.browser._evaluate(phone, "(() => { document.querySelector('#code').value = 'WRONG'; document.querySelector('#name').value = 'My phone'; document.querySelector('button').click(); })()")
-        await on_phone("document.querySelector('#problem').textContent === 'That code is wrong.'")
+        await on_phone("document.querySelector('#problem').textContent.startsWith('That code is wrong')")
         await self.browser._evaluate(phone, f"(() => {{ document.querySelector('#code').value = {json.dumps(code)}; document.querySelector('button').click(); }})()")
         await self.until("!document.querySelector('dialog') && document.querySelector('.manage .li')?.innerText.includes('My phone')")
         await on_phone("!document.querySelector('#code') && document.querySelectorAll('.cr').length === 4")

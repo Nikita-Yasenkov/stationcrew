@@ -93,6 +93,13 @@ export function devicesPage({ reload, changed }) {
     try { fire = await api("outside/firewall", {}); toast(t("toast.rule")); } catch (error) { toast(said(error)); }
     draw(true);
   }
+  async function unwall(e) {
+    e.currentTarget.disabled = true;
+    try { fire = await api("outside/firewall", {}, { method: "DELETE" }); toast(t("toast.unruled")); } catch (error) { toast(said(error)); }
+    draw(true);
+  }
+  // The rule outlives the access it was made for.
+  const leftover = () => fire?.left ? el("div", { class: "pad" }, el("p", {}, t("dev.fireLeft")), el("div", { class: "row wrap" }, el("button", { type: "button", class: "tb", onclick: unwall, "data-key": "unrule" }, t("dev.fireRemove")), el("span", { class: "mute" }, t("dev.fireNote")))) : null;
   function wall() {
     if (!fire || fire.there) return null;
     if (!fire.needed) return el("p", { class: "mute pad" }, t("dev.fireOther", { port: now.port }));
@@ -106,7 +113,7 @@ export function devicesPage({ reload, changed }) {
   let round = 0;
   function draw(again) {
     if (again) round += 1;
-    showWay(JSON.stringify([now.on, now.name, now.address, now.problem, now.renewal, now.until, now.port, fire, awake, round]), () => !now.on ? [el("p", { class: "mute pad" }, t("dev.offNote"))] : !now.name ? [setup] : [
+    showWay(JSON.stringify([now.on, now.name, now.address, now.problem, now.renewal, now.until, now.port, fire, awake, round]), () => !now.on ? [el("p", { class: "mute pad" }, t("dev.offNote")), leftover()] : !now.name ? [leftover(), setup] : [
       now.problem ? el("p", { class: "bad pad", role: "status" }, t({ network: "dev.network", port: "dev.port", certificate: "dev.certificate" }[now.problem], { ip: now.ip, port: now.port })) : null,
       now.renewal ? el("p", { class: "bad pad" }, t("dev.renewal", { why: now.renewal })) : null,
       el("div", { class: "pad" }, el("p", {}, t("dev.address", { address: now.address })), now.until ? el("p", { class: "mute" }, t("dev.until", { at: when(now.until) })) : null, el("button", { type: "button", class: "tb", onclick: change, "data-key": "change" }, t("dev.change"))),
@@ -125,7 +132,7 @@ export function devicesPage({ reload, changed }) {
       if (!sw.firstChild) sw.append(flipField(t("dev.on"), t("dev.onNote"), now.on, turn)); else setAttr(sw.querySelector(".sw"), "aria-checked", String(now.on));
       draw();
       // Asking Windows takes a second, so only once for each address.
-      const wanted = ready() ? now.address : "";
+      const wanted = ready() ? now.address : now.on && now.name ? "" : "unused";
       if (wanted === fireFor) return;
       fireFor = wanted;
       fire = null;
