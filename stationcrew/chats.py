@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import team
+from .blanks import blank
 
 LOCK = threading.RLock()
 # Messages that should mark a chat as unread. Handoffs and notes are progress, not replies.
@@ -84,7 +85,7 @@ def get_chat(chat_id: str) -> dict[str, Any]:
 def create_chat(first_message: str, project: str | None, group: str = "") -> dict[str, Any]:
     with LOCK:
         items = _load()
-        line = " ".join(first_message.split())
+        line = " ".join(blank(first_message).split())
         chat = {
             "id": str(_last_id(items) + 1),
             "title": line if len(line) <= TITLE_LIMIT else line[: TITLE_LIMIT - 1].rstrip() + "…",
@@ -127,6 +128,7 @@ def append_event(chat_id: str, kind: str, who: str, text: str, **extra: Any) -> 
         items = _load()
         chat = _find(items, chat_id)
         event = {"n": chat["count"] + 1, "at": _now(), "kind": kind, "who": who, "text": (text or "").strip(), **extra}
+        event = json.loads(blank(json.dumps(event, ensure_ascii=False)))
         path = _events_path(chat["id"])
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:

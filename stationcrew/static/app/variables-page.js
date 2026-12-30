@@ -5,10 +5,12 @@ import { NAMES } from "./models.js";
 import { ask, form } from "./dialog.js";
 import { toast } from "./toast.js";
 
-// With one of these a provider can stop using the subscription.
-const BILLED = { ANTHROPIC_API_KEY: "claude", ANTHROPIC_AUTH_TOKEN: "claude", OPENAI_API_KEY: "codex", CODEX_API_KEY: "codex", CURSOR_API_KEY: "cursor" };
-const billed = (name, uses) => uses.length ? BILLED[name.trim().toUpperCase()] : "";
-const confirmed = async (name, uses) => { const provider = billed(name, uses); return !provider || await ask({ title: t("var.billTitle", { name }), body: t("var.billBody", { provider: NAMES[provider] }), yes: t("var.saveAnyway") }) !== null; };
+// The provider itself never gets these, or it would use them instead of the subscription. The server knows the same ones.
+const OWN = { ANTHROPIC_: "claude", CLAUDE_: "claude", CODEX_: "codex", CURSOR_: "cursor" };
+function ownNote(name) {
+  const provider = OWN[Object.keys(OWN).find((start) => name.trim().toUpperCase().startsWith(start))];
+  return provider ? t(provider === "claude" ? "var.ownCommands" : "var.ownNone", { provider: NAMES[provider] }) : "";
+}
 
 // Hides what is typed. A one-line field would drop the line breaks of a pasted key file, so such a text gets a box of its own.
 function secret(label) {
@@ -50,17 +52,19 @@ export function variablesPage({ changed, reload }) {
     const rows = [...projects, ...(item?.places || []).filter((place) => !projects.some(([key]) => key === place)).map((place) => [place, leaf(place), place])];
     const places = el("div", { class: "f ticks", role: "group", "aria-label": t("var.projects") }, ...rows.map(([key, label, title]) => tick(key, label, item?.places.includes(key), title)), rows.length ? null : el("p", { class: "mute" }, t("var.noProjects")));
     const who = el("div", { class: "row wrap ticks-row" }, tick("agents", t("var.agents"), !item || item.uses.includes("agents")), tick("terminals", t("var.terminals"), !item || item.uses.includes("terminals")));
-    const values = () => ({ everywhere: where.value === "all", places: where.value === "all" ? [] : ticked(places), uses: ticked(who) });
+    const hide = tick("hide", t("var.hide"), item?.hide ?? true), own = el("p", { class: "mute", role: "status" }, ownNote(item?.name || ""));
+    name.addEventListener("input", () => setText(own, ownNote(name.value)));
+    const values = () => ({ everywhere: where.value === "all", places: where.value === "all" ? [] : ticked(places), uses: ticked(who), hide: hide.firstChild.checked });
     function draw() { places.hidden = where.value === "all"; }
     draw();
     const box = editor([
-      item ? null : field(t("agent.name"), name), value?.node, field(t("var.where"), where, t("var.wins")), places,
+      item ? null : field(t("agent.name"), name), own, value?.node, field(t("var.where"), where, t("var.wins")), places,
       el("div", { class: "f", role: "group", "aria-label": t("var.who") }, el("b", { "aria-hidden": "true" }, t("var.who")), who, el("p", { class: "mute" }, t("var.nobodyNote"))),
+      el("div", { class: "f" }, hide, el("p", { class: "mute" }, t("var.hideNote", { n: all.shortest }))),
       el("p", { class: "mute" }, t("var.advice")),
     ], { isNew: !item, values: () => [name.value, value?.value(), values()], save: async () => {
       const now = values(), called = item?.name || name.value.trim();
       if (!now.everywhere && !now.places.length) throw new Error(t("var.pickPlace"));
-      if (!item?.uses.length && !await confirmed(called, now.uses)) throw new Error("");   // nothing to tell, and the form stays
       await api(item ? `variables/${item.id}` : "variables", item ? now : { ...now, name: called, value: value.value() });
       toast(t("toast.varSaved"));
       close();
@@ -84,7 +88,7 @@ export function variablesPage({ changed, reload }) {
   async function useFile() {
     if (await ask({ title: t("var.useFileTitle"), body: t("var.useFileBody", { path: all.path }), yes: t("var.useFile") }) !== null) act(() => api("variables/file", {}));
   }
-  const row = (item) => line({ id: item.id, mark: icon("key-round"), name: item.name, about: [placesOf(item), usesOf(item), item.file ? t("var.inFile") : ""].filter(Boolean).join(" · "), open: () => edit(item),
+  const row = (item) => line({ id: item.id, mark: icon("key-round"), name: item.name, about: [placesOf(item), usesOf(item), item.file ? t("var.inFile") : "", item.missing ? t("var.missing") : ""].filter(Boolean).join(" · "), open: () => edit(item),
     extra: [el("span", { class: "mute mono used", role: "img", "aria-label": t("var.hidden") }, "••••••••")],
     menu: () => [
       { icon: "refresh-ccw-dot", label: t("var.replace"), run: () => replace(item) },
@@ -104,7 +108,7 @@ export function variablesPage({ changed, reload }) {
       // Two folders can have the same name. Then the whole path tells them apart.
       for (const one of projects) if (projects.some((other) => other !== one && other[1] === one[1]) && one[0] === one[2]) one[1] = one[2];
       show(JSON.stringify([all, projects]), () => [
-        ready() && el("p", { class: "mute pad path" }, all.store ? t("var.about", { store: all.store }) : t("var.aboutFile", { path: all.path })), ready() && el("p", { class: "mute pad" }, t("var.soon")),
+        ready() && el("p", { class: "mute pad path" }, all.store ? t("var.about", { store: all.store }) : t("var.aboutFile", { path: all.path })), ready() && el("p", { class: "mute pad" }, t("var.when")),
         ready() ? null : el("div", { class: "pad" }, el("b", {}, t("var.noStore")), el("p", { class: "mute" }, t("var.noStoreText")), el("button", { type: "button", class: "tb", onclick: useFile, "data-key": "file" }, t("var.useFile"))),
         all.variables.length ? el("ul", {}, ...all.variables.map(row)) : ready() ? nothing(t("var.none")) : null,
       ]);

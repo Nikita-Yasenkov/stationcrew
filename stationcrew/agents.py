@@ -24,6 +24,7 @@ from . import commands
 from . import tags
 from . import team
 from . import variables
+from .blanks import blank
 from .paths import CONFIG_PATH, ROOT, STATE_DIR, read_file
 
 LOOP_PATH = STATE_DIR / "loop.json"
@@ -355,7 +356,7 @@ def read_state(name: str) -> dict[str, Any]:
 def write_state(name: str, state: dict[str, Any]) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     state["updated_at"] = datetime.now(timezone.utc).isoformat()
-    payload = json.dumps(state, indent=2)
+    payload = blank(json.dumps(state, indent=2))
     last_error: Exception | None = None
     for _ in range(8):
         fd, tmp_name = tempfile.mkstemp(prefix=f"{name}.", suffix=".tmp", dir=STATE_DIR)
@@ -376,6 +377,7 @@ def write_state(name: str, state: dict[str, Any]) -> None:
 
 def append_log(name: str, line: str) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+    line = blank(line)
     with log_path(name).open("a", encoding="utf-8") as fh:
         fh.write(line.rstrip() + "\n")
     team.record_log_line(name, line)
@@ -921,6 +923,7 @@ def run_turn(name: str, prompt: str) -> None:
     from . import mcps
 
     run = getattr(TURN, "run", None)
+    prompt = blank(prompt)  # What the user or an agent pasted: the agent sees the variable's name instead.
     agents = agent_configs()
     agent = agents[name]
     if agent.get("chat") and not is_current(name, run):
@@ -947,6 +950,11 @@ def run_turn(name: str, prompt: str) -> None:
         if attached and Path(attached).is_dir() and not Path(attached).is_relative_to(agent["cwd"]):
             agent["further"].append(attached)
         agent["pictures"] = pictures_for(agent, prompt)
+    place = variables_place(agent)
+    values, lost = variables.given("agents", place)
+    env, agent["variables"], agent["withheld"] = variables.for_agent(agent["runtime"], browser.environment(agent) or dict(os.environ), values)
+    if lost:
+        tell_lost(agent, lost)
     wrapped = role_prompt(agent, prompt)
     # claude.cmd goes through cmd.exe, which cuts off at 8191 characters, so Claude reads stdin.
     piped = wrapped if agent["runtime"] == "claude" else None
@@ -986,7 +994,7 @@ def run_turn(name: str, prompt: str) -> None:
         encoding="utf-8",
         errors="replace",
         creationflags=creationflags,
-        env=browser.environment(agent),
+        env=env,
         start_new_session=os.name != "nt",  # so that stopping it also stops what it started
     )
     PROCS[name] = proc
@@ -1050,6 +1058,7 @@ def run_turn(name: str, prompt: str) -> None:
             if line is None:
                 break
             life["silent"], looked = 0.0, time.monotonic()
+            line = blank(line)
             raw.write(line)
             raw.flush()
             stripped = line.strip()
@@ -1101,6 +1110,35 @@ def run_turn(name: str, prompt: str) -> None:
         stop_loop_if_waiting(name, f"{name} was stopped", run)
     else:
         continue_loop(name, run=run)
+
+
+def variables_place(agent: dict[str, Any]) -> str:
+    """Whose variables an agent gets: those of its chat's project, or of the folder it works in."""
+    chat = chats.get_chat(agent["chat"]) if agent.get("chat") else None
+    if chat and find_project(load_config(), chat.get("group")):
+        return f"project:{chat['group']}"
+    return str((chat["project"] if chat else agent.get("project") or current_project()) or "")
+
+
+def tell_lost(agent: dict[str, Any], names: list[str]) -> None:
+    text = f"{', '.join(names)}: {'this value' if len(names) == 1 else 'these values'} couldn’t be read, so {agent['alias']} works without. Replace it under Connections, Variables, or unlock {variables.store_name()}."
+    append_log(agent["name"], f"[{now_iso()}] ERROR: {text}")
+    if agent.get("chat") and not any(event["text"] == text for event in chats.read_events(agent["chat"])):
+        chats.append_event(agent["chat"], "note", "controller", text)
+
+
+def variables_text(agent: dict[str, Any]) -> str:
+    text = ""
+    if agent.get("variables"):
+        text = (
+            f" The user saved these environment variables for you, and your commands have them: {', '.join(agent['variables'])}. "
+            "The programs you run may use them as usual. Refer to them by name, and don't display, copy or save the values yourself."
+        )
+        if agent["runtime"] == "claude" and (own := [name for name in agent["variables"] if name.upper().startswith(variables.OWN["claude"])]):
+            text += f" In PowerShell, read {', '.join(f'$env:{name} from $env:{variables.FOR_COMMANDS}{name}' for name in own)}."
+    if agent.get("withheld"):
+        text += f" The user also saved {', '.join(agent['withheld'])}, but you can't get that one, because {provider_name(agent['runtime'])} would sign in with it."
+    return text
 
 
 def is_signed_out(runtime: str) -> bool:
@@ -1379,7 +1417,7 @@ def send_master(prompt: str) -> None:
         team.append_timeline("command", parsed.get("agent") or "team", result)
         return
     orchestrator = acquire_orchestrator()
-    if goal_needs_openai_key(prompt) and not secret_is_set("OPENAI_API_KEY"):
+    if goal_needs_openai_key(prompt) and not secret_is_set("OPENAI_API_KEY", str(current_project() or "")):
         append_log(orchestrator, f"[{now_iso()}] YOU: {prompt}")
         loop_id = start_loop(orchestrator, prompt)
         finish_loop_ask(loop_id, orchestrator, setup_key_ask())
@@ -1496,7 +1534,9 @@ def read_windows_env(name: str) -> str:
     return ""
 
 
-def secret_is_set(name: str) -> bool:
+def secret_is_set(name: str, place: str = "") -> bool:
+    if name in variables.names("agents", place):
+        return True
     if (os.environ.get(name) or "").strip():
         return True
     return bool(read_windows_env(name))
@@ -1510,7 +1550,8 @@ def required_keys_for_agent(agent: dict[str, Any]) -> list[str]:
 
 
 def missing_keys_for_agent(name: str) -> list[str]:
-    return [key for key in required_keys_for_agent(require_agent(name)) if not secret_is_set(key)]
+    agent = require_agent(name)
+    return [key for key in required_keys_for_agent(agent) if not secret_is_set(key, variables_place(agent))]
 
 
 def goal_needs_openai_key(text: str) -> bool:
@@ -1521,7 +1562,7 @@ def goal_needs_openai_key(text: str) -> bool:
 def setup_key_ask() -> str:
     return (
         "ChatGPT image generation needs an API key. "
-        "Set OPENAI_API_KEY in your environment, then reply here when it is ready."
+        "Add OPENAI_API_KEY under Connections, Variables, then reply here when it is ready."
     )
 
 
@@ -1680,6 +1721,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
         )
     if agent.get("chat"):
         protocol += folders_text(folders, here)
+        protocol += variables_text(agent)
         protocol += (
             " You have a web browser that the user watches live: the browser_ tools of the stationcrew-browser MCP server. "
             "Use it, and not another browser, to open pages and to check web apps you work on. "
@@ -1781,7 +1823,7 @@ def read_loops() -> list[dict[str, Any]]:
 
 def write_loops(loops: list[dict[str, Any]]) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"loops": loops}, indent=2)
+    payload = blank(json.dumps({"loops": loops}, indent=2))
     last_error: Exception | None = None
     for _ in range(8):
         fd, tmp_name = tempfile.mkstemp(prefix="loop.", suffix=".tmp", dir=STATE_DIR)
@@ -2690,7 +2732,7 @@ def swap_provider(chat_id: str, alias: str, provider: str) -> None:
 
 def answer_job(chat_id: str, alias: str, text: str, asked: int, files: list[str | dict[str, Any]] | None = None) -> None:
     """The user's answer starts the agent's next turn. Asked is the question it belongs to, in case two pages answer."""
-    text = text.strip()
+    text = blank(text.strip())
     if not text:
         raise AgentError("message is empty")
     tagged = check_tags(chat_folders(chats.get_chat(chat_id)), files)
@@ -3089,7 +3131,7 @@ def send_chat(
 
     files are the paths the user tagged, parts of files, or attached files, see tags.check. With again, the message goes on with the last request, and so do its tags.
     """
-    message = message.strip()
+    message = blank(message.strip())
     if not message:
         raise AgentError("message is empty")
     with CHAT_LOCK:

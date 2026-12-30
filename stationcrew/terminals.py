@@ -21,7 +21,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import files, team, views
+from . import agents, files, team, variables, views
+from .blanks import blank
 
 LIMIT = 400_000  # Characters of output kept for each terminal.
 AHEAD = 1_000_000  # Characters a page may be behind before it has to say it kept up.
@@ -49,8 +50,8 @@ def shell() -> list[str]:
     return [found, "-l"] if sys.platform == "darwin" else [found]
 
 
-def environment() -> dict[str, str]:
-    """The user's own environment, without what was only set to run stationcrew."""
+def environment(place: str = "") -> dict[str, str]:
+    """The user's own environment, without what was only set to run stationcrew, and with the variables saved for this place."""
     env = dict(os.environ)
     if sys.prefix != sys.base_prefix:
         own = {os.path.normcase(os.path.join(sys.prefix, name)) for name in ("Scripts", "bin")}
@@ -62,7 +63,7 @@ def environment() -> dict[str, str]:
         env = {name: value for name, value in env.items() if not name.lower().startswith(("npm_config_", "npm_lifecycle_", "npm_package_", "npm_execpath", "npm_node_execpath", "npm_command"))}
     env.pop("UV_RUN_RECURSION_DEPTH", None)
     env.update(TERM="xterm-256color", COLORTERM="truecolor", TERM_PROGRAM="stationcrew")
-    return env
+    return variables.merge(env, variables.given("terminals", place)[0])
 
 
 # --- the program behind it ---------------------------------------------------------
@@ -71,7 +72,7 @@ def environment() -> dict[str, str]:
 class _Windows:
     """Uses the plain PTY of pywinpty. Its PtyProcess passes everything through a local socket, which is far slower."""
 
-    def __init__(self, cwd: str, cols: int, rows: int) -> None:
+    def __init__(self, cwd: str, cols: int, rows: int, place: str = "") -> None:
         try:
             from winpty import PTY, WinptyError
         except ImportError as exc:
@@ -80,7 +81,7 @@ class _Windows:
         # A program started in the background can have Ctrl+C switched off, and everything it starts inherits that.
         ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
         program, *options = shell()
-        env = "".join(f"{name}={value}\0" for name, value in environment().items())
+        env = "".join(f"{name}={value}\0" for name, value in environment(place).items())
         try:
             self.pty = PTY(cols, rows)
             self.pty.spawn(program, cwd=cwd, env=env, cmdline=" " + subprocess.list2cmdline(options) if options else None)
@@ -127,7 +128,7 @@ class _Windows:
 
 
 class _Unix:
-    def __init__(self, cwd: str, cols: int, rows: int) -> None:
+    def __init__(self, cwd: str, cols: int, rows: int, place: str = "") -> None:
         import pty
 
         self.fd, inner = pty.openpty()
@@ -136,7 +137,7 @@ class _Unix:
         # becomes the shell, because running code between fork and exec isn't safe in a server with threads.
         start = "import fcntl,os,sys,termios;fcntl.ioctl(0,termios.TIOCSCTTY,0);os.execv(sys.argv[1],sys.argv[1:])"
         try:
-            self.process = subprocess.Popen([sys.executable, "-I", "-S", "-c", start, *shell()], cwd=cwd, env=environment(), stdin=inner, stdout=inner, stderr=inner, start_new_session=True)
+            self.process = subprocess.Popen([sys.executable, "-I", "-S", "-c", start, *shell()], cwd=cwd, env=environment(place), stdin=inner, stdout=inner, stderr=inner, start_new_session=True)
         except BaseException:
             os.close(self.fd)
             raise
@@ -209,9 +210,10 @@ class Viewer:
 
 
 class Terminal:
-    def __init__(self, shared: "Terminals", root: str, number: int, id: str = "", text: str = "", path: str = "") -> None:
+    def __init__(self, shared: "Terminals", root: str, number: int, id: str = "", text: str = "", path: str = "", group: str = "") -> None:
         self.shared, self.root, self.number, self.id = shared, root, number, id or uuid.uuid4().hex[:12]
         self.path = path  # The folder in root where it starts.
+        self.group = group  # The project with several folders it was opened in. That decides which variables it gets.
         self.lock = threading.RLock()
         self.text, self.first = text, 0  # The output, and how much was cut off before it.
         self.modes: dict[str, str] = {}
@@ -240,7 +242,7 @@ class Terminal:
             if self.path and (Path(cwd) / self.path).is_dir():
                 cwd = str(Path(cwd) / self.path)
             try:
-                process = (_Windows if WINDOWS else _Unix)(cwd, self.cols, self.rows)
+                process = (_Windows if WINDOWS else _Unix)(cwd, self.cols, self.rows, f"project:{self.group}" if self.group and agents.find_project(agents.load_config(), self.group) else self.root)
             except (OSError, ValueError) as exc:
                 raise TerminalError(f"Can't start a terminal: {exc}") from exc
             if self.text:
@@ -348,7 +350,7 @@ class Terminal:
                 return
             self.changed = False
             modes = "".join(f"\x1b[?{number}{value}" for number, value in self.modes.items())
-            data = {"id": self.id, "root": self.root, "number": self.number, "path": self.path, "text": modes + self.text[-LIMIT:]}
+            data = {"id": self.id, "root": self.root, "number": self.number, "path": self.path, "group": self.group, "text": blank(modes + self.text[-LIMIT:])}
         views.write_json(self.shared.path(self.id), data)
 
 
@@ -362,7 +364,7 @@ class Terminals:
         for file in sorted(self.folder().glob("*.json")):
             try:
                 data = json.loads(file.read_text(encoding="utf-8"))
-                self.all[data["id"]] = Terminal(self, data["root"], int(data["number"]), data["id"], data["text"], data.get("path", ""))
+                self.all[data["id"]] = Terminal(self, data["root"], int(data["number"]), data["id"], data["text"], data.get("path", ""), data.get("group", ""))
             except (OSError, ValueError, KeyError, TypeError):
                 continue  # A damaged file must not keep the server from starting.
         self.saving = self.loop.create_task(self._save())
@@ -393,11 +395,11 @@ class Terminals:
             raise TerminalError("This terminal was closed.")
         return self.all[id]
 
-    def create(self, root: str, path: str = "") -> Terminal:
+    def create(self, root: str, path: str = "", group: str = "") -> Terminal:
         if root and not files._inside(files.folder(root), path).is_dir():
             raise TerminalError("That folder no longer exists.")
         used = {item.number for item in self.all.values() if item.root == root}
-        terminal = Terminal(self, root, next(number for number in range(1, len(used) + 2) if number not in used), path=path if root else "")
+        terminal = Terminal(self, root, next(number for number in range(1, len(used) + 2) if number not in used), path=path if root else "", group=group)
         terminal.changed = True
         terminal.save()
         self.all[terminal.id] = terminal

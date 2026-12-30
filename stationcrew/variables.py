@@ -1,7 +1,7 @@
 """Environment variables the user saves for agents and terminals.
 
 A value goes into the system's password store and never comes back to the page. Only the names, and where each one
-counts, are in the settings. Without a password store nothing is saved, unless the user accepts a plain file for this
+counts, are in the settings. Agents and terminals get the values only through their environment. Without a password store nothing is saved, unless the user accepts a plain file for this
 computer.
 """
 
@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import agents, paths
+from . import agents, blanks, paths
 
 log = logging.getLogger(__name__)
 FILE = paths.STATE_DIR / "variables.json"
@@ -29,6 +29,12 @@ PIECE = 600 if os.name == "nt" else LONGEST
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,99}")
 USES = ("agents", "terminals")
 LOCK = threading.Lock()  # for the file
+MISSING: set[str] = set()  # the keys of values that could not be read when they were needed
+# A provider would sign in with these, or send its requests elsewhere, instead of using the subscription. So the provider
+# itself never gets them. A project often needs Claude's for a program of its own, so there the commands do.
+OWN = {"claude": ("ANTHROPIC_", "CLAUDE_"), "codex": ("CODEX_",), "cursor": ("CURSOR_",)}
+FOR_COMMANDS = "STATIONCREW_GIVE_"
+CLAUDE_FILES = paths.STATE_DIR / "claude-env"
 # These decide which programs start, what gets loaded into them, or where they keep the user's settings.
 REFUSED = set(
     "PATH PATHEXT COMSPEC SYSTEMROOT SYSTEMDRIVE WINDIR HOME HOMEDRIVE HOMEPATH USERPROFILE USER USERNAME APPDATA LOCALAPPDATA "
@@ -176,9 +182,9 @@ def _find(cfg: dict[str, Any], id: str) -> dict[str, Any]:
 
 def status() -> dict[str, Any]:
     cfg = agents.load_config()
-    shown = [{**{key: item[key] for key in ("id", "name", "everywhere", "places", "uses")}, "file": not item["parts"]} for item in _saved(cfg)]
+    shown = [{**{key: item[key] for key in ("id", "name", "everywhere", "places", "uses", "hide")}, "file": not item["parts"], "missing": item["key"] in MISSING} for item in _saved(cfg)]
     found = store() is not None
-    return {"store": store_name() if found else "", "file": bool(cfg.get("variables_file")), "path": str(FILE), "variables": sorted(shown, key=lambda item: item["name"].lower())}
+    return {"store": store_name() if found else "", "file": bool(cfg.get("variables_file")), "path": str(FILE), "shortest": blanks.SHORTEST, "variables": sorted(shown, key=lambda item: item["name"].lower())}
 
 
 def accept_file() -> None:
@@ -241,13 +247,14 @@ def _uses(uses: list[str]) -> list[str]:
     return [use for use in USES if use in uses]
 
 
-def add(name: str, value: str, everywhere: bool, places: list[str], uses: list[str]) -> str:
+def add(name: str, value: str, everywhere: bool, places: list[str], uses: list[str], hide: bool = True) -> str:
     name, value, cfg = _check_name(name), _check_value(value), agents.load_config()
     places = _check_places(cfg, everywhere, places)
     _check_free(cfg, name, everywhere, places)
     # The password store can wait for the user to unlock it, so it is never asked under the lock.
     place = _put(name, value)
-    item = {"id": uuid.uuid4().hex[:12], "name": name, "everywhere": everywhere, "places": places, "uses": _uses(uses), **_now(), **place}
+    item = {"id": uuid.uuid4().hex[:12], "name": name, "everywhere": everywhere, "places": places, "uses": _uses(uses), "hide": hide, **_now(), **place}
+    _hide(item, value)
     try:
         with agents.CONFIG_LOCK:
             cfg = agents.load_config()
@@ -264,14 +271,18 @@ def _now() -> dict[str, str]:
     return {"saved": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
-def change(id: str, everywhere: bool, places: list[str], uses: list[str]) -> None:
+def change(id: str, everywhere: bool, places: list[str], uses: list[str], hide: bool = True) -> None:
     with agents.CONFIG_LOCK:
         cfg = agents.load_config()
         item = _find(cfg, id)
         places = _check_places(cfg, everywhere, places, item["places"])
         _check_free(cfg, item["name"], everywhere, places, id)
-        item.update(everywhere=everywhere, places=places, uses=_uses(uses))
+        item.update(everywhere=everywhere, places=places, uses=_uses(uses), hide=hide)
         agents.save_config(cfg)
+    if hide:
+        _read(item)
+    else:
+        blanks.forget(id)
 
 
 def replace(id: str, value: str) -> None:
@@ -285,6 +296,7 @@ def replace(id: str, value: str) -> None:
             old = {key: item[key] for key in ("key", "parts")}
             item.update(**_now(), **place)
             agents.save_config(cfg)
+        _hide(item, value)
     except Exception:
         _drop(name, place, quiet=True)
         raise
@@ -299,6 +311,78 @@ def remove(id: str) -> None:
         cfg = agents.load_config()
         cfg["variables"] = [other for other in _saved(cfg) if other["id"] != id]
         agents.save_config(cfg)
+
+
+# ---------- giving them out ----------
+
+
+def _hide(item: dict[str, Any], value: str) -> None:
+    if item["hide"]:
+        blanks.add(item["id"], item["key"], item["name"], value)
+
+
+def _read(item: dict[str, Any]) -> str | None:
+    try:
+        value = _get(item["name"], item)
+    except Exception as exc:
+        log.warning("the password store failed to give a value: %s", type(exc).__name__)
+        value = None
+    if value is None:
+        MISSING.add(item["key"])
+    else:
+        MISSING.discard(item["key"])
+        _hide(item, value)
+    return value
+
+
+def begin() -> None:
+    """Read what has to be hidden. The password store can ask the user to unlock it, so nobody waits for this."""
+
+    def read() -> None:
+        for item in _saved(agents.load_config()):
+            _read(item)
+
+    if _saved(agents.load_config()):
+        threading.Thread(target=read, daemon=True, name="variables").start()
+
+
+def _chosen(use: str, place: str) -> list[dict[str, Any]]:
+    """What counts for agents or terminals in this place: "project:" and an id, a folder, or "". A project's own value wins."""
+    found: dict[str, dict[str, Any]] = {}
+    for item in sorted(_saved(agents.load_config()), key=lambda item: not item["everywhere"]):
+        if use in item["uses"] and (item["everywhere"] or any(_same_place(one, place) for one in item["places"])):
+            found[item["name"].upper() if os.name == "nt" else item["name"]] = item
+    return list(found.values())
+
+
+def names(use: str, place: str) -> list[str]:
+    return [item["name"] for item in _chosen(use, place)]
+
+
+def given(use: str, place: str) -> tuple[dict[str, str], list[str]]:
+    """The values by name, and the names whose value can't be read."""
+    read = {item["name"]: _read(item) for item in _chosen(use, place)}
+    return {name: value for name, value in read.items() if value is not None}, [name for name, value in read.items() if value is None]
+
+
+def merge(env: dict[str, str], values: dict[str, str]) -> dict[str, str]:
+    """This environment with the values. Windows doesn't tell Name from NAME, so there an earlier spelling goes."""
+    return {**{name: value for name, value in env.items() if not any(_same(name, one) for one in values)}, **values}
+
+
+def for_agent(runtime: str, env: dict[str, str], values: dict[str, str]) -> tuple[dict[str, str], list[str], list[str]]:
+    """The environment of a provider's program, the names its commands see, and those that it can't get."""
+    own = {name: value for name, value in values.items() if name.upper().startswith(OWN[runtime])}
+    env = merge(env, {name: value for name, value in values.items() if name not in own})
+    if not own or runtime != "claude":
+        return env, [name for name in values if name not in own], list(own)
+    # Claude Code runs this file before each command. It holds no values, only where they are.
+    lines = ['if [ -f "$STATIONCREW_ENV_FILE" ]; then . "$STATIONCREW_ENV_FILE"; fi', *(f'export {name}="${FOR_COMMANDS}{name}"' for name in sorted(own))]
+    path = CLAUDE_FILES / f"{uuid.uuid5(uuid.NAMESPACE_URL, ' '.join(sorted(own))).hex[:12]}.sh"  # one for each set of names
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    env.update({f"{FOR_COMMANDS}{name}": value for name, value in own.items()}, STATIONCREW_ENV_FILE=env.get("CLAUDE_ENV_FILE", ""), CLAUDE_ENV_FILE=str(path))
+    return env, list(values), []
 
 
 # ---------- projects that change ----------

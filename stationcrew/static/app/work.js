@@ -62,7 +62,7 @@ export function grip({ vertical, label, key, normal, limits, apply }) {
   return { node, place };
 }
 
-export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onAct, onGive, onQuestion, onBack }) {
+export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onAct, onGive, onQuestion, onBack, group }) {
   let id = "", project = "", folders = [], labels = new Map(), layout = { wide: false, panes: [] }, context = null, views = new Map();
   const away = new Map();   // the tabs a tool button put away, for each chat and tool
   const node = el("section", { class: "work", "aria-label": t("app.work") });
@@ -172,12 +172,12 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
       if (!picked || id !== chat) return;
       root = picked.path;
     }
-    try { const made = await newTerminal(root); if (id === chat) showTerminal(`term:${made}`); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
+    try { const made = await newTerminal(root, "", group()); if (id === chat) showTerminal(`term:${made}`); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
   }
   // A new terminal in a folder of the project.
   async function terminalAt(root, path) {
     const chat = id;
-    try { const made = await newTerminal(root, path); if (id === chat) showTerminal(`term:${made}`); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
+    try { const made = await newTerminal(root, path, group()); if (id === chat) showTerminal(`term:${made}`); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
   }
   // A file or folder was renamed or moved. Its tabs go along, also those that are put away.
   const under = (tab, full) => { if (!isFile(tab)) return null; const path = join(project, restOf(tab)), key = fileKey(path), top = fileKey(full); return key === top || key.startsWith(top + "/") ? path.slice(full.length) : null; };

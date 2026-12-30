@@ -38,6 +38,7 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         for patch in (
             mock.patch.object(agents, "list_folders", return_value={"folders": [{"path": str(self.root)}], "nearby": []}),
             mock.patch.object(team, "STATE_DIR", base / "state"),
+            mock.patch.object(agents, "CONFIG_PATH", base / "agents.json"),  # not the user's own variables
             mock.patch.object(terminals, "UNDO_SECONDS", 0.5),
             # Without the settings of whoever runs the tests.
             mock.patch.object(terminals, "shell", return_value=[shutil.which("powershell"), "-NoLogo", "-NoProfile"] if WINDOWS else ["/bin/sh"]),

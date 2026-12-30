@@ -67,6 +67,7 @@ async def lifespan(app: FastAPI):
     agents.resume_loop()
     views.tidy()
     voice.begin()
+    variables.begin()
     yield
     await asyncio.to_thread(voice.close)
     await app.state.terminals.stop()
@@ -857,6 +858,7 @@ class PlacesBody(BaseModel):
     everywhere: bool = False
     places: list[Annotated[str, Field(max_length=4000)]] = Field(default=[], max_length=500)
     uses: list[Literal["agents", "terminals"]] = []
+    hide: bool = True  # in chats and logs
 
 
 class ValueBody(BaseModel):
@@ -874,7 +876,7 @@ def get_variables() -> dict:
 
 @app.post("/api/variables")
 def post_variable(body: VariableBody) -> dict:
-    return {"id": variables.add(body.name, body.value.get_secret_value(), body.everywhere, body.places, body.uses)}
+    return {"id": variables.add(body.name, body.value.get_secret_value(), body.everywhere, body.places, body.uses, body.hide)}
 
 
 @app.post("/api/variables/file")
@@ -886,7 +888,7 @@ def post_variables_file() -> dict:
 
 @app.post("/api/variables/{variable_id}")
 def post_variable_change(variable_id: str, body: PlacesBody) -> dict:
-    variables.change(variable_id, body.everywhere, body.places, body.uses)
+    variables.change(variable_id, body.everywhere, body.places, body.uses, body.hide)
     return {"ok": True}
 
 
@@ -1009,6 +1011,7 @@ def post_agent(body: CreateAgentBody) -> dict:
 class TerminalBody(BaseModel):
     root: str = ""
     path: str = ""  # a folder in it to start in
+    group: str = ""  # the project it is opened in, if that has several folders
 
 
 @app.get("/api/terminals")
@@ -1018,7 +1021,7 @@ async def get_terminals() -> dict:
 
 @app.post("/api/terminals")
 async def post_terminal(body: TerminalBody) -> dict:
-    return {"id": app.state.terminals.create(body.root, body.path).id}
+    return {"id": app.state.terminals.create(body.root, body.path, body.group).id}
 
 
 @app.post("/api/terminals/{terminal_id}/{action}")
