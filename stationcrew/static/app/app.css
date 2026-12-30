@@ -248,6 +248,11 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .dlg h2 { font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
 .end { justify-content: flex-end; flex-wrap: wrap; }
 .pairing { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+/* on another device of the user, see AWAY in util.js */
+[data-away] :is(.newp, .addf, .comp .opt) { display: none; }
+[data-away] .has { pointer-events: none; }
+.ways { padding-left: 20px; display: grid; gap: 6px; }
+.rule { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; border: 1px solid var(--edge); border-radius: 8px; user-select: all; }
 .pairing[hidden] { display: none; }
 .pairing .qr { width: 240px; max-width: 100%; height: auto; border-radius: 8px; }
 .pairing .code { font-size: 22px; letter-spacing: .12em; user-select: all; }

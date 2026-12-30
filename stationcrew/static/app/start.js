@@ -1,5 +1,5 @@
 // What a new chat shows before its first message: pick a project, connect a provider, or say what to build.
-import { t, el, icon, api, logo, setText } from "./util.js";
+import { t, el, icon, api, logo, setText, AWAY } from "./util.js";
 import { lister, nothing } from "./form.js";
 import { anyReady } from "./models.js";
 import { known, problem, watch, stamp, checkAll, poll, row } from "./providers.js";
@@ -22,6 +22,7 @@ export function startView({ onChoose, onProject, onSeed, onProviders }) {
 
   async function look(path) {
     looked = path;
+    if (AWAY) return;
     // Hidden files, such as git's own, don't make it a project yet.
     const got = await api(`files?${new URLSearchParams({ root: path })}`).catch(() => null);
     if (looked !== path) return;
@@ -33,10 +34,10 @@ export function startView({ onChoose, onProject, onSeed, onProviders }) {
     const list = known(), none = list ? list.every((item) => item.state !== "ready") : anyReady() === false;
     const help = !where || none;
     setText(title, !where ? t("first.title") : none ? t("noprov.title") : t("chat.start", { project: name }));
-    places.hidden = !!where;
+    places.hidden = !!where || AWAY;
     ideas.hidden = help || emptyIn === where;
     fresh.hidden = help || emptyIn !== where;
-    providers.hidden = !help;
+    providers.hidden = !help || AWAY;
     heading.hidden = !!where;
     if (help) show(list ? stamp() : problem(), () => list ? [...list].sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state)).map(row) : [el("li", {}, nothing(problem() || t("prov.checking")))]);
   }

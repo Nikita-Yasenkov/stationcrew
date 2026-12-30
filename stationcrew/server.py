@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
 from starlette.requests import ClientDisconnect
@@ -258,9 +258,12 @@ def api_error(exc: agents.AgentError) -> HTTPException:
 
 
 @app.get("/")
-def index() -> FileResponse:
+def index(request: Request) -> Response:
     policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
-    return FileResponse(STATIC / "app" / "index.html", headers={"Content-Security-Policy": policy, "Cache-Control": "no-cache"})
+    page = (STATIC / "app" / "index.html").read_text(encoding="utf-8")
+    if request.scope.get("outside"):
+        page = page.replace("<html ", '<html data-away="yes" ', 1)  # The page leaves out what is refused there.
+    return HTMLResponse(page, headers={"Content-Security-Policy": policy, "Cache-Control": "no-cache"})
 
 
 # What the page needs to start. The editor and the viewers load later, and need stationcrew anyway.
@@ -337,6 +340,33 @@ def get_outside() -> dict:
 async def post_outside(body: FlagBody) -> dict:
     await outside.door.turn(app, body.value)
     return outside.status()
+
+
+class ConnectBody(BaseModel):
+    name: str = Field(max_length=100)
+    token: str = Field(max_length=200)
+
+
+@app.post("/api/outside/name")
+async def post_outside_name(body: ConnectBody) -> dict:
+    await outside.door.connect(app, body.name, body.token)
+    return outside.status()
+
+
+@app.delete("/api/outside/name")
+async def delete_outside_name() -> dict:
+    await outside.door.forget(app)
+    return outside.status()
+
+
+@app.get("/api/outside/firewall")
+def get_outside_firewall() -> dict:
+    return outside.firewall()
+
+
+@app.post("/api/outside/firewall")
+def post_outside_firewall() -> dict:
+    return outside.open_firewall()
 
 
 @app.post("/api/outside/code")

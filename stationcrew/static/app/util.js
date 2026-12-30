@@ -79,6 +79,8 @@ export const esc = (text) => String(text ?? "").replace(/[&<>"']/g, (c) => ({ "&
 export function load(key) { try { return JSON.parse(localStorage.getItem("stationcrew." + key)); } catch { return null; } }
 export function save(key, value) { try { localStorage.setItem("stationcrew." + key, JSON.stringify(value)); } catch { /* storage is off */ } }
 
+// On another device of the user. Much is refused there, see outside.py.
+export const AWAY = "away" in document.documentElement.dataset;
 export const MAC = /Mac|iP/.test(navigator.platform);
 export const keys = (key, shift) => (MAC ? (shift ? "⌘⇧" : "⌘") : shift ? "Ctrl+Shift+" : "Ctrl+") + key;
 

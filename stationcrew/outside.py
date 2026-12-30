@@ -1,22 +1,25 @@
 """Using stationcrew from the user's other devices.
 
-Outside access has a door of its own: a second port, which also only this computer can reach. Tailscale leads to it from
-the user's own devices. So the port itself says that somebody comes from outside, and nothing a request says about
-itself has to be believed. Only what is on the list below works there, and only for devices that were paired on this
-computer.
+Outside access has a door of its own: a second port, only on this computer's address in the user's private network, such
+as WireGuard. So the port itself says that somebody comes from outside, and nothing a request says about itself has to be
+believed. Only what is on the list below works there, and only for devices that were paired on this computer.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import errno
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -30,7 +33,7 @@ import uvicorn
 from starlette.requests import HTTPConnection, Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
-from . import browser, paths
+from . import browser, certificate, paths, variables
 
 log = logging.getLogger(__name__)
 FILE = paths.STATE_DIR / "devices.json"
@@ -40,6 +43,10 @@ CODE_SECONDS = 5 * 60
 CODE_TRIES = 5
 LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # without those that look alike
 SEEN_SECONDS = 60
+WATCH_SECONDS = 15
+RENEW_AGAIN = 6 * 60 * 60
+TOKEN = "DuckDNS token"  # what its entry in the password store is called
+RULE = "stationcrew-devices"  # the rule in Windows Firewall
 LOCK = threading.RLock()
 
 # Everything else is refused, also what is added to the server later.
@@ -84,7 +91,8 @@ def _load() -> dict[str, Any]:
     except ValueError:  # Nobody gets in, and stationcrew itself still starts.
         log.warning("%s can't be read. Access from outside is off, and all devices are signed out.", FILE)
         data = {}
-    return {"on": False, "port": 0, "address": "", "devices": [], **data}
+    # name: the one at DuckDNS. ip: where it leads, which is this computer in the user's network. token: where to find it.
+    return {"on": False, "port": 0, "address": "", "name": "", "ip": "", "token": None, "devices": [], **data}
 
 
 def _save(data: dict[str, Any]) -> None:
@@ -115,9 +123,101 @@ def _hash(key: str) -> str:
 
 
 def set_address(address: str) -> None:
-    """Where the other devices find stationcrew, such as https://my-computer.my-network.ts.net."""
+    """Where the other devices find stationcrew."""
     with LOCK:
         _save({**_load(), "address": address.rstrip("/")})
+
+
+# ---------- the way in ----------
+
+
+def host_of(name: str) -> str:
+    return f"{name}.duckdns.org"
+
+
+def _is_here(ip: str) -> bool:
+    """Whether this computer has the address right now. A VPN that is off takes it away."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind((ip, 0))
+        except OSError:
+            return False
+    return True
+
+
+def _check_name(name: str) -> str:
+    name = name.strip().lower().removeprefix("https://").rstrip("/").removesuffix(".duckdns.org")
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", name):
+        raise OutsideError("Enter only the name, such as my-name for my-name.duckdns.org.")
+    return name
+
+
+def _look_up(host: str) -> str:
+    """The address of this computer that the name leads to. Never a public one, and never all of them."""
+    try:
+        ip = socket.gethostbyname(host)
+    except OSError:
+        raise OutsideError(f"{host} leads nowhere. Create it at duckdns.org. If it is there, your network's DNS server may hide names that lead to private addresses.") from None
+    found = ipaddress.ip_address(ip)
+    if found.is_global or found.is_loopback or found.is_unspecified or found.is_link_local or found.is_multicast:
+        raise OutsideError(f"{host} leads to {ip}. At duckdns.org, set its IP to the address of this computer in your private network, such as WireGuard. A change can take a few minutes to arrive.")
+    if not _is_here(ip):
+        raise OutsideError(f"{host} leads to {ip}, but this computer doesn't have that address right now. Is WireGuard on?")
+    return ip
+
+
+def _get_certificate(name: str, token: str) -> None:
+    try:
+        certificate.issue(host_of(name), lambda text: certificate.duckdns(name, token, text))
+    except certificate.CertificateError as exc:
+        raise OutsideError(str(exc)) from None
+
+
+def _renew() -> None:
+    data = _load()
+    token = data["token"] and variables._get(TOKEN, data["token"])
+    if not token:
+        raise OutsideError("The DuckDNS token is no longer in the password store. Connect again.")
+    _get_certificate(data["name"], token)
+
+
+# ---------- Windows Firewall ----------
+
+
+def _powershell(script: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def firewall() -> dict[str, Any]:
+    """The rule that lets the devices reach the door, and whether it is there. Other systems have none that is known here."""
+    data = _load()
+    if os.name != "nt" or not data["name"]:
+        return {"needed": False, "there": False, "command": ""}
+    ip, port = str(ipaddress.ip_address(data["ip"])), int(data["port"])
+    script = f"$r = Get-NetFirewallRule -Name {RULE} -ErrorAction SilentlyContinue; if ($r) {{ \"$(($r | Get-NetFirewallAddressFilter).LocalAddress) $(($r | Get-NetFirewallPortFilter).LocalPort) $($r.Enabled) $($r.Action)\" }}"
+    try:
+        there = _powershell(script).stdout.strip() == f"{ip} {port} True Allow"
+    except (OSError, subprocess.TimeoutExpired):
+        there = False
+    command = f"New-NetFirewallRule -Name {RULE} -DisplayName 'stationcrew: your devices' -Direction Inbound -Action Allow -Protocol TCP -LocalAddress {ip} -LocalPort {port}"
+    return {"needed": True, "there": there, "command": command}
+
+
+def open_firewall() -> dict[str, Any]:
+    """Add the rule. Windows asks the user first."""
+    found = firewall()
+    if not found["needed"] or found["there"]:
+        return found
+    inside = f"Remove-NetFirewallRule -Name {RULE} -ErrorAction SilentlyContinue; {found['command']}"
+    coded = base64.b64encode(inside.encode("utf-16-le")).decode()
+    try:
+        _powershell(f"Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{coded}'")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    found = firewall()
+    if not found["there"]:
+        raise OutsideError("Windows didn't add the rule. Try again and choose Yes when Windows asks.")
+    return found
 
 
 # ---------- pairing ----------
@@ -199,7 +299,9 @@ def sign_out(id: str) -> None:
 
 def status() -> dict[str, Any]:
     data = _load()
+    valid = certificate.state(host_of(data["name"]))["until"] if data["name"] else ""
     return {
+        "name": data["name"], "ip": data["ip"], "step": door.step, "until": valid, "renewal": door.renewal,
         "on": data["on"], "open": door.open, "address": data["address"], "port": data["port"], "problem": door.problem, "waiting": waiting(),
         "devices": [{key: item[key] for key in ("id", "name", "made", "seen")} | {"live": bool(_live.get(item["id"]))} for item in data["devices"]],
     }
@@ -242,6 +344,10 @@ class Door:
         self.problem = ""
         self.loop: asyncio.AbstractEventLoop | None = None
         self.turning = asyncio.Lock()
+        self.watcher: asyncio.Task | None = None
+        self.step = ""  # what connecting is busy with
+        self.renewal = ""  # why the certificate could not be renewed
+        self.next_try = 0.0
 
     @property
     def open(self) -> bool:
@@ -265,8 +371,6 @@ class Door:
         address = _load()["address"]
         if not address or request.headers.get("host", "").lower() != urlsplit(address).netloc.lower():
             return _refuse(403, "stationcrew has another address.")
-        if "tailscale-funnel-request" in request.headers:
-            return _refuse(403, "This address is open to the public. Turn Tailscale Funnel off.")
         # Only this page may change something or listen. A link from elsewhere may open the page, nothing more.
         origin, site = request.headers.get("origin"), request.headers.get("sec-fetch-site", "none")
         if (origin != address if method != "GET" or origin is not None else path.startswith("/api/") and site not in {"same-origin", "none"}):
@@ -342,12 +446,28 @@ class Door:
             self.loop.call_soon_threadsafe(close)
 
     async def start(self, app: Any) -> None:
-        """Open it if the user turned it on."""
+        """Open it if the user turned it on, and look after it from then on."""
         self.app, self.loop, self.problem = app, asyncio.get_running_loop(), ""
         data = _load()
-        if not data["on"] or self.open:
+        if data["on"]:
+            await self._open()
+            if data["name"] and not self.watcher:
+                self.watcher = asyncio.create_task(self._watch())
+
+    async def _open(self) -> None:
+        if self.open:
             return
-        wanted = data["port"] or browser.PORT + 1
+        data, self.problem = _load(), ""
+        ip = data["ip"] if data["name"] else "127.0.0.1"
+        secure: dict[str, Any] = {}
+        if data["name"]:
+            if not _is_here(ip):
+                self.problem = "network"
+                return
+            if not certificate.state(host_of(data["name"]))["good"]:
+                self.problem = "certificate"
+                return
+            secure = {"ssl_certfile": str(certificate.file())}
         listener = socket.socket()
         try:
             if os.name == "nt":
@@ -355,26 +475,27 @@ class Door:
             else:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                listener.bind(("127.0.0.1", wanted))
-            except OSError:
+                listener.bind((ip, data["port"] or browser.PORT + 1))
+            except (OSError, OverflowError):
                 if data["port"]:
-                    raise  # Tailscale leads to this one, so another one would not help.
-                listener.bind(("127.0.0.1", 0))
-        except OSError:
+                    raise  # The devices know this one, so another one would not help.
+                listener.bind((ip, 0))
+        except OSError as exc:
             listener.close()
-            self.problem = "port"
+            self.problem = "network" if exc.errno == errno.EADDRNOTAVAIL or getattr(exc, "winerror", 0) == 10049 else "port"
             return
+        port = listener.getsockname()[1]
         with LOCK:
-            _save({**_load(), "port": listener.getsockname()[1]})
+            data = _load()
+            _save({**data, "port": port, **({"address": f"https://{host_of(data['name'])}:{port}"} if data["name"] else {})})
         # Its own signals would keep Ctrl+C from the real server, and the real one looks after starting and stopping.
         # Headers about where a request came from are not believed.
-        self.server = _Quiet(uvicorn.Config(self, lifespan="off", proxy_headers=False, access_log=False, log_level="warning", server_header=False, log_config=None, ws_max_size=1_000_000))
+        self.server = _Quiet(uvicorn.Config(self, lifespan="off", proxy_headers=False, access_log=False, log_level="warning", server_header=False, log_config=None, ws_max_size=1_000_000, **secure))
         self.task = asyncio.create_task(self.server.serve(sockets=[listener]))
         while not self.server.started and not self.task.done():
             await asyncio.sleep(0.01)
 
-    async def stop(self) -> None:
-        self.problem = ""
+    async def _close(self) -> None:
         self.end()
         if self.server and self.task:
             self.server.should_exit = True
@@ -382,7 +503,39 @@ class Door:
             if late:
                 self.server.force_exit = True
                 await asyncio.wait([self.task], timeout=3)
-        self.server = self.task = self.loop = None
+        self.server = self.task = None
+
+    async def _watch(self) -> None:
+        """The VPN can come and go, and a certificate runs out."""
+        while True:
+            await asyncio.sleep(WATCH_SECONDS)
+            try:
+                data = await asyncio.to_thread(_load)
+                if await asyncio.to_thread(lambda: certificate.state(host_of(data["name"]))["renew"]) and time.monotonic() >= self.next_try and not self.step:
+                    self.next_try = time.monotonic() + RENEW_AGAIN
+                    try:
+                        await asyncio.to_thread(_renew)
+                        self.renewal = ""
+                        if self.open and self.server and self.server.config.ssl:
+                            self.server.config.ssl.load_cert_chain(certificate.file())  # for every connection from now on
+                    except OutsideError as exc:
+                        self.renewal = str(exc)
+                async with self.turning:
+                    if self.open and not _is_here(data["ip"]):
+                        await self._close()
+                        self.problem = "network"
+                    elif not self.open:
+                        await self._open()
+            except Exception:
+                log.exception("Looking after the access from outside failed. It is tried again.")
+
+    async def stop(self) -> None:
+        if self.watcher:
+            self.watcher.cancel()
+            await asyncio.gather(self.watcher, return_exceptions=True)
+            self.watcher = None
+        await self._close()
+        self.problem, self.loop = "", None
 
     async def turn(self, app: Any, on: bool) -> None:
         async with self.turning:
@@ -390,6 +543,54 @@ class Door:
                 _save({**_load(), "on": on})
             drop_code()
             await (self.start(app) if on else self.stop())
+
+    async def connect(self, app: Any, name: str, token: str) -> None:
+        """Use this name from now on. Getting the certificate takes about a minute."""
+        if self.step:
+            raise OutsideError("It is being connected already.")
+        try:
+            self.step = "name"
+            name, token = _check_name(name), token.strip()
+            if not token:
+                raise OutsideError("Enter the token from duckdns.org.")
+            ip = await asyncio.to_thread(_look_up, host_of(name))
+            # First, so nobody waits for a certificate that can't be renewed later.
+            place = await asyncio.to_thread(variables._put, TOKEN, token)
+            try:
+                self.step = "certificate"
+                await asyncio.to_thread(self._try_token, name, token)
+                if (await asyncio.to_thread(certificate.state, host_of(name)))["renew"]:
+                    await asyncio.to_thread(_get_certificate, name, token)
+            except BaseException:
+                await asyncio.to_thread(variables._drop, TOKEN, place, True)
+                raise
+            await self._use(app, {"name": name, "ip": ip, "token": place, "port": 0})
+        finally:
+            self.step = ""
+
+    @staticmethod
+    def _try_token(name: str, token: str) -> None:
+        """A saved certificate needs no token now, but its renewal will."""
+        try:
+            certificate.duckdns(name, token, None)
+        except certificate.CertificateError as exc:
+            raise OutsideError(str(exc)) from None
+
+    async def forget(self, app: Any) -> None:
+        """Take the name back out, with its token."""
+        await self._use(app, {"name": "", "ip": "", "token": None, "port": 0, "address": ""})
+
+    async def _use(self, app: Any, new: dict[str, Any]) -> None:
+        async with self.turning:
+            await self.stop()
+            with LOCK:
+                before = _load()
+                _save({**before, **new})
+            if before["token"]:
+                await asyncio.to_thread(variables._drop, TOKEN, before["token"], True)
+            self.renewal, self.next_try = "", 0.0
+            drop_code()
+            await self.start(app)
 
 
 class _Quiet(uvicorn.Server):

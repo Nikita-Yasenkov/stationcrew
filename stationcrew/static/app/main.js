@@ -1,5 +1,5 @@
 // The workspace: top bar, chat list and the open chat.
-import { t, el, icon, iconButton, api, load, save, keys, MAC, leaf, agentName, plain, loadTexts, loadLogos, logo, setText, setAttr, clock } from "./util.js";
+import { t, el, icon, iconButton, api, load, save, keys, MAC, leaf, agentName, plain, loadTexts, loadLogos, logo, setText, setAttr, clock, AWAY } from "./util.js";
 import { openMenu, closeMenu, menuOpen } from "./menu.js";
 import { chatList } from "./chat-list.js";
 import { conversation } from "./conversation.js";
@@ -184,8 +184,9 @@ function place() {
   drawList();
 }
 async function openRun(who, back) { if (await manage.close()) { side = "work"; work.openRun(who, back); } }
-const TOOLS = { file: ["files", "top.files"], web: ["globe", "top.browser"], term: ["terminal", "top.terminal"], crew: ["activity", "top.crew"] };
+const TOOLS = { ...(AWAY ? {} : { file: ["files", "top.files"], web: ["globe", "top.browser"], term: ["terminal", "top.terminal"] }), crew: ["activity", "top.crew"] };
 async function openTool(kind, seek = "") {
+  if (!TOOLS[kind]) { toast(t("away.only")); return; }
   if (!talkReady() || !await manage.close()) return;
   side = "work";
   // The browser may be in another window, which then has to look for the page.
@@ -210,6 +211,7 @@ async function dropGone(chat) {
 }
 // Opens a path as an agent wrote it, such as src/export.ts:12 or only export.ts. near is the folder of the page it was in.
 async function openPath(text, near = "") {
+  if (AWAY) { toast(t("away.only")); return; }
   const chat = chatHere(), [, path, line] = text.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/s);
   if (!talkReady()) return;
   if (!chat.project) { toast(t("file.noProject")); return; }
@@ -251,12 +253,14 @@ function toChat() {
   if (roomy() && !manage.area() && work.wide()) work.toggleWide(); else draw();
   box.focus(true);
 }
+let chosen = null;   // the project picked on another device
 const TOOL_KEYS = { file: () => keys("E", true), term: () => keys("J") };
 const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(foldersOf(chatHere())).includes(tab.slice(5)) || !terminalsLoaded) : ["crew", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && !!openChat() && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
 
 /* ---------- menus ---------- */
 let sideBefore = "chat";   // where a narrow window goes back to
 async function openManage(area, tab) {
+  if (AWAY) { toast(t("away.only")); return; }
   if (!manage.area()) sideBefore = side;
   if (!await manage.open(area, tab)) return;
   if (floating) foldList(false, false);
@@ -265,7 +269,7 @@ async function openManage(area, tab) {
   manage.focus();
 }
 async function toggleManage(area) { if (manage.area() === area && workShown()) { if (await manage.close()) box.focus(); } else openManage(area); }
-const manageButtons = () => Object.entries(PAGES).map(([area, page]) => Object.assign(iconButton(page.icon, t(page.label), () => toggleManage(area), { "aria-pressed": "false", class: "ib mg" }), { area }));
+const manageButtons = () => AWAY ? [] : Object.entries(PAGES).map(([area, page]) => Object.assign(iconButton(page.icon, t(page.label), () => toggleManage(area), { "aria-pressed": "false", class: "ib mg" }), { area }));
 // The frame of an installed app has the colour of the top bar.
 const applyTheme = (value) => { if (value) root.dataset.theme = value; else delete root.dataset.theme; colorWindow(); };
 const colorWindow = () => document.querySelector("meta[name=theme-color]").setAttribute("content", getComputedStyle($("top")).backgroundColor);
@@ -290,6 +294,16 @@ function palette() {
   loadPlaces();   // for the next time
   const chat = openChat(), go = (id) => () => { if (openId() === id) box.focus(); else location.hash = `#/chat/${id}`; };
   const looks = themes().options.map(([value, name, label]) => ({ icon: name, label: t("app.theme", { theme: label }), run: () => themes().pick(value) }));
+  if (AWAY) {
+    openPalette([
+      { icon: "plus", label: t("list.new"), run: newChat },
+      { icon: "message-circle-question-mark", label: t("pal.next"), run: nextNeed },
+      ...(chat && busy(chat) ? [{ icon: "circle-stop", label: t("chat.stop"), run: () => stop(chat) }] : []),
+      ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? nameOf(item.group, item.project) : "", run: go(item.id) })),
+      ...looks,
+    ], async () => []);
+    return;
+  }
   if (windowId) {
     openPalette([
       { icon: "minimize-2", label: t("win.back"), run: leave },
@@ -333,7 +347,9 @@ function nextNeed() {
   if (next.id === openId()) { if (forTabs) side = "chat"; draw(); } else location.hash = `#/chat/${next.id}`;
 }
 async function useFolder(path, id = "") {
-  ({ folder, group } = await api("folders/default", { path, group: id }));
+  // On another device the choice counts for this page only.
+  if (AWAY) chosen = { folder: path, group: id };
+  ({ folder, group } = chosen || await api("folders/default", { path, group: id }));
   newChat();
   draw();
 }
@@ -361,6 +377,7 @@ async function projectMenu() {
   await run(async () => {
     places = await api("folders");
     const here = project(), id = groupNow(), now = id ? null : places.folders.find((item) => item.path === here), lost = places.folders.filter((item) => item.pinned && !item.exists);
+    if (AWAY) { openMenu(bar.project, folderItems(here, id, (path, other) => run(() => useFolder(path, other))).filter((item, n, all) => item !== "-" || n < all.length - 1), t("top.project", { project: nameOf(id, here) })); return; }
     openMenu(bar.project, [
       { icon: "plus", label: t("folders.new"), run: () => newProject() },
       ...(here ? [{ icon: "layers", label: t(id ? "folders.menu" : "folders.addTo", { project: nameOf(id, here) }), run: () => editFolders() }] : []),
@@ -422,6 +439,7 @@ const moveMenu = (chat, button, at) => run(async () => {
 function chatMenu(chat, button, at) {
   if (!chat) return;
   const act = (path, body) => () => run(async () => { await api(`chats/${chat.id}/${path}`, body); await tick(true); });
+  if (AWAY) { openMenu(button, [{ icon: "circle-stop", label: t("list.stop"), off: !busy(chat), run: () => stop(chat) }], t("list.more", { chat: chat.title }), at); return; }
   openMenu(button, [
     { icon: "pencil", label: t("list.rename"), run: async () => {
       const title = await ask({ title: t("list.renameTitle"), label: t("list.name"), value: chat.title, yes: t("list.rename") });
@@ -708,7 +726,8 @@ async function check() {
     await loadViews();
     chats = data.chats;
     ({ folder, group, projects } = data);
-    bar.door.hidden = !data.outside;
+    if (AWAY && chosen) ({ folder, group } = chosen);
+    bar.door.hidden = !data.outside || AWAY;
     if (version && data.version !== version) updated = true;
     version = data.version;
     loaded = true;
@@ -770,7 +789,7 @@ addEventListener("hashchange", () => {
 function followPath(e) {
   const attached = e.type === "click" && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.target.closest?.("a[data-attached]"), chat = attached && openChat();
   // The chat knows where its files are now. Without a project there is no Files pane, and the link opens a tab.
-  if (chat?.project && chat.attachments) { e.preventDefault(); openPath(join(chat.attachments, attached.dataset.attached)); return; }
+  if (chat?.project && chat.attachments && !AWAY) { e.preventDefault(); openPath(join(chat.attachments, attached.dataset.attached)); return; }
   const link = e.target.closest?.("a[data-path]");
   if (!link || (e.type === "keydown" && e.key !== "Enter")) return;
   e.preventDefault();

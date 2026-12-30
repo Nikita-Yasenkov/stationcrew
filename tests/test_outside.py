@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
+import os
+import ssl
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import httpx
 import websockets
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from starlette.routing import Mount, WebSocketRoute
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,10 +29,10 @@ for folder in (ROOT, ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from stationcrew import agents, attachments, browser, chats, outside, security, server, voice  # noqa: E402
+from stationcrew import agents, attachments, browser, certificate, chats, outside, security, server, voice  # noqa: E402
 from test_workspace import PageTests, use_home  # noqa: E402
 
-FAR = "https://my-computer.my-network.ts.net"
+FAR = "https://some-name.duckdns.org:8766"
 # Every address that answers from outside. Something new on the server must not get here without a decision.
 OPEN = {
     "GET /", "GET /sw.js", "GET /api/settings", "GET /api/chats", "POST /api/chats", "GET /api/chats/{chat_id}", "GET /api/chats/{chat_id}/runs/{alias}",
@@ -85,7 +93,9 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         for part in ("Secure", "HttpOnly", "SameSite=lax"):
             self.assertIn(part.lower(), self.cookie.lower())
         self.assertEqual((await phone.get("/api/chats")).status_code, 200)
-        self.assertIn("/static/app/main.js", (await phone.get("/")).text)
+        page = (await phone.get("/")).text
+        self.assertIn("/static/app/main.js", page)
+        self.assertIn('data-away="yes"', page)
         id, _, key = self.cookie.split(";")[0].partition("=")[2].partition(".")
         self.assertNotIn(key, outside.FILE.read_text(encoding="utf-8"))
         for wrong in (f"{id}.", f"{id}.x", id, f"x.{key}", "", "é.é"):
@@ -147,11 +157,10 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         for path in ("/static/logo.svg", "/static/app/../../server.py", "/static/app/%2e%2e/%2e%2e/server.py", "//api/variables", "/api/chats/x/../../variables", "/mcp/browser/x"):
             self.assertIn((await phone.get(path)).status_code, {403, 404}, path)
 
-    async def test_other_addresses_websites_and_the_public_are_refused(self) -> None:
+    async def test_other_addresses_and_websites_are_refused(self) -> None:
         phone = await self.pair()
         for host in ("127.0.0.1", "localhost:8766", "evil.example", FAR.removeprefix("https://") + ".evil.example"):
             self.assertEqual((await phone.get("/api/chats", headers={"host": host})).status_code, 403, host)
-        self.assertEqual((await phone.get("/api/chats", headers={"tailscale-funnel-request": "?1"})).status_code, 403)
         for origin in ("https://evil.example", "null", "http://127.0.0.1:8765"):
             self.assertEqual((await self.post("/api/chats/1/stop", client=phone, origin=origin)).status_code, 403, origin)
         self.assertEqual((await phone.post("/api/chats/1/stop", json={})).status_code, 403)  # nothing said about where it is from
@@ -273,6 +282,251 @@ async def connect(base: str, origin: str, cookie: str, path: str = "/api/voice/l
     return await websockets.connect(f"ws{base.removeprefix('http')}{path}", origin=origin, additional_headers={"Cookie": cookie}, proxy=None)
 
 
+TOKEN = "11111111-duck-token-2222"
+HOST = "some-name.duckdns.org"
+
+
+def make_certificate(host: str = HOST, days: int = 90, age: int = 0) -> bytes:
+    """What Let's Encrypt would give, signed by nobody."""
+    key, start = ec.generate_private_key(ec.SECP256R1()), datetime.now(timezone.utc) - timedelta(days=age, minutes=1)
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test")])
+    made = x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number()).not_valid_before(start).not_valid_after(start + timedelta(days=days))
+    done = made.add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), critical=False).sign(key, hashes.SHA256())
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()) + done.public_bytes(serialization.Encoding.PEM)
+
+
+class NetworkTests(unittest.IsolatedAsyncioTestCase):
+    """The door in the user's own network. Here that network is this computer alone."""
+
+    async def asyncSetUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        use_home(self, self.tmp / "home")
+        self.assertTrue(certificate.FOLDER.is_relative_to(self.tmp))
+        self.here, self.issued, self.dns = True, [], []
+        real = outside._is_here
+
+        def issue(host: str, publish: Any) -> None:
+            publish("proof")
+            self.issued.append(host)
+            certificate._write(certificate.file(), make_certificate(host))
+
+        for patch in (mock.patch.object(outside, "_code", {}), mock.patch.object(outside, "_seen", {}), mock.patch.object(outside, "door", outside.Door()), mock.patch.object(browser, "PORT", -1), mock.patch.object(outside, "WATCH_SECONDS", 0.05),
+                      mock.patch.object(outside, "_look_up", return_value="127.0.0.1"), mock.patch.object(outside, "_is_here", side_effect=lambda ip: self.here and real(ip)),
+                      mock.patch.object(certificate, "issue", side_effect=issue), mock.patch.object(certificate, "duckdns", side_effect=lambda *all: self.dns.append(all))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.door = outside.door
+        await self.door.turn(server.app, True)
+
+    async def asyncTearDown(self) -> None:
+        await self.door.stop()
+
+    async def until(self, done: Any) -> None:
+        for _ in range(200):
+            if done():
+                return
+            await asyncio.sleep(0.05)
+        self.fail(f"never true: {outside.status()}")
+
+    async def ask(self) -> int:
+        """Over https, at the name, as a device would."""
+        trust = ssl.create_default_context(cadata=certificate.file().read_text(encoding="ascii").partition("-----END PRIVATE KEY-----")[2])
+        trust.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        port = outside.status()["port"]
+        async with httpx.AsyncClient(verify=trust, trust_env=False) as client:
+            reply = await client.get(f"https://127.0.0.1:{port}/", headers={"host": f"{HOST}:{port}"}, extensions={"sni_hostname": HOST})
+        return reply.status_code
+
+    async def test_connecting_with_a_name(self) -> None:
+        await self.door.connect(server.app, " https://Some-Name.duckdns.org/ ", TOKEN)
+        now = outside.status()
+        self.assertEqual((now["open"], now["name"], now["ip"], now["step"], now["problem"]), (True, "some-name", "127.0.0.1", "", ""))
+        self.assertEqual(now["address"], f"https://{HOST}:{now['port']}")
+        self.assertEqual(await self.ask(), 401)
+        self.assertEqual(list(self.passwords.values()), [TOKEN])
+        self.assertNotIn(TOKEN, json.dumps(now) + "".join(path.read_text(encoding="utf-8", errors="replace") for path in self.tmp.rglob("*") if path.is_file()))
+        self.assertTrue(outside.new_code()["link"].startswith(f"https://{HOST}:"))
+        # Another token: the certificate is still good, but the token is tried all the same.
+        self.dns.clear()
+        await self.door.connect(server.app, "some-name", TOKEN + "x")
+        self.assertEqual((self.issued, self.dns, list(self.passwords.values())), ([HOST], [("some-name", TOKEN + "x", None)], [TOKEN + "x"]))
+        await self.door.forget(server.app)
+        self.assertEqual((dict(self.passwords), outside.status()["name"], outside.status()["address"]), ({}, "", ""))
+
+    async def test_what_goes_wrong_leaves_nothing_behind(self) -> None:
+        for name, token, text in (("a.b", TOKEN, "Enter only the name"), ("", TOKEN, "Enter only the name"), ("a&token=x", TOKEN, "Enter only the name"), ("a", " ", "Enter the token")):
+            with self.assertRaisesRegex(outside.OutsideError, text):
+                await self.door.connect(server.app, name, token)
+        with mock.patch.object(certificate, "issue", side_effect=certificate.CertificateError("Too many today.")), self.assertRaisesRegex(outside.OutsideError, "Too many"):
+            await self.door.connect(server.app, "some-name", TOKEN)
+        self.assertEqual((dict(self.passwords), outside.status()["name"], self.door.step), ({}, "", ""))
+
+    async def test_the_network_comes_and_goes(self) -> None:
+        await self.door.connect(server.app, "some-name", TOKEN)
+        port = outside.status()["port"]
+        self.here = False
+        await self.until(lambda: not self.door.open and self.door.problem == "network")
+        self.here = True
+        await self.until(lambda: self.door.open)
+        self.assertEqual((outside.status()["port"], self.door.problem), (port, ""))
+        self.assertEqual(await self.ask(), 401)
+        # stationcrew starts before the network is there.
+        await self.door.stop()
+        self.here = False
+        await self.door.start(server.app)
+        self.assertEqual((self.door.open, self.door.problem), (False, "network"))
+        self.here = True
+        await self.until(lambda: self.door.open)
+
+    async def test_a_new_certificate_before_the_old_one_runs_out(self) -> None:
+        await self.door.connect(server.app, "some-name", TOKEN)
+        certificate._write(certificate.file(), make_certificate(age=59))
+        self.assertFalse(certificate.state(HOST)["renew"])
+        self.issued.clear()
+        certificate._write(certificate.file(), make_certificate(age=61))
+        await self.until(lambda: self.issued)
+        await self.until(lambda: not certificate.state(HOST)["renew"])
+        await asyncio.sleep(0.2)
+        self.assertEqual(await self.ask(), 401)  # which only trusts the new one
+        # When it can't be renewed, the page says why, and it isn't tried all the time.
+        self.passwords.clear()
+        self.door.next_try = 0.0
+        certificate._write(certificate.file(), make_certificate(age=61))
+        await self.until(lambda: "no longer in the password store" in self.door.renewal)
+        self.assertGreater(self.door.next_try, 0)
+        self.assertTrue(self.door.open)
+        await self.door.stop()
+        certificate._write(certificate.file(), make_certificate(age=91))
+        await self.door.start(server.app)
+        self.assertEqual((self.door.open, self.door.problem), (False, "certificate"))
+
+
+class NameTests(unittest.TestCase):
+    def test_only_an_own_private_address(self) -> None:
+        def look(ip: Any, here: bool = True) -> str:
+            with mock.patch.object(outside.socket, "gethostbyname", **({"side_effect": ip} if isinstance(ip, Exception) else {"return_value": ip})), mock.patch.object(outside, "_is_here", return_value=here):
+                return outside._look_up(HOST)
+
+        self.assertEqual([look("10.8.0.7"), look("192.168.1.5"), look("100.80.1.2")], ["10.8.0.7", "192.168.1.5", "100.80.1.2"])
+        for ip in ("8.8.8.8", "127.0.0.1", "0.0.0.0", "169.254.1.1", "224.0.0.1"):
+            self.assertRaisesRegex(outside.OutsideError, "set its IP", look, ip)
+        self.assertRaisesRegex(outside.OutsideError, "Is WireGuard on", look, "10.8.0.7", False)
+        self.assertRaisesRegex(outside.OutsideError, "leads nowhere", look, OSError())
+        self.assertEqual((outside._is_here("127.0.0.1"), outside._is_here("192.0.2.1")), (True, False))
+
+    @unittest.skipUnless(os.name == "nt", "Windows Firewall")
+    def test_the_firewall_rule(self) -> None:
+        said, ran = [""], []
+
+        def run(script: str) -> Any:
+            ran.append(script)
+            return mock.Mock(stdout=said[0])
+
+        with mock.patch.object(outside, "_load", return_value={"name": "some-name", "ip": "10.8.0.7", "port": 8766}), mock.patch.object(outside, "_powershell", side_effect=run):
+            found = outside.firewall()
+            self.assertEqual((found["needed"], found["there"]), (True, False))
+            self.assertIn("-LocalAddress 10.8.0.7 -LocalPort 8766", found["command"])
+            self.assertRaisesRegex(outside.OutsideError, "choose Yes", outside.open_firewall)
+            asked = next(script for script in ran if "RunAs" in script)
+            self.assertIn(found["command"], base64.b64decode(asked.split("'")[-2]).decode("utf-16-le"))
+            said[0] = "10.8.0.7 8766 True Allow\n"
+            ran.clear()
+            self.assertTrue(outside.open_firewall()["there"])
+            self.assertFalse(any("RunAs" in script for script in ran))
+            said[0] = "Any 8766 True Allow"  # a wider rule is not ours
+            self.assertFalse(outside.firewall()["there"])
+
+
+class CertificateTests(unittest.TestCase):
+    """Against a small stand-in. It was also tried with Pebble, the test server of Let's Encrypt."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.said, self.nonces, self.fail, self.key, self.count = [], set(), 0, None, 0
+        for patch in (mock.patch.object(certificate, "FOLDER", Path(tmp.name)), mock.patch.object(certificate.urllib.request, "urlopen", side_effect=self.answer)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def answer(self, request: Any, **_: Any) -> Any:
+        path, self.count = request.full_url.removeprefix("https://acme.test/"), self.count + 1
+        nonce, headers, data = f"n{self.count}", {}, {}
+        self.nonces.add(nonce)
+
+        def refuse(kind: str) -> None:
+            raise certificate.urllib.error.HTTPError(request.full_url, 400, "", {"Replay-Nonce": nonce}, mock.Mock(read=lambda *_: json.dumps({"type": f"urn:ietf:params:acme:error:{kind}", "detail": kind}).encode()))  # type: ignore[arg-type]
+
+        if path == "dir":
+            data = {name: f"https://acme.test/{name}" for name in ("newNonce", "newAccount", "newOrder")}
+        elif request.get_method() != "HEAD":
+            sent = json.loads(request.data)
+            decode = lambda text: base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))  # noqa: E731
+            head = json.loads(decode(sent["protected"]))
+            self.assertEqual((head["alg"], head["url"]), ("ES256", request.full_url))
+            if head["nonce"] not in self.nonces or self.count == 5:
+                refuse("badNonce")
+            self.nonces.remove(head["nonce"])
+            if "jwk" in head:
+                x, y = (int.from_bytes(decode(head["jwk"][part]), "big") for part in "xy")
+                self.key = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+            raw = decode(sent["signature"])
+            self.key.verify(encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")), f"{sent['protected']}.{sent['payload']}".encode(), ec.ECDSA(hashes.SHA256()))
+            body = json.loads(decode(sent["payload"]) or "null")
+            if path == "newAccount":
+                headers["Location"] = "https://acme.test/me"
+            elif path == "newOrder":
+                self.assertEqual(body["identifiers"], [{"type": "dns", "value": HOST}])
+                self.tried, headers["Location"], data = False, "https://acme.test/order", {"authorizations": ["https://acme.test/authz"], "finalize": "https://acme.test/finalize"}
+            elif path == "authz":
+                state = "pending" if not self.tried else "invalid" if self.fail else "valid"
+                self.fail -= state == "invalid"
+                data = {"status": state, "challenges": [{"type": "http-01"}, {"type": "dns-01", "token": "tok", "url": "https://acme.test/try", **({"error": {"detail": "no text"}} if state == "invalid" else {})}]}
+            elif path == "try":
+                self.assertTrue(self.said[-1])
+                self.tried = True
+            elif path == "finalize":
+                self.assertTrue(x509.load_der_x509_csr(decode(body["csr"])).is_signature_valid)
+            elif path == "order":
+                data = {"status": "valid", "certificate": "https://acme.test/cert"}
+        text = make_certificate().partition(b"-----END PRIVATE KEY-----\n")[2] if path == "cert" else json.dumps(data).encode()
+        reply = mock.MagicMock(headers={"Replay-Nonce": nonce, **headers})
+        reply.read.return_value = text
+        reply.__enter__.return_value = reply
+        return reply
+
+    def issue(self) -> None:
+        certificate.issue(HOST, self.said.append, "https://acme.test/dir", pause=lambda _: None)
+
+    def test_a_certificate_is_issued_and_saved(self) -> None:
+        self.issue()
+        self.assertEqual((len(self.said), self.said[1]), (2, None))  # set, then cleared
+        state = certificate.state(HOST)
+        self.assertEqual((state["good"], state["renew"]), (True, False))
+        self.assertEqual((certificate.state("other.duckdns.org")["good"], certificate.state("other.duckdns.org")["renew"]), (False, True))
+        account = (certificate.FOLDER / "account.pem").read_bytes()
+        self.issue()
+        self.assertEqual((certificate.FOLDER / "account.pem").read_bytes(), account)
+        if os.name != "nt":
+            self.assertEqual(certificate.file().stat().st_mode & 0o777, 0o600)
+
+    def test_a_check_that_fails_is_tried_once_more(self) -> None:
+        self.fail = 1
+        self.issue()
+        self.assertEqual(len(self.said), 4)
+        self.fail = 5
+        self.assertRaisesRegex(certificate.CertificateError, "couldn't check the name: no text", self.issue)
+        self.assertIsNone(self.said[-1])
+
+    def test_the_token_is_in_no_error(self) -> None:
+        for reply in ({"side_effect": OSError(f"https://x?token={TOKEN}")}, {"return_value": mock.MagicMock(**{"__enter__.return_value.read.return_value": b"KO"})}):
+            with mock.patch.object(certificate.urllib.request, "urlopen", **reply), self.assertRaises(certificate.CertificateError) as caught:
+                certificate.duckdns("some-name", TOKEN, "text")
+            self.assertNotIn(TOKEN, f"{caught.exception} {caught.exception.__cause__}")
+            self.assertTrue(caught.exception.__suppress_context__ or caught.exception.__context__ is None)
+
+
 class DevicePageTests(PageTests):
     async def asyncSetUp(self) -> None:
         for patch in (mock.patch.object(outside, "_code", {}), mock.patch.object(outside, "_seen", {}), mock.patch.object(outside, "_live", {}), mock.patch.object(outside, "door", outside.Door()), mock.patch.object(browser, "PORT", -1)):
@@ -281,16 +535,56 @@ class DevicePageTests(PageTests):
         await super().asyncSetUp()
         self.assertTrue(outside.FILE.is_relative_to(self.home))
 
+    def pretend(self, address: str) -> None:
+        """As if a name led to the door."""
+        real = outside.status
+        patch = mock.patch.object(outside, "status", side_effect=lambda: {**real(), "name": "some-name"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        outside.set_address(address)
+
+    async def test_connecting_with_a_name(self) -> None:
+        async def connect(_app: Any, name: str, token: str) -> None:
+            if token == "wrong":
+                raise outside.OutsideError("DuckDNS doesn't accept this.")
+            outside.door.step = "certificate"
+            await asyncio.sleep(1)
+            outside.door.step = ""
+            outside._save({**outside._load(), "name": name, "ip": "10.8.0.7", "address": FAR})
+
+        rule = {"needed": True, "there": False, "command": "New-NetFirewallRule -Name x"}
+        manage = "document.querySelector('.manage').innerText"
+        with mock.patch.object(outside.door, "connect", side_effect=connect) as asked, mock.patch.object(outside, "firewall", return_value=rule), mock.patch.object(outside, "open_firewall", return_value={**rule, "there": True}):
+            await self.manage("Settings", "Devices")
+            await self.until("document.querySelector('.manage .sw')")
+            await self.js("document.querySelector('.manage .sw').click()")
+            await self.until(f"{manage}.includes('Connect it to your network')")
+            await self.fill("Name", "some-name")
+            await self.fill("DuckDNS token", "wrong")
+            await self.press("Connect")
+            await self.until("document.querySelector('.manage [role=alert]').innerText.includes('accept this')")
+            self.assertEqual(await self.js("[...document.querySelectorAll('.manage .in')].map(e => e.value)"), ["some-name", "wrong"])
+            await self.fill("DuckDNS token", TOKEN)
+            await self.press("Connect")
+            await self.until(f"{manage}.includes('New-NetFirewallRule') && {manage}.includes('{FAR}')", 12)
+            self.assertEqual(asked.call_args.args[1:], ("some-name", TOKEN))
+            await self.press("Add rule")
+            await self.until(f"!{manage}.includes('New-NetFirewallRule') && document.body.innerText.includes('Rule added')")
+            self.assertNotIn(TOKEN, await self.js("JSON.stringify([{ ...localStorage }, { ...sessionStorage }]) + document.documentElement.outerHTML + [...document.querySelectorAll('input')].map(e => e.value)"))
+            await self.press("Use another name")
+            await self.press("Use another name", "dialog")
+            await self.until(f"{manage}.includes('Connect it to your network')")
+
     async def test_pairing_and_signing_out(self) -> None:
         manage, door = "document.querySelector('.manage').innerText", "document.querySelector('.top .door, #top .door')"
         await self.manage("Settings", "Devices")
         await self.until(f"{manage}.includes('only answers on this computer')")
         self.assertTrue(await self.js(f"{door}.hidden"))
         await self.js("document.querySelector('.manage .sw').click()")
-        await self.until(f"{manage}.includes('no way to this computer yet') && !{door}.hidden")
-        # Tailscale would give it an address. Here it is the door itself.
+        await self.until(f"{manage}.includes('Connect it to your network') && !{door}.hidden")
+        # A name would lead to it. Here it is the door itself.
         address = f"http://127.0.0.1:{outside.status()['port']}"
-        outside.set_address(address)
+        self.pretend(address)
         await self.press("Add a device")
         await self.until("document.querySelector('dialog .qr')?.naturalWidth && document.querySelector('dialog .code').innerText")
         code = await self.js("document.querySelector('dialog .code').innerText")
@@ -311,7 +605,15 @@ class DevicePageTests(PageTests):
         await on_phone("document.querySelector('#problem').textContent === 'That code is wrong.'")
         await self.browser._evaluate(phone, f"(() => {{ document.querySelector('#code').value = {json.dumps(code)}; document.querySelector('button').click(); }})()")
         await self.until("!document.querySelector('dialog') && document.querySelector('.manage .li')?.innerText.includes('My phone')")
-        await on_phone("!document.querySelector('#code') && document.querySelector('#top')")
+        await on_phone("!document.querySelector('#code') && document.querySelectorAll('.cr').length === 4")
+        # What is refused there isn't shown, and nothing complains about it.
+        await self.browser._evaluate(phone, "document.querySelector('.cr a, a.cr, .ch').click()")
+        await on_phone("document.querySelector('.log').childElementCount && document.querySelector('#notice').hidden")
+        shown = await self.browser._evaluate(phone, "[...document.querySelectorAll('button')].filter(e => e.offsetParent).map(e => e.getAttribute('aria-label') || e.innerText.trim())")
+        for gone in ("Files", "Browser", "Terminal", "Settings", "Connections", "Team", "New project"):
+            self.assertNotIn(gone, " ".join(shown).replace("Find a chat", ""), shown)
+        await self.browser._evaluate(phone, "(() => { const box = document.querySelector('.comp textarea'); box.value = 'From my phone'; box.dispatchEvent(new Event('input')); document.querySelector('.go').click(); })()")
+        await self.wait_for(lambda: ("1", "From my phone") in self.sent)
         self.assertFalse(outside.waiting())
         await self.press("Sign out My phone")
         await self.press("Sign out", "dialog")
@@ -329,7 +631,7 @@ class DevicePageTests(PageTests):
         await self.until("document.querySelector('.manage .sw')")
         await self.js("document.querySelector('.manage .sw').click()")
         await self.until("!document.querySelector('#top .door').hidden")
-        outside.set_address(FAR)
+        self.pretend(FAR)
         await self.press("Add a device")
         await self.until("document.querySelector('dialog .code')?.innerText")
         outside.drop_code()

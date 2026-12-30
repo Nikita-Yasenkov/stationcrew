@@ -1,7 +1,7 @@
 // Files and folders tagged in a message, and files attached to it. A tag is {path: the full path, name: its folder and the path there, dir}.
 // One for some lines also has lines: [first, last] and text, what they say.
 // An attached file is a copy. It has size, and attached: its id until the message is sent, then true.
-import { t, el, icon, iconButton, api, leaf, setText } from "./util.js";
+import { t, el, icon, iconButton, api, leaf, setText, AWAY } from "./util.js";
 import { docOf, readDoc, saveDoc, unsaved } from "./docs.js";
 import { placeIn, same } from "./paths.js";
 import { ask } from "./dialog.js";
@@ -153,6 +153,7 @@ export function tagging({ field, place, get, set, redraw, whose = () => "" }) {
 
   // Marks the tags whose file is gone, or that belong to another project. True when there are none.
   async function look() {
+    if (AWAY) return true;   // only attached files here
     const tags = get(), { root, group } = place(), paths = tags.map((tag) => tag.path);
     const missing = tags.length ? (await api("tags/missing", { root, group, paths })).missing : [];
     if (tags !== get()) return look();

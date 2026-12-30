@@ -1,5 +1,5 @@
 // Open panes and unsent messages. The server keeps them; this browser holds a copy for when it can't be reached.
-import { api, load, save } from "./util.js";
+import { api, load, save, AWAY } from "./util.js";
 import { tell, hear, hearStorage } from "./link.js";
 
 export const NEW = "new";   // the chat that is not sent yet
@@ -20,6 +20,7 @@ hearStorage("draftTags", () => { reread(tags, "draftTags"); changed(); });
 
 export async function loadViews() {
   if (loaded) return;
+  if (AWAY) { loaded = true; return; }   // drafts stay on this device
   const { views } = await api("views");
   for (const [id, view] of Object.entries(views)) {
     if (view.layout && !told.has(id)) layouts[id] = view.layout;
@@ -61,7 +62,7 @@ export function forgetView(id) { delete drafts[id]; delete tags[id]; delete layo
 
 // Sends what changed. What can't be sent stays marked, and goes with a later try.
 export async function sendViews(leaving = false) {
-  if (!loaded || (sending && !leaving)) return;
+  if (AWAY || !loaded || (sending && !leaving)) return;
   sending = true;
   try {
     await Promise.all([...new Set([...unsaved, ...moved])].map(async (id) => {
