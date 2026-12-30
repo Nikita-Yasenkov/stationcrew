@@ -1440,6 +1440,18 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until(find)
         await self.js(f"{find}.click()")
 
+    async def test_files_open_in_the_order_they_were_pressed(self) -> None:
+        self.shop()
+        await self.size(1440)
+        self.write("1", [("user", "you", "Go"), ("reply", "master", "See [one](one.txt), [gone](gone.ts) and [the guide](docs/guide.md).")])
+        await self.open("1")
+        # The answer about the first file comes last.
+        await self.browser.cdp.send("Runtime.evaluate", {"expression": "{ const real = fetch; window.fetch = async (url, more) => { if (String(url).includes('one.txt')) await new Promise((go) => setTimeout(go, 700)); return real(url, more); }; }"}, self.tab.session)
+        await self.js("document.querySelectorAll('.log a[data-path]').forEach((link) => link.click())")
+        await self.until(f"{self.FILE}?.querySelector('.doc')")
+        await asyncio.sleep(1)
+        self.assertEqual(await self.js(self.TABS), ["one.txt", "guide.md*"])
+
     async def test_files_open_from_replies(self) -> None:
         root = self.shop()
         await self.size(1440)

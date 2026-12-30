@@ -215,7 +215,15 @@ async function dropGone(chat) {
   try { work.dropFiles(chat.id, (await api("files/missing", { root: chat.project, paths })).missing); } catch { /* the tab says what is wrong */ }
 }
 // Opens a path as an agent wrote it, such as src/export.ts:12 or only export.ts. near is the folder of the page it was in.
+let openedBefore = Promise.resolve();
 async function openPath(text, near = "") {
+  // Two links pressed quickly are answered in any order. They still open in the order they were pressed.
+  const before = openedBefore;
+  let done;
+  openedBefore = new Promise((resolve) => { done = resolve; });
+  try { await openPressed(text, near, before); } finally { before.then(done); }   // also after a file that isn’t there
+}
+async function openPressed(text, near, before) {
   if (AWAY) { toast(t("away.only")); return; }
   const chat = chatHere(), [, path, line] = text.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/s);
   if (!talkReady()) return;
@@ -225,6 +233,7 @@ async function openPath(text, near = "") {
   try {
     if (near && !isFull(path)) got = await read(near + path).catch(() => null);
     got ||= await read(path);
+    await before;
     if (got.kind === "choose") {
       const { files, more } = got;
       if (!isHere(chat) || dialogOpen()) return;
