@@ -32,6 +32,7 @@ from stationcrew import chats  # noqa: E402
 from stationcrew import files  # noqa: E402
 from stationcrew import launch  # noqa: E402
 from stationcrew import mcps  # noqa: E402
+from stationcrew import variables  # noqa: E402
 from stationcrew import paths  # noqa: E402
 from stationcrew import providers  # noqa: E402
 from stationcrew import security  # noqa: E402
@@ -54,6 +55,22 @@ def chat(number: int, title: str, project: str | None, **more: Any) -> dict[str,
     }
 
 
+class Passwords(dict):
+    """Stands in for the system's password store."""
+
+    def __bool__(self) -> bool:
+        return True
+
+    def set_password(self, service: str, name: str, value: str) -> None:
+        self[service, name] = value
+
+    def get_password(self, service: str, name: str) -> str | None:
+        return self.get((service, name))
+
+    def delete_password(self, service: str, name: str) -> None:
+        del self[service, name]
+
+
 def use_home(test: unittest.TestCase, home: Path) -> None:
     """Point every module at an empty home. The page writes too, so one missed path would change the user's own chats."""
     real = paths.ROOT
@@ -63,6 +80,10 @@ def use_home(test: unittest.TestCase, home: Path) -> None:
                 patch = mock.patch.object(module, name, home / value.relative_to(real))
                 patch.start()
                 test.addCleanup(patch.stop)
+    test.passwords = Passwords()
+    patch = mock.patch.object(variables, "store", side_effect=lambda: test.passwords)  # never the user's own password store
+    patch.start()
+    test.addCleanup(patch.stop)
     paths.STATE_DIR.mkdir(parents=True)
     paths.CONFIG_PATH.write_text((ROOT / "stationcrew" / "agents.example.json").read_text(encoding="utf-8"), encoding="utf-8")
     for path in (agents.LOOP_PATH, chats._index_path(), agents.state_path("x"), agents.CONFIG_PATH):

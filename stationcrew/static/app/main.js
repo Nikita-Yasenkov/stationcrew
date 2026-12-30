@@ -389,8 +389,11 @@ const editFolders = (here = project(), id = groupNow(), button = bar.project) =>
   button.focus();
   if (!saved) return;
   if (saved.removed) {
-    if (await ask({ title: t("folders.forgetTitle", { project: before }), body: t("folders.forgetText", { folder: leaf(was.folders[0].path) }), yes: t("folders.forget"), bad: true }) === null) return;
-    await api(`projects/${id}`, {}, { method: "DELETE" });
+    const own = (await api("variables")).variables.filter((item) => item.places.length === 1 && item.places[0] === `project:${id}`).map((item) => item.name).join(", ");
+    const folder = leaf(was.folders[0].path), body = t("folders.forgetText", { folder });
+    const said = await ask({ title: t("folders.forgetTitle", { project: before }), body: own ? `${body} ${t("var.forget", { names: own, folder })}` : body, yes: t(own ? "var.forgetAll" : "folders.forget"), no: own ? t("var.forgetKeep") : "", bad: true });
+    if (said === null) return;
+    await api(`projects/${id}${own && said !== false ? "?variables_too=true" : ""}`, {}, { method: "DELETE" });
   }
   await tick(true);
   loadPlaces();

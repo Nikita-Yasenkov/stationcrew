@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 from starlette.requests import ClientDisconnect
 
 from . import agent_files
@@ -33,6 +34,7 @@ from . import runs
 from . import skills
 from . import tags
 from . import terminals
+from . import variables
 from . import views
 from . import voice
 
@@ -290,8 +292,15 @@ def earlier_pages() -> RedirectResponse:
 @app.exception_handler(files.FileError)
 @app.exception_handler(programs.ProgramError)
 @app.exception_handler(terminals.TerminalError)
+@app.exception_handler(variables.VariableError)
 def user_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(RequestValidationError)
+def wrong_input(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """FastAPI's own answer repeats what was sent, which can be a key."""
+    return JSONResponse(status_code=422, content={"detail": [{"loc": item["loc"], "msg": item["msg"], "type": item["type"]} for item in exc.errors()]})
 
 
 @app.get("/api/chats")
@@ -414,7 +423,10 @@ def post_project(body: ProjectBody) -> dict:
 
 
 @app.delete("/api/projects/{project_id}")
-def delete_project(project_id: str) -> dict:
+def delete_project(project_id: str, variables_too: bool = False) -> dict:
+    if variables_too:
+        for one in variables.only_for(f"project:{project_id}"):
+            variables.remove(one)
     return {"folder": agents.remove_project(project_id)}
 
 
@@ -838,6 +850,55 @@ def post_mcp_check() -> dict:
 @app.post("/api/mcp/sign-in")
 def post_mcp_sign_in(body: McpBody) -> dict:
     mcps.sign_in(body.id)
+    return {"ok": True}
+
+
+class PlacesBody(BaseModel):
+    everywhere: bool = False
+    places: list[Annotated[str, Field(max_length=4000)]] = Field(default=[], max_length=500)
+    uses: list[Literal["agents", "terminals"]] = []
+
+
+class ValueBody(BaseModel):
+    value: SecretStr  # shows as stars wherever it is printed
+
+
+class VariableBody(PlacesBody, ValueBody):
+    name: str = Field(max_length=200)
+
+
+@app.get("/api/variables")
+def get_variables() -> dict:
+    return variables.status()
+
+
+@app.post("/api/variables")
+def post_variable(body: VariableBody) -> dict:
+    return {"id": variables.add(body.name, body.value.get_secret_value(), body.everywhere, body.places, body.uses)}
+
+
+@app.post("/api/variables/file")
+def post_variables_file() -> dict:
+    """The user accepts a plain file, because this computer has no password store."""
+    variables.accept_file()
+    return variables.status()
+
+
+@app.post("/api/variables/{variable_id}")
+def post_variable_change(variable_id: str, body: PlacesBody) -> dict:
+    variables.change(variable_id, body.everywhere, body.places, body.uses)
+    return {"ok": True}
+
+
+@app.post("/api/variables/{variable_id}/value")
+def post_variable_value(variable_id: str, body: ValueBody) -> dict:
+    variables.replace(variable_id, body.value.get_secret_value())
+    return {"ok": True}
+
+
+@app.delete("/api/variables/{variable_id}")
+def delete_variable(variable_id: str) -> dict:
+    variables.remove(variable_id)
     return {"ok": True}
 
 

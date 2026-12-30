@@ -23,6 +23,7 @@ from . import views
 from . import commands
 from . import tags
 from . import team
+from . import variables
 from .paths import CONFIG_PATH, ROOT, STATE_DIR, read_file
 
 LOOP_PATH = STATE_DIR / "loop.json"
@@ -3305,6 +3306,8 @@ def save_project(id: str, name: str, folders: list[dict[str, str]], start: str =
                     item["project"] = main
             if starts_here:
                 cfg["new_chat_folder"], cfg["new_chat_group"] = main, group
+            if start and not old:
+                variables.moved(cfg, start, f"project:{group}")
             if start and not old and "folders" in cfg:
                 cfg["folders"] = [path for path in cfg["folders"] if not same(path, start)]  # the project takes its place
             save_config(cfg)
@@ -3325,6 +3328,7 @@ def remove_project(id: str) -> str:
             if not old:
                 raise AgentError("This project no longer exists.")
             cfg["projects"] = [item for item in cfg["projects"] if item["id"] != id]
+            variables.moved(cfg, f"project:{id}", old["folders"][0]["path"])
             if cfg.get("new_chat_group") == id:
                 cfg["new_chat_group"] = ""
             save_config(cfg)

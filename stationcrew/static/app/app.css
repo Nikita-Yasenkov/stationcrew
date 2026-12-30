@@ -557,6 +557,9 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .sub button[aria-selected=true] { color: var(--ink); border-color: var(--ink); font-weight: 500; }
 .sub button:focus-visible { outline-offset: -3px; }
 .page { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.page .li .open { min-width: 0; }
+.page .li .open b { overflow-wrap: anywhere; }
+.page .pad > .tb { margin-top: 10px; }
 .page > ul > .li:last-child { border-bottom-color: transparent; }
 .li > svg { color: var(--icon); }
 .li.ink { color: inherit; }
@@ -570,6 +573,7 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .manage .form > * { flex: none; }
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
 .form b { font-weight: 500; }
+.hidden-text { -webkit-text-security: disc; }
 textarea.in { height: auto; padding: 8px 10px; resize: vertical; line-height: 1.5; }
 .form.whole { max-width: none; flex: 1; padding-bottom: 12px; }
 .form.whole .code-box { flex: 1; min-height: 200px; resize: none; font: 13px/20px var(--mono); }

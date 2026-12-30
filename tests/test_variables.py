@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import importlib.util
+import logging
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+for folder in (ROOT, ROOT / "tests"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+
+from stationcrew import agents, security, server, variables  # noqa: E402
+from test_workspace import PageTests, use_home  # noqa: E402
+
+VALUE = "zq-7788-top-secret"
+
+
+def names(id: str) -> dict[str, Any]:
+    return next(item for item in variables.status()["variables"] if item["id"] == id)
+
+
+class VariableTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        use_home(self, self.tmp / "home")
+        self.assertTrue(variables.FILE.is_relative_to(self.tmp))
+        for name in ("shop", "docs"):
+            (self.tmp / name).mkdir()
+        self.shop, self.docs = str(self.tmp / "shop"), str(self.tmp / "docs")
+
+    def on_disk(self, value: str = VALUE) -> list[str]:
+        return [path.name for path in self.tmp.rglob("*") if path.is_file() and value.encode() in path.read_bytes()]
+
+    def refused(self, text: str, work: Any, *args: Any) -> None:
+        with self.assertRaisesRegex(variables.VariableError, text) as caught:
+            work(*args)
+        self.assertNotIn(VALUE, str(caught.exception))
+
+    def test_a_value_is_only_in_the_password_store(self) -> None:
+        id = variables.add("DATABASE_URL", VALUE, True, [], ["terminals", "agents"])
+        self.assertEqual(list(self.passwords.values()), [VALUE])
+        self.assertEqual(self.on_disk(), [])
+        self.assertEqual(names(id), {"id": id, "name": "DATABASE_URL", "everywhere": True, "places": [], "uses": ["agents", "terminals"], "file": False})
+        variables.replace(id, "\ufeffanother")
+        self.assertEqual(list(self.passwords.values()), ["another"])  # the old one is gone
+        variables.remove(id)
+        self.assertEqual((dict(self.passwords), variables.status()["variables"]), ({}, []))
+
+    def test_long_values_come_back_whole(self) -> None:
+        value = "é🙂\n" * 3000
+        with mock.patch.object(variables, "PIECE", 600):
+            id = variables.add("LONG", value, True, [], [])
+        self.assertEqual(len(self.passwords), 15)
+        self.assertLessEqual(max(len(piece.encode("utf-16")) for piece in self.passwords.values()), 2560)
+        item = agents.load_config()["variables"][0]
+        self.assertEqual(variables._get("LONG", item), value)
+        variables.replace(id, "short")
+        self.assertEqual(list(self.passwords.values()), ["short"])
+
+    def test_a_store_that_fails_leaves_nothing_behind(self) -> None:
+        with mock.patch.object(type(self.passwords), "set_password", side_effect=OSError(f"no {VALUE}")), self.assertLogs(variables.log, logging.WARNING) as logs:
+            self.refused("didn’t save", variables.add, "ONE", VALUE, True, [], [])
+        self.assertNotIn(VALUE, "".join(logs.output))
+        with mock.patch.object(type(self.passwords), "get_password", return_value="other"):
+            self.refused("changed the value", variables.add, "ONE", VALUE, True, [], [])
+        self.assertEqual((dict(self.passwords), variables.status()["variables"]), ({}, []))
+        id = variables.add("ONE", VALUE, True, [], [])
+        with mock.patch.object(type(self.passwords), "delete_password", side_effect=OSError), self.assertLogs(variables.log, logging.WARNING):
+            self.refused("didn’t delete", variables.remove, id)
+        self.assertEqual(names(id)["name"], "ONE")  # still there, so it stays in the list
+        self.passwords.clear()  # deleted by hand in the system's own program
+        variables.remove(id)
+        self.assertEqual(variables.status()["variables"], [])
+
+    def test_without_a_store_only_an_accepted_file(self) -> None:
+        self.passwords = None
+        self.refused("nothing was saved", variables.add, "ONE", VALUE, True, [], [])
+        self.assertEqual((variables.status()["store"], variables.status()["file"], self.on_disk()), ("", False, []))
+        variables.accept_file()
+        id = variables.add("ONE", VALUE, True, [], [])
+        self.assertTrue(names(id)["file"])
+        self.assertEqual(self.on_disk(), ["variables.json"])
+        if os.name != "nt":
+            self.assertEqual(variables.FILE.stat().st_mode & 0o777, 0o600)
+        variables.replace(id, "another")
+        self.assertEqual(self.on_disk(), [])
+        variables.remove(id)
+        self.assertFalse(variables.FILE.exists())
+
+    def test_names_values_and_places_that_are_refused(self) -> None:
+        for name in ("Path", "LD_PRELOAD", "node_options", "STATIONCREW_HOME", "BASH_FUNC_x"):
+            self.refused("how programs start", variables.add, name, VALUE, True, [], [])
+        for name in ("", "1A", "A-B", "A=B", "É", "A\n"[:1] + " B", "A" * 101):
+            self.refused("Use only letters", variables.add, name, VALUE, True, [], [])
+        for value in ("a\0b", "\ud800"):
+            self.refused("can’t hold", variables.add, "ONE", value, True, [], [])
+        self.refused("Enter a value", variables.add, "ONE", "", True, [], [])
+        self.refused("up to 20,000", variables.add, "ONE", VALUE * 2000, True, [], [])
+        self.refused("at least one project", variables.add, "ONE", VALUE, False, [], [])
+        for place in ("project:gone", str(self.tmp / "gone")):
+            self.refused("no longer exists", variables.add, "ONE", VALUE, False, [place], [])
+        self.assertEqual(dict(self.passwords), {})
+
+    def test_one_value_for_a_name_in_each_place(self) -> None:
+        variables.add("ONE", "all", True, [], [])
+        shop = variables.add("ONE", "shop", False, [self.shop], [])
+        self.refused("already exists", variables.add, "ONE", VALUE, True, [], [])
+        self.refused("already exists", variables.add, "ONE", VALUE, False, [self.docs, self.shop], [])
+        docs = variables.add("ONE", "docs", False, [self.docs], [])
+        self.refused("already exists", variables.change, docs, False, [self.docs, self.shop], [])
+        self.refused("already exists", variables.change, docs, True, [], [])
+        if os.name == "nt":
+            self.refused("already exists", variables.add, "one", VALUE, True, [], [])
+        self.assertEqual(sorted(self.passwords.values()), ["all", "docs", "shop"])
+        Path(self.shop).rmdir()
+        variables.change(shop, False, [self.shop], ["agents"])  # a folder that is missing for now can stay
+        self.assertEqual((names(shop)["places"], names(shop)["uses"]), ([self.shop], ["agents"]))
+
+    def test_projects_that_change_take_their_variables_along(self) -> None:
+        one = variables.add("ONE", "1", False, [self.shop], [])
+        both = variables.add("BOTH", "2", False, [self.shop, self.docs], [])
+        project = agents.save_project("", "Shop", [{"path": self.shop}], self.shop)["id"]
+        key = f"project:{project}"
+        self.assertEqual((names(one)["places"], names(both)["places"]), ([key], [self.docs, key]))
+        self.assertEqual(variables.only_for(key), [one])
+        taken = variables.add("ONE", "3", False, [self.shop], [])
+        agents.remove_project(project)
+        # The folder had its own value for this name. No variable ever counts in more places than the user chose.
+        self.assertEqual((names(taken)["places"], names(one)["places"], names(one)["everywhere"]), ([self.shop], [], False))
+        self.assertEqual(names(both)["places"], [self.docs, self.shop])
+
+    def test_answers_never_hold_a_value(self) -> None:
+        client = TestClient(server.app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False)
+        client.cookies.set(security.COOKIE, security.token())
+        good = {"name": "ONE", "value": VALUE, "everywhere": True, "uses": ["agents"]}
+        id = client.post("/api/variables", json=good).json()["id"]
+        answers = [client.get("/api/variables"), client.get("/api/settings"), client.post("/api/variables", json=good), client.post(f"/api/variables/{id}/value", json={"value": VALUE})]
+        for wrong in ({"value": VALUE}, {**good, "value": [VALUE]}, {**good, "uses": [VALUE]}, {**good, "name": VALUE}, {**good, "name": VALUE * 50}, [VALUE], VALUE):
+            answers.append(client.post("/api/variables", json=wrong))
+            self.assertIn(answers[-1].status_code, (400, 422), wrong)
+        answers.append(client.post("/api/variables", content=f'{{"value": "{VALUE}', headers={"content-type": "application/json"}))
+        with mock.patch.object(agents, "save_config", side_effect=RuntimeError(VALUE)):
+            answers.append(client.post("/api/variables", json={**good, "name": "TWO"}))
+        for answer in answers:
+            self.assertNotIn(VALUE, answer.text)
+        self.assertEqual(list(self.passwords.values()), [VALUE])
+        self.assertEqual(self.on_disk(), [])
+        self.assertNotIn(VALUE, repr(server.VariableBody(**good)))
+        self.assertEqual(client.delete(f"/api/variables/{id}").status_code, 200)
+
+    def test_only_the_systems_own_store_is_chosen(self) -> None:
+        with mock.patch.dict(os.environ, {"PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}):
+            spec = importlib.util.spec_from_file_location("stationcrew.variables_again", variables.__file__)
+            fresh = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(fresh)
+            chosen = fresh.store()  # looks only, saves nothing
+        if sys.platform == "win32":
+            self.assertEqual((type(chosen).__name__, chosen.persist), ("WinVaultKeyring", 2))
+        elif sys.platform == "darwin":
+            self.assertEqual(type(chosen).__module__, "keyring.backends.macOS")
+        else:
+            self.assertIn(getattr(type(chosen), "__module__", ""), ("builtins", "keyring.backends.SecretService", "keyring.backends.kwallet"))
+
+
+class VariablePageTests(PageTests):
+    async def open_page(self) -> None:
+        await self.manage("Connections", "Variables")
+        await self.until("document.querySelector('.manage .page').childElementCount")
+
+    async def test_add_change_replace_and_delete(self) -> None:
+        folder = self.home / "shop"
+        folder.mkdir()
+        project = agents.save_project("", "Web shop", [{"path": str(folder)}])["id"]
+        await self.open_page()
+        self.assertIn("No variables here", await self.js("document.querySelector('.manage').innerText"))
+        await self.press("Add variable")
+        await self.fill("Name", "DATABASE_URL")
+        await self.fill("Value", VALUE)
+        await self.js("(() => { const s = document.querySelector('.manage select'); s.value = 'some'; s.dispatchEvent(new Event('change', { bubbles: true })); })()")
+        await self.press("Save")
+        await self.until(f"{self.ALERT} && document.querySelector('.manage [role=alert]').innerText === 'Choose at least one project.'")
+        await self.js(f"document.querySelector('.manage [value=\"project:{project}\"]').click()")
+        await self.press("Save")
+        await self.until(f"{self.LINES}.join() === 'DATABASE_URL'")
+        self.assertIn("Web shop · Agents, Terminals", await self.js("document.querySelector('.manage .li').innerText"))
+        # Replace it.
+        await self.press("More for DATABASE_URL")
+        await self.menu("Replace value")
+        await self.until("document.activeElement.matches('dialog input[type=password]')")
+        await self.type("new-" + VALUE)
+        await self.press("Save", "dialog")
+        await self.until("document.body.innerText.includes('Replaced DATABASE_URL')")
+        self.assertEqual(list(self.passwords.values()), ["new-" + VALUE])
+        # Change who gets it. The value has no field here.
+        await self.js("document.querySelector('.manage .li .open').click()")
+        await self.until("document.querySelector('.manage h1').innerText === 'DATABASE_URL'")
+        self.assertEqual(await self.js("document.querySelectorAll('.manage [type=password]').length"), 0)
+        await self.js("document.querySelector('.manage [value=terminals]').click()")
+        await self.press("Save")
+        await self.until("document.querySelector('.manage .li')?.innerText.includes('Web shop · Agents')")
+        self.assertEqual(variables.status()["variables"][0]["uses"], ["agents"])
+        kept = await self.js("JSON.stringify([{ ...localStorage }, { ...sessionStorage }]) + document.documentElement.outerHTML")
+        self.assertNotIn(VALUE, kept)
+        await self.press("More for DATABASE_URL")
+        await self.menu("Delete variable")
+        await self.until("document.querySelector('dialog')?.innerText.includes('It’s saved for: Web shop.')")
+        await self.press("Delete variable", "dialog")
+        await self.until("document.querySelector('.manage').innerText.includes('No variables here')")
+        self.assertEqual(dict(self.passwords), {})
+
+    async def test_a_key_file_keeps_its_lines_and_a_billed_key_warns(self) -> None:
+        await self.open_page()
+        await self.press("Add variable")
+        await self.fill("Name", "ANTHROPIC_API_KEY")
+        await self.js("(() => { const data = new DataTransfer(); data.setData('text/plain', 'BEGIN\\r\\nabc\\r\\nEND\\r\\n'); document.querySelector('.manage [type=password]').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })); })()")
+        await self.until("document.querySelector('.manage').innerText.includes('3 lines pasted')")
+        self.assertEqual(await self.js("getComputedStyle(document.querySelector('.manage textarea')).webkitTextSecurity"), "disc")
+        await self.press("Save")
+        await self.until("document.querySelector('dialog')?.innerText.includes('Claude Code can use this key instead of your subscription')")
+        await self.press("Cancel", "dialog")
+        await self.until("!document.querySelector('dialog')")
+        self.assertEqual(dict(self.passwords), {})
+        await self.press("Save")
+        await self.press("Save anyway", "dialog")
+        await self.until(f"{self.LINES}.join() === 'ANTHROPIC_API_KEY'")
+        self.assertEqual(list(self.passwords.values()), ["BEGIN\nabc\nEND\n"])
+
+    async def test_without_a_password_store(self) -> None:
+        self.passwords = None
+        await self.open_page()
+        self.assertFalse(await self.js("[...document.querySelectorAll('.manage button')].some(e => e.innerText.trim() === 'Add variable')"))
+        await self.press("Use a plain file")
+        await self.until("document.querySelector('dialog')?.innerText.includes('not encrypted')")
+        await self.press("Use a plain file", "dialog")
+        await self.until("document.querySelector('.manage .short')")
+        variables.add("LONG_" * 15, VALUE, True, [], [])
+        await self.size(390)
+        await self.until("document.querySelector('.manage .li')?.innerText.includes('In a plain file')")
+        self.assertTrue(await self.js("(e => e.scrollWidth <= e.clientWidth)(document.querySelector('.manage .page'))"))
+        await self.press("Add variable")
+        await self.until("document.querySelector('.manage [type=password]')")
+
+    async def test_removing_a_project_offers_its_variables(self) -> None:
+        folder = self.home / "shop"
+        folder.mkdir()
+        for delete in (False, True):
+            project = agents.save_project("", "Web shop", [{"path": str(folder)}])["id"]
+            id = variables.add("KEY" if delete else "KEPT", VALUE, False, [f"project:{project}"], [])
+            self.chats = [{**self.chats[0], "group": project, "project": str(folder)}, *self.chats[1:]]
+            await self.browser.navigate(self.tab, "about:blank")
+            await self.browser.navigate(self.tab, f"{self.address}#/chat/1")
+            await self.until("document.querySelector('.pick')?.innerText.includes('Web shop')")
+            await self.js("document.querySelector('.pick').click()")
+            await self.menu("Add or change folders in Web shop")
+            await self.until("document.querySelector('dialog .parts')")
+            await self.press("Remove project", "dialog")
+            await self.until("document.querySelector('dialog')?.innerText.includes('These variables were only for this project')")
+            await self.press("Remove project and variables" if delete else "Keep variables", "dialog")
+            await self.wait_for(lambda: not agents.load_config()["projects"])
+            left = {item["id"]: item["places"] for item in variables.status()["variables"]}
+            self.assertEqual(left.get(id), None if delete else [str(folder)])
+        self.assertEqual(len(self.passwords), 1)
+
+
+# Only what is new here runs again, not the tests of the page itself.
+for _name in dir(PageTests):
+    if _name.startswith("test_"):
+        setattr(VariablePageTests, _name, None)
+del PageTests
+
+
+if __name__ == "__main__":
+    unittest.main()

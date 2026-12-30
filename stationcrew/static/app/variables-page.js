@@ -1,0 +1,113 @@
+// Environment variables for agents and terminals. A value only travels to the server, never back.
+import { t, el, icon, api, copy, leaf, setText } from "./util.js";
+import { field, input, area, select, action, line, lister, nothing, editor } from "./form.js";
+import { NAMES } from "./models.js";
+import { ask, form } from "./dialog.js";
+import { toast } from "./toast.js";
+
+// With one of these a provider can stop using the subscription.
+const BILLED = { ANTHROPIC_API_KEY: "claude", ANTHROPIC_AUTH_TOKEN: "claude", OPENAI_API_KEY: "codex", CODEX_API_KEY: "codex", CURSOR_API_KEY: "cursor" };
+const billed = (name, uses) => uses.length ? BILLED[name.trim().toUpperCase()] : "";
+const confirmed = async (name, uses) => { const provider = billed(name, uses); return !provider || await ask({ title: t("var.billTitle", { name }), body: t("var.billBody", { provider: NAMES[provider] }), yes: t("var.saveAnyway") }) !== null; };
+
+// Hides what is typed. A one-line field would drop the line breaks of a pasted key file, so such a text gets a box of its own.
+function secret(label) {
+  let now = input({ type: "password", required: true, maxlength: 20000, autocomplete: "new-password", spellcheck: "false", class: "in mono" });
+  const node = field(label, now, t("var.help")), told = el("p", { class: "mute", role: "status" });
+  node.append(told);
+  now.addEventListener("paste", (e) => {
+    const text = e.clipboardData.getData("text/plain").replace(/\r\n/g, "\n");
+    if (!text.trim().includes("\n")) return;
+    e.preventDefault();
+    const box = area(text, { rows: 4, required: true, maxlength: 20000, autocomplete: "off", spellcheck: "false", class: "in mono hidden-text", id: now.id, "aria-describedby": now.getAttribute("aria-describedby") });
+    now.replaceWith(box);
+    now = box;
+    const tell = () => setText(told, t("var.lines", { n: box.value.trimEnd().split("\n").length }));
+    box.addEventListener("input", tell);
+    tell();
+    box.focus();
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  return { node, value: () => now.value };
+}
+
+export function variablesPage({ changed, reload }) {
+  const list = el("div", { class: "page" }), node = el("div", { class: "fill" }, list), show = lister(list);
+  let all = null, projects = [], open = null;
+  const placeName = (place) => projects.find(([key]) => key === place)?.[1] || leaf(place);
+  const placesOf = (item) => item.everywhere ? t("var.everywhere") : item.places.map(placeName).join(", ") || t("var.noPlace");
+  const usesOf = (item) => item.uses.map((use) => t(use === "agents" ? "var.agents" : "var.terminals")).join(", ") || t("var.nobody");
+  const act = async (work) => { try { await work(); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); } await reload(); };
+  const tick = (value, label, checked, title) => el("label", { class: "row", title }, el("input", { type: "checkbox", value, checked }), el("span", { class: "el" }, label));
+  const ticked = (box) => [...box.querySelectorAll("input:checked")].map((one) => one.value);
+
+  // item: the variable to change. Without one, a new variable.
+  function edit(item) {
+    const name = input({ required: true, maxlength: 100, pattern: "[A-Za-z_][A-Za-z0-9_]*", title: t("var.nameRule"), spellcheck: "false", autocapitalize: "off", class: "in mono" });
+    const value = item ? null : secret(t("var.value"));
+    const where = select([["all", t("var.everywhere")], ["some", t("var.chosen")]], !item || item.everywhere ? "all" : "some", { onchange: draw });
+    // A project that is gone stays in the list while the variable still names it.
+    const rows = [...projects, ...(item?.places || []).filter((place) => !projects.some(([key]) => key === place)).map((place) => [place, leaf(place), place])];
+    const places = el("div", { class: "f ticks", role: "group", "aria-label": t("var.projects") }, ...rows.map(([key, label, title]) => tick(key, label, item?.places.includes(key), title)), rows.length ? null : el("p", { class: "mute" }, t("var.noProjects")));
+    const who = el("div", { class: "row wrap ticks-row" }, tick("agents", t("var.agents"), !item || item.uses.includes("agents")), tick("terminals", t("var.terminals"), !item || item.uses.includes("terminals")));
+    const values = () => ({ everywhere: where.value === "all", places: where.value === "all" ? [] : ticked(places), uses: ticked(who) });
+    function draw() { places.hidden = where.value === "all"; }
+    draw();
+    const box = editor([
+      item ? null : field(t("agent.name"), name), value?.node, field(t("var.where"), where, t("var.wins")), places,
+      el("div", { class: "f", role: "group", "aria-label": t("var.who") }, el("b", { "aria-hidden": "true" }, t("var.who")), who, el("p", { class: "mute" }, t("var.nobodyNote"))),
+      el("p", { class: "mute" }, t("var.advice")),
+    ], { isNew: !item, values: () => [name.value, value?.value(), values()], save: async () => {
+      const now = values(), called = item?.name || name.value.trim();
+      if (!now.everywhere && !now.places.length) throw new Error(t("var.pickPlace"));
+      if (!item?.uses.length && !await confirmed(called, now.uses)) throw new Error("");   // nothing to tell, and the form stays
+      await api(item ? `variables/${item.id}` : "variables", item ? now : { ...now, name: called, value: value.value() });
+      toast(t("toast.varSaved"));
+      close();
+      reload();
+    } });
+    open = { title: item?.name || t("var.add"), ...box };
+    node.replaceChildren(open.node);
+    changed();
+    (item ? where : name).focus();
+  }
+  function close() { open = null; node.replaceChildren(list); changed(); }
+  async function replace(item) {
+    const value = secret(t("var.new"));
+    const done = form({ title: t("var.replaceTitle", { name: item.name }), body: [value.node], yes: t("file.save") });
+    value.node.querySelector("input").focus();
+    if (await done) act(async () => { await api(`variables/${item.id}/value`, { value: value.value() }); toast(t("toast.replaced", { name: item.name })); });
+  }
+  async function remove(item) {
+    if (await ask({ title: t("var.deleteTitle", { name: item.name }), body: t("var.deleteText", { places: placesOf(item) }), yes: t("var.delete"), bad: true }) !== null) act(async () => { await api(`variables/${item.id}`, {}, { method: "DELETE" }); toast(t("toast.deleted", { name: item.name })); });
+  }
+  async function useFile() {
+    if (await ask({ title: t("var.useFileTitle"), body: t("var.useFileBody", { path: all.path }), yes: t("var.useFile") }) !== null) act(() => api("variables/file", {}));
+  }
+  const row = (item) => line({ id: item.id, mark: icon("key-round"), name: item.name, about: [placesOf(item), usesOf(item), item.file ? t("var.inFile") : ""].filter(Boolean).join(" · "), open: () => edit(item),
+    extra: [el("span", { class: "mute mono used", role: "img", "aria-label": t("var.hidden") }, "••••••••")],
+    menu: () => [
+      { icon: "refresh-ccw-dot", label: t("var.replace"), run: () => replace(item) },
+      { icon: "folder", label: t("var.edit"), run: () => edit(item) },
+      { icon: "copy", label: t("var.copy"), run: async () => toast(t(await copy(item.name) ? "toast.copied" : "toast.noCopy")) },
+      { icon: "trash-2", label: t("var.delete"), bad: true, run: () => remove(item) },
+    ] });
+  const plus = action("plus", t("var.add"), () => edit(), true);
+  const ready = () => all && (all.store || all.file);
+  return {
+    node, title: () => open?.title || "", actions: () => open ? [open.button] : ready() ? [plus] : [], dirty: () => !!open?.dirty(), back: close,
+    failed: (text) => { if (!all) list.replaceChildren(nothing(text)); },
+    async load() {
+      const [got, places] = await Promise.all([api("variables"), api("folders")]);
+      all = got;
+      projects = [...places.projects.map((item) => [`project:${item.id}`, item.name, item.folders.map((part) => part.path).join("\n")]), ...places.folders.filter((item) => item.exists).map((item) => [item.path, leaf(item.path), item.path])];
+      // Two folders can have the same name. Then the whole path tells them apart.
+      for (const one of projects) if (projects.some((other) => other !== one && other[1] === one[1]) && one[0] === one[2]) one[1] = one[2];
+      show(JSON.stringify([all, projects]), () => [
+        ready() && el("p", { class: "mute pad path" }, all.store ? t("var.about", { store: all.store }) : t("var.aboutFile", { path: all.path })), ready() && el("p", { class: "mute pad" }, t("var.soon")),
+        ready() ? null : el("div", { class: "pad" }, el("b", {}, t("var.noStore")), el("p", { class: "mute" }, t("var.noStoreText")), el("button", { type: "button", class: "tb", onclick: useFile, "data-key": "file" }, t("var.useFile"))),
+        all.variables.length ? el("ul", {}, ...all.variables.map(row)) : ready() ? nothing(t("var.none")) : null,
+      ]);
+    },
+  };
+}
