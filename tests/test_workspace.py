@@ -6,7 +6,6 @@ import asyncio
 import json
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -42,6 +41,7 @@ from stationcrew import tags  # noqa: E402
 from stationcrew import team as crew  # noqa: E402
 from stationcrew import terminals  # noqa: E402
 from stationcrew import views  # noqa: E402
+from tests import shared_chrome  # noqa: E402
 from tests.test_browser import has_browser  # noqa: E402
 
 APP = ROOT / "stationcrew" / "static" / "app"
@@ -191,14 +191,11 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patch.stop)
         self.folders = folders
         self.home = Path(tmp.name).resolve()
-        self.browser = browser.Browser()
+        own = hasattr(getattr(self, self._testMethodName), "own_chrome")
+        self.browser = browser.Browser() if own else shared_chrome.PageBrowser()
         self.addAsyncCleanup(self.browser.stop)
-        # The server runs a Chrome too, for its Browser pane. Two can't share one profile.
-        with mock.patch.object(agents, "STATE_DIR", self.home / "test-chrome"):
-            try:
-                await self.browser._connect()
-            except (browser.BrowserError, subprocess.TimeoutExpired):  # A busy computer can need longer than a user would wait.
-                await self.browser._connect()
+        if own:  # The server runs a Chrome too, for its Browser pane. Two can't share one profile.
+            await shared_chrome.start(self.browser, self.home / "test-chrome")
         web = self.web = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="error"))
         thread = threading.Thread(target=web.run, daemon=True)
         thread.start()
@@ -213,6 +210,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.address = f"http://127.0.0.1:{port}/"
         await self.browser.navigate(self.tab, f"{self.address}?token={security.token()}")
         await self.until("document.querySelectorAll('.cr').length === 4")
+        await self.painted()  # Until then the rows of the list have no text.
 
     @property
     def chats(self) -> list[dict[str, Any]]:
@@ -318,7 +316,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
     async def size(self, width: int, height: int = 800) -> None:
         await self.browser.cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, self.tab.session)
         await self.until(f"innerWidth === {width}")
-        # The page reacts to the new size only when it draws. A click before that would be undone.
+        await self.painted()  # The page reacts to the new size only when it draws. A click before that would be undone.
+
+    async def painted(self) -> None:
         await self.js("(() => { const page = document.body; delete page.dataset.drawn; requestAnimationFrame(() => requestAnimationFrame(() => { page.dataset.drawn = 'yes'; })); })()")
         await self.until("document.body.dataset.drawn")
 
@@ -579,6 +579,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("!document.querySelector('.down')", 12)
         self.assertEqual(await self.js("[location.hash, document.activeElement === kept, kept.value, document.querySelector('#notice').hidden]"), ["#/chat/3", True, "Half a sentence", True])
 
+    @shared_chrome.own_chrome  # Chrome installs nothing from an incognito window.
     async def test_it_opens_while_stationcrew_is_stopped(self) -> None:
         """As an installed app does. The browser itself says whether it could be installed."""
         await self.until("navigator.serviceWorker.controller && localStorage.getItem('stationcrew.command')", 15)
