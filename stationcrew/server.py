@@ -24,6 +24,7 @@ from . import awake
 from . import browser
 from . import chats
 from . import edits
+from . import envfile
 from . import explorer
 from . import files
 from . import launch
@@ -1032,6 +1033,32 @@ def post_variables_file() -> dict:
     """The user accepts a plain file, because this computer has no password store."""
     variables.accept_file()
     return variables.status()
+
+
+class EnvFileBody(BaseModel):
+    place: str = Field(max_length=4000)
+    path: str = Field(max_length=4000)
+
+
+class EnvNamesBody(EnvFileBody):
+    names: list[Annotated[str, Field(max_length=200)]] = Field(max_length=2000)
+    uses: list[Literal["agents", "terminals"]] = []
+
+
+@app.get("/api/variables/env")
+def get_env_files(place: str) -> dict:
+    return {"files": envfile.listed(place)}
+
+
+@app.post("/api/variables/env")
+def post_env_file(body: EnvFileBody) -> dict:
+    """The user picked this file. Its names, without the values."""
+    return envfile.look(body.place, body.path)
+
+
+@app.post("/api/variables/env/save")
+def post_env_names(body: EnvNamesBody) -> dict:
+    return envfile.bring(body.place, body.path, body.names, body.uses)
 
 
 @app.post("/api/variables/{variable_id}")

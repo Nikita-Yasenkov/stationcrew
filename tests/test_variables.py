@@ -20,7 +20,7 @@ for folder in (ROOT, ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from stationcrew import agents, blanks, chats, runs, security, server, terminals, variables  # noqa: E402
+from stationcrew import agents, blanks, chats, envfile, files, runs, security, server, terminals, variables  # noqa: E402
 from test_workspace import PageTests, use_home  # noqa: E402
 
 VALUE = "zq-7788-top-secret"
@@ -265,6 +265,14 @@ class VariableTests(unittest.TestCase):
         good = {"name": "ONE", "value": VALUE, "everywhere": True, "uses": ["agents"]}
         id = client.post("/api/variables", json=good).json()["id"]
         answers = [client.get("/api/variables"), client.get("/api/settings"), client.post("/api/variables", json=good), client.post(f"/api/variables/{id}/value", json={"value": VALUE})]
+        folder = self.tmp / "shop"
+        (folder / ".env").write_text(f"KEY={VALUE}\n{VALUE}\n", encoding="utf-8")
+        place = f"project:{agents.save_project('', 'Shop', [{'path': str(folder)}])['id']}"
+        path = client.get("/api/variables/env", params={"place": place}).json()["files"][0]["path"]
+        answers += [client.post("/api/variables/env", json={"place": place, "path": path}), client.post("/api/variables/env/save", json={"place": place, "path": path, "names": ["KEY", "NO"], "uses": ["agents"]})]
+        self.assertEqual((answers[-2].json()["wrong"], answers[-1].json()["saved"]), ([2], ["KEY"]))
+        client.delete(f"/api/variables/{next(item['id'] for item in variables.status()['variables'] if item['name'] == 'KEY')}")
+        (folder / ".env").unlink()
         for wrong in ({"value": VALUE}, {**good, "value": [VALUE]}, {**good, "uses": [VALUE]}, {**good, "name": VALUE}, {**good, "name": VALUE * 50}, [VALUE], VALUE):
             answers.append(client.post("/api/variables", json=wrong))
             self.assertIn(answers[-1].status_code, (400, 422), wrong)
@@ -277,6 +285,82 @@ class VariableTests(unittest.TestCase):
         self.assertEqual(self.on_disk(), [])
         self.assertNotIn(VALUE, repr(server.VariableBody(**good)))
         self.assertEqual(client.delete(f"/api/variables/{id}").status_code, 200)
+
+    def test_reading_an_env_file(self) -> None:
+        text = (
+            "# top\r\nA=1\r\nexport B = two words  # note\nC=\"line one\nline \\\"two\\\"\\tx\" # end\nD='it\\n#s'\nE=\nF= # nothing\nG=#fff\nH=a#b\n"
+            "I=\"open\nJ=3\nnonsense here\nK=`a'b\"c`\nA=2\nN=\"x\" junk\n  P=C:\\new\nQ=\"last\""
+        )
+        found, wrong = envfile.parse(text)
+        self.assertEqual(found, {"A": "2", "B": "two words", "C": 'line one\nline "two"\tx', "D": "it\\n#s", "E": "", "F": "", "G": "#fff", "H": "a#b", "J": "3", "K": "a'b\"c", "P": "C:\\new", "Q": "last"})
+        self.assertEqual(wrong, [11, 13, 16])
+        # A key pasted without quotes: no part of it may pass for a name.
+        for key in ("KEY=-----BEGIN-----\nMIIabc\nqrsTUV==\n-----END-----\nNEXT=1", 'KEY="-----BEGIN-----\nqrsTUV=\nNEXT=1'):
+            found, wrong = envfile.parse(key)
+            self.assertEqual(list(found)[-1], "NEXT")
+            self.assertNotIn("qrsTUV", found)
+        started = time.monotonic()
+        envfile.parse('A="' + "x\\" * 400_000 + "\n" * 90_000)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_bringing_in_an_env_file(self) -> None:
+        shop, docs = Path(self.shop), Path(self.docs)
+        id = agents.save_project("", "Web shop", [{"path": self.shop}, {"path": self.docs}])["id"]
+        place, other = f"project:{id}", f"project:{agents.save_project('', 'Other', [{'path': str(self.tmp / 'shop')}])['id']}"
+        text = f"DATABASE_URL={VALUE}\nNODE_ENV=development\nPATH=/x\nEMPTY=\nSHARED=mine-{VALUE}\nBOTH=a${{NODE_ENV}}\nLONG={'x' * 20_001}\n".encode()
+        (shop / ".env").write_bytes(text)
+        for name in (".env.example", ".envrc", "x.env", ".environment"):
+            (shop / name).write_text(f"A={VALUE}", encoding="utf-8")
+        (docs / ".env.local").write_bytes("\ufeffWIDE=ü\r\n".encode("utf-16-le"))  # as Windows PowerShell writes it
+        (docs / ".env.d").mkdir()
+        self.assertEqual([item["name"] for item in envfile.listed(place)], ["shop/.env", "docs/.env.local"])
+        env, wide = (item["path"] for item in envfile.listed(place))
+        self.assertEqual(envfile.look(place, wide)["names"], [{"name": "WIDE", "state": "new", "why": "", "hide": True, "refers": False}])
+        # One name is shared with another project, one is saved for this one alone.
+        shared, mine = variables.add("SHARED", "theirs", False, [place, other], ["terminals"]), variables.add("NODE_ENV", "test", False, [place], ["terminals"])
+        seen = {item["name"]: item for item in envfile.look(place, env)["names"]}
+        self.assertEqual({name: item["state"] for name, item in seen.items()}, {"DATABASE_URL": "new", "NODE_ENV": "saved", "PATH": "refused", "EMPTY": "empty", "SHARED": "saved", "BOTH": "new", "LONG": "refused"})
+        self.assertEqual([name for name, item in seen.items() if not item["hide"]], ["NODE_ENV"])
+        self.assertEqual([name for name, item in seen.items() if item["refers"]], ["BOTH"])
+        self.assertNotIn(VALUE, json.dumps(seen))
+        got = envfile.bring(place, env, ["DATABASE_URL", "NODE_ENV", "SHARED", "PATH", "EMPTY", "GONE", "DATABASE_URL"], ["agents"])
+        self.assertEqual(got["saved"], ["DATABASE_URL", "NODE_ENV", "SHARED"])
+        self.assertEqual([item["name"] for item in got["failed"]], ["PATH", "EMPTY", "GONE"])
+        self.assertNotIn(VALUE, json.dumps(got))
+        self.assertEqual(variables.given("agents", place)[0], {"DATABASE_URL": VALUE, "SHARED": f"mine-{VALUE}"})
+        self.assertEqual(variables.given("terminals", place)[0], {"NODE_ENV": "development"})  # replaced, still for terminals
+        self.assertEqual(variables.given("terminals", other)[0], {"SHARED": "theirs"})
+        self.assertEqual((names(shared)["places"], names(mine)["places"]), ([other], [place]))
+        self.assertEqual((shop / ".env").read_bytes(), text)
+        # When the store fails, the shared one stays as it was.
+        agents.pin_folder(self.docs, True)
+        (shop / ".env").write_text("SHARED=again", encoding="utf-8")
+        variables.change(shared, False, [other, self.docs], ["agents"])
+        with mock.patch.object(variables, "store", side_effect=lambda: None):
+            self.assertEqual(envfile.bring(self.docs, wide, ["WIDE"], [])["saved"], [])
+            (docs / ".env").write_text("SHARED=again", encoding="utf-8")
+            self.assertIn("no password store", envfile.bring(self.docs, str((docs / ".env").resolve()), ["SHARED"], [])["failed"][0]["why"])
+        self.assertEqual(names(shared)["places"], [other, self.docs])
+
+    def test_env_files_that_are_refused(self) -> None:
+        agents.pin_folder(self.shop, True)
+        place, outside = self.shop, self.tmp / "secret.txt"
+        outside.write_text(f"A={VALUE}", encoding="utf-8")
+        for path in (str(outside), str(self.tmp / "shop" / ".." / "secret.txt"), "", ".env", str(self.tmp / "shop" / ".env")):
+            self.refused("no longer there", envfile.look, place, path)
+        with self.assertRaises(files.FileError):
+            envfile.listed(str(self.tmp))
+        self.refused("no longer exists", envfile.listed, "project:none")
+        file = Path(self.shop) / ".env"
+        for raw, why in ((b"A=\xff\xfe" + VALUE.encode(), "plain text"), (b"A\0=" + VALUE.encode(), "plain text"), (b"A=" + b"x" * 1_000_001, "too large")):
+            file.write_bytes(raw)
+            self.refused(why, envfile.look, place, str(file))
+        file.unlink()
+        try:
+            file.symlink_to(outside)
+        except OSError:
+            return  # Windows allows links only to some users
+        self.assertEqual(envfile.listed(place), [])
 
     def test_only_the_systems_own_store_is_chosen(self) -> None:
         with mock.patch.dict(os.environ, {"PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}):
@@ -337,6 +421,56 @@ class VariablePageTests(PageTests):
         await self.press("Delete variable", "dialog")
         await self.until("document.querySelector('.manage').innerText.includes('No variables here')")
         self.assertEqual(dict(self.passwords), {})
+
+    async def test_importing_an_env_file(self) -> None:
+        folder, other = self.home / "shop", self.home / "site"
+        for one in (folder, other):
+            one.mkdir()
+        agents.save_project("", "Web shop", [{"path": str(folder)}])
+        agents.save_project("", "Site", [{"path": str(other)}])
+        (folder / ".env").write_text(f"DATABASE_URL={VALUE}\nNODE_ENV=development\nPATH=/x\nOPENAI_API_KEY=k-{VALUE}\noops\n", encoding="utf-8")
+        await self.open_page()
+        await self.press("Import .env")
+        choose = lambda n, text: f"(() => {{ const s = document.querySelectorAll('.manage select')[{n}]; s.value = [...s.options].find(o => o.text === '{text}').value; s.dispatchEvent(new Event('change', {{ bubbles: true }})); }})()"  # noqa: E731
+        await self.js(choose(0, "Site"))
+        await self.until("document.querySelector('.manage').innerText.includes('There is no .env file')")
+        await self.js(choose(0, "Web shop"))
+        await self.until("document.querySelectorAll('.manage select')[1].options.length === 2")
+        self.assertEqual(await self.js("document.querySelectorAll('.manage .tick').length"), 0)  # nothing is read yet
+        await self.js(choose(1, ".env"))
+        await self.until("document.querySelectorAll('.manage .tick').length === 4")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.manage .tick input')].map(e => [e.value, e.checked, e.disabled].join()).join(' ')"), "DATABASE_URL,true,false NODE_ENV,true,false PATH,false,true OPENAI_API_KEY,true,false")
+        text = await self.js("document.querySelector('.manage').innerText")
+        for part in ("Looks harmless", "changes how programs start", "These lines couldn’t be read: 5.", "still holds the values"):
+            self.assertIn(part, text)
+        # None, then two of them.
+        await self.js("[...document.querySelectorAll('.manage label')].find(e => e.innerText.trim() === 'All').querySelector('input').click()")
+        await self.press("Save")
+        await self.until(f"{self.ALERT} === 'Choose at least one variable.'")
+        for name in ("DATABASE_URL", "NODE_ENV"):
+            await self.js(f"document.querySelector('.manage .tick [value={name}]').click()")
+        self.assertTrue(await self.js("[...document.querySelectorAll('.manage label')].find(e => e.innerText.trim() === 'All').querySelector('input').indeterminate"))
+        for width in (320, 1200):
+            await self.size(width)
+            self.assertTrue(await self.js("(e => e.scrollWidth <= e.clientWidth)(document.querySelector('.manage .form'))"), width)
+            self.assertTrue(await self.js("[...document.querySelectorAll('.manage .tick')].every((e, i, all) => !i || all[i - 1].getBoundingClientRect().bottom <= e.getBoundingClientRect().top && all[i - 1].scrollHeight <= all[i - 1].clientHeight)"), width)
+        await self.press("Save")
+        await self.until(f"{self.LINES}.join() === 'DATABASE_URL,NODE_ENV'")
+        self.assertIn("Saved 2 variables", await self.js("document.body.innerText"))
+        self.assertEqual({item["name"]: (item["hide"], item["uses"]) for item in variables.status()["variables"]}, {"DATABASE_URL": (True, ["agents", "terminals"]), "NODE_ENV": (False, ["agents", "terminals"])})
+        kept = await self.js("JSON.stringify([{ ...localStorage }, { ...sessionStorage }]) + document.documentElement.outerHTML")
+        self.assertNotIn(VALUE, kept)
+        # One that fails is named, and the others are saved.
+        await self.press("Import .env")
+        await self.js(choose(0, "Web shop"))
+        await self.until("document.querySelectorAll('.manage select')[1].options.length === 2")
+        await self.js(choose(1, ".env"))
+        await self.until("document.querySelectorAll('.manage .tick').length === 4")
+        self.assertIn("Already saved for this project", await self.js("document.querySelector('.manage').innerText"))
+        await self.js("document.querySelector('.manage .tick [value=DATABASE_URL]').click()")
+        (folder / ".env").write_text("OPENAI_API_KEY=again\n", encoding="utf-8")
+        await self.press("Save")
+        await self.until(f"{self.ALERT}.includes('Saved: OPENAI_API_KEY. Not saved: DATABASE_URL: It’s no longer in the file.')")
 
     async def test_a_key_file_keeps_its_lines(self) -> None:
         await self.open_page()

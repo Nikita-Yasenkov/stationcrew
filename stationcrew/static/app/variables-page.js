@@ -75,6 +75,67 @@ export function variablesPage({ changed, reload }) {
     changed();
     (item ? where : name).focus();
   }
+  // Brings in names from a project's .env file. Nothing is read before the user picks a file, and no value comes here.
+  function bring() {
+    let names = [], asked = 0, touched = false;
+    const place = select([["", t("env.pickProject")], ...projects.map(([key, label]) => [key, label])], "", { required: true, onchange: () => findFiles() });
+    const file = select([["", t("env.pickFile")]], "", { required: true, disabled: true, onchange: () => look() });
+    const told = el("p", { class: "mute", role: "status" }), list = el("div", { class: "f ticks", role: "group", "aria-label": t("env.names") });
+    const every = tick("", t("env.all"), true), who = el("div", { class: "row wrap ticks-row" }, tick("agents", t("var.agents"), true), tick("terminals", t("var.terminals"), true));
+    const boxes = () => [...list.querySelectorAll("input:not(:disabled)")], rest = el("div", { class: "brought", hidden: true });
+    const drawAll = () => { const on = boxes().filter((one) => one.checked).length; every.firstChild.checked = on > 0 && on === boxes().length; every.firstChild.indeterminate = on > 0 && on < boxes().length; every.hidden = boxes().length < 2; };
+    every.addEventListener("change", () => { touched = true; for (const one of boxes()) one.checked = every.firstChild.checked; });
+    list.addEventListener("change", () => { touched = true; drawAll(); });
+    const about = (item) => item.state === "refused" ? item.why : item.state === "empty" ? t("env.empty") : [item.state === "saved" ? t("env.saved") : "", ownNote(item.name), item.hide ? "" : t("env.shown"), item.refers ? t("env.refers") : ""].filter(Boolean).join(" ");
+    function row(item, n) {
+      const fits = ["new", "saved"].includes(item.state), note = about(item);
+      const help = note && el("span", { class: "mute", id: `env-note-${n}` }, note);
+      return el("label", { class: "tick" }, el("input", { type: "checkbox", value: item.name, checked: item.state === "new", disabled: !fits, "aria-describedby": help ? help.id : null }), el("span", {}, el("b", { class: "mono path" }, item.name), help));
+    }
+    function drawNames(wrong) {
+      list.replaceChildren(...names.map(row));
+      rest.hidden = !names.length;
+      setText(told, [names.length ? "" : t("env.noNames"), wrong.length ? t("env.wrong", { lines: wrong.slice(0, 20).join(", ") + (wrong.length > 20 ? " …" : "") }) : ""].filter(Boolean).join(" "));
+      drawAll();
+    }
+    // Each answer belongs to one choice. A late one for an earlier choice is dropped.
+    async function request(work) {
+      const mine = ++asked;
+      names = [];
+      touched = false;
+      drawNames([]);
+      setText(told, "");
+      try { const got = await work(); return mine === asked ? got : null; } catch (error) { if (mine === asked) setText(told, error instanceof TypeError ? t("down.title") : error.message); return null; }
+    }
+    async function findFiles() {
+      file.replaceChildren(el("option", { value: "" }, t("env.pickFile")));
+      file.disabled = true;
+      const got = await request(async () => place.value ? api(`variables/env?place=${encodeURIComponent(place.value)}`) : null);
+      if (!got) return;
+      file.append(...got.files.map((one) => el("option", { value: one.path }, one.name)));
+      file.disabled = !got.files.length;
+      if (!got.files.length) setText(told, t("env.none"));
+    }
+    async function look() {
+      const got = await request(async () => file.value ? api("variables/env", { place: place.value, path: file.value }) : null);
+      if (got) { names = got.names; drawNames(got.wrong); }
+    }
+    rest.append(every, list, el("div", { class: "f", role: "group", "aria-label": t("var.who") }, el("b", { "aria-hidden": "true" }, t("var.who")), who), el("p", { class: "mute" }, t("env.stays")), el("p", { class: "mute" }, t("var.advice")));
+    const box = editor([field(t("env.project"), place), field(t("env.file"), file), told, rest], { isNew: true, values: () => touched, save: async () => {
+      const chosen = ticked(list);
+      if (!chosen.length) throw new Error(t("env.pickName"));
+      const { saved, failed } = await api("variables/env/save", { place: place.value, path: file.value, names: chosen, uses: ticked(who) });
+      reload();
+      if (failed.length) { await look(); throw new Error([saved.length ? t("env.some", { names: saved.join(", ") }) : "", ...failed.map((one) => `${one.name}: ${one.why}`)].filter(Boolean).join(" ")); }
+      toast(saved.length === 1 ? t("toast.varSaved") : t("toast.varsSaved", { n: saved.length }));
+      close();
+    } });
+    open = { title: t("env.title"), ...box };
+    node.replaceChildren(open.node);
+    changed();
+    if (projects.length === 1) { place.value = projects[0][0]; findFiles(); }
+    place.focus();
+  }
   function close() { open = null; node.replaceChildren(list); changed(); }
   async function replace(item) {
     const value = secret(t("var.new"));
@@ -96,10 +157,10 @@ export function variablesPage({ changed, reload }) {
       { icon: "copy", label: t("var.copy"), run: async () => toast(t(await copy(item.name) ? "toast.copied" : "toast.noCopy")) },
       { icon: "trash-2", label: t("var.delete"), bad: true, run: () => remove(item) },
     ] });
-  const plus = action("plus", t("var.add"), () => edit(), true);
+  const plus = action("plus", t("var.add"), () => edit(), true), fromFile = action("file", t("env.title"), bring);
   const ready = () => all && (all.store || all.file);
   return {
-    node, title: () => open?.title || "", actions: () => open ? [open.button] : ready() ? [plus] : [], dirty: () => !!open?.dirty(), back: close,
+    node, title: () => open?.title || "", actions: () => open ? [open.button] : ready() ? projects.length ? [fromFile, plus] : [plus] : [], dirty: () => !!open?.dirty(), back: close,
     failed: (text) => { if (!all) list.replaceChildren(nothing(text)); },
     async load() {
       const [got, places] = await Promise.all([api("variables"), api("folders")]);

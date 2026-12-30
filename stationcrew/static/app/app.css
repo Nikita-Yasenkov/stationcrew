@@ -624,9 +624,12 @@ p.bad { color: var(--bad); }
 .link { text-decoration: underline; text-underline-offset: 2px; }
 .ticks { max-height: 45vh; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
 .tick { display: flex; gap: 10px; align-items: flex-start; }
-.tick input { margin-top: 4px; }
+.ticks > * { flex: none; }
+.tick input { margin-top: 4px; flex: none; }
 .tick b, .tick .mute { display: block; }
 .ticks-row { gap: 16px; }
+.brought { display: flex; flex-direction: column; gap: 18px; }
+.brought .ticks { max-height: none; }
 .doc hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
 .raw { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/20px var(--mono); }
 .others { margin-top: 18px; }
