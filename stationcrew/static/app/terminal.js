@@ -2,6 +2,7 @@
 import { t, el, icon, iconButton, setText, setAttr, api, load, save, leaf, copy, MAC } from "./util.js";
 import { toast } from "./toast.js";
 import { fileKey } from "./paths.js";
+import { tell, hear } from "./link.js";
 
 let all = null, windows = 0;   // the terminals there are; null until the server has said so
 let changed = () => {};
@@ -9,6 +10,9 @@ export const watchTerminals = (run) => { changed = run; };
 export async function loadTerminals() {
   try { ({ terminals: all, windows } = await api("terminals")); changed(); } catch { /* asked again when it is needed */ }
 }
+// After this window opened or closed one, the others look again too.
+const renew = async () => { await loadTerminals(); tell("terminals"); };
+hear("terminals", loadTerminals);
 // Those in any folder of a project, or in the home folder for a chat without one.
 export function terminalsOf(folders) {
   const roots = folders.length ? folders.map((folder) => fileKey(folder.path)) : [""];
@@ -18,16 +22,17 @@ export const terminalRoot = (id) => all?.find((item) => item.id === id)?.root ||
 export const terminalName = (id) => { const { number } = all?.find((item) => item.id === id) || {}; return number > 1 ? `${t("top.terminal")} ${number}` : t("top.terminal"); };
 export async function newTerminal(root, path = "") {
   const { id } = await api("terminals", { root: root || "", path });
-  await loadTerminals();
+  await renew();
   return id;
 }
 // It really ends a little later, so it can be undone.
 export async function closeTerminal(id) {
   const name = terminalName(id);
   await api(`terminals/${id}/close`, {});
-  await loadTerminals();
-  return { name, undo: async () => { await api(`terminals/${id}/keep`, {}); await loadTerminals(); } };
+  await renew();
+  return { name, undo: () => keepTerminal(id) };
 }
+export async function keepTerminal(id) { await api(`terminals/${id}/keep`, {}); await renew(); }
 
 /* ---------- looks ---------- */
 let lib = null;

@@ -1,16 +1,28 @@
 // Open panes and unsent messages. The server keeps them; this browser holds a copy for when it can't be reached.
 import { api, load, save } from "./util.js";
+import { tell, hear, hearStorage } from "./link.js";
 
 export const NEW = "new";   // the chat that is not sent yet
 const drafts = load("drafts") || {}, tags = load("draftTags") || {}, unsaved = new Set(load("unsaved") || []);
-const layouts = {}, moved = new Set();
+const layouts = {}, moved = new Set(), told = new Set();   // told: from another window, and newer than what the server has
 let loaded = false, timer = 0, sending = false;
+let changed = () => {};
+// run(id) after another window changed an arrangement, run() after it changed a message being written.
+export const watchViews = (run) => { changed = run; };
+hear("layout", ({ id, layout }) => { layouts[id] = layout; told.add(id); moved.delete(id); changed(id); });
+function reread(mine, key) {
+  const now = load(key) || {};
+  for (const id of Object.keys(mine)) if (!(id in now)) delete mine[id];
+  Object.assign(mine, now);
+}
+hearStorage("drafts", () => { reread(drafts, "drafts"); changed(); });
+hearStorage("draftTags", () => { reread(tags, "draftTags"); changed(); });
 
 export async function loadViews() {
   if (loaded) return;
   const { views } = await api("views");
   for (const [id, view] of Object.entries(views)) {
-    if (view.layout) layouts[id] = view.layout;
+    if (view.layout && !told.has(id)) layouts[id] = view.layout;
     if (view.draft !== undefined && !unsaved.has(id)) drafts[id] = view.draft;
     if (view.tags && !unsaved.has(id)) tags[id] = view.tags;
   }
@@ -42,7 +54,9 @@ export function setTags(id, next) {
   later();
 }
 export const layoutOf = (id) => layouts[id] || { wide: false, panes: [] };
-export function setLayout(id, layout) { layouts[id] = layout; moved.add(id); later(); }
+// For a window that has just opened. The server may not have the latest yet.
+export const tellLayout = (id) => { if (layouts[id]) tell("layout", { id, layout: layouts[id] }); };
+export function setLayout(id, layout) { layouts[id] = layout; moved.add(id); later(); tell("layout", { id, layout }); }
 export function forgetView(id) { delete drafts[id]; delete tags[id]; delete layouts[id]; unsaved.delete(id); moved.delete(id); keep(); }
 
 // Sends what changed. What can't be sent stays marked, and goes with a later try.

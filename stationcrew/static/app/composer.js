@@ -23,7 +23,14 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
   const node = el("div", { class: "comp" }, list.list, form);
   tags.dropOn(form);
 
-  function grow() { box.style.height = "auto"; box.style.height = Math.min(160, box.scrollHeight) + "px"; box.style.overflowY = box.scrollHeight > 160 ? "auto" : "hidden"; }
+  let measured = true;
+  function grow() {
+    measured = !!box.offsetParent;   // hidden, it has no height yet
+    box.style.height = "auto";
+    if (!measured) return;
+    box.style.height = Math.min(160, box.scrollHeight) + "px";
+    box.style.overflowY = box.scrollHeight > 160 ? "auto" : "hidden";
+  }
   function ready() { send.disabled = sending || !box.value.trim() || box.disabled; }
 
   /* the / list: skills the master's provider has */
@@ -71,9 +78,15 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
       box.value = draftOf(name);
       grow(); ready(); list.hide(); tags.draw(); model.draw();
     },
+    // Another window went on with the same message.
+    follow() {
+      if (box.value !== draftOf(key)) { box.value = draftOf(key); grow(); ready(); }
+      tags.draw();
+    },
     tag(item) { tags.add(item); },
     seed(text) { box.value = text; box.focus(); changed(); },
     draw(working) {
+      if (!measured && box.offsetParent) grow();
       const none = anyReady() === false;
       if (busy !== working) { busy = working; stop.hidden = !working; }
       if (box.disabled !== none) { box.disabled = none; box.placeholder = t(none ? "chat.boxOff" : "chat.box"); ready(); }

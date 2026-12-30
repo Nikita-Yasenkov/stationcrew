@@ -632,3 +632,9 @@ p.bad { color: var(--bad); }
 .tl .tp { flex-basis: 0; min-width: 130px; background: var(--on); }
 .tl .tp:not(.now) .num { color: var(--icon); }
 .tl i { flex: 0 1 0; }
+
+/* a window of its own */
+[data-window] .chats, [data-window] .veil { display: none !important; }
+[data-window=tabs][data-docked=true] .chat { display: none; }
+.ghost { position: fixed; z-index: 40; display: flex; align-items: center; gap: 8px; padding: 6px 12px; pointer-events: none; }
+.dragged { opacity: .5; }

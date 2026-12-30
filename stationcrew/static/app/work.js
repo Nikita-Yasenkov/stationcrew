@@ -1,15 +1,17 @@
 // The work side: up to two panes with tabs. Each chat has its own arrangement.
 import { t, el, icon, iconButton, setText, setAttr, arrange, agentName, leaf, load, save } from "./util.js";
 import { openMenu } from "./menu.js";
-import { layoutOf, setLayout, NEW } from "./views.js";
+import { layoutOf as savedLayout, setLayout as saveLayout, NEW } from "./views.js";
+import { windowId, windows, windowOf, setWindow, holder, showWindow, newWindow, takeOver, putBack, tabsOf, placeIn as homeOf } from "./windows.js";
+import { tell, hear } from "./link.js";
 import { crewView } from "./crew.js";
 import { runView } from "./run-view.js";
 import { filesView, fileView } from "./files.js";
 import { webView } from "./web.js";
-import { terminalView, terminalName, terminalRoot, terminalsOf, loadTerminals, newTerminal, closeTerminal } from "./terminal.js";
+import { terminalView, terminalName, terminalRoot, terminalsOf, loadTerminals, newTerminal, closeTerminal, keepTerminal } from "./terminal.js";
 import { toast } from "./toast.js";
 import { ask, choose } from "./dialog.js";
-import { docOf, readDoc, saveDoc, discard, unsaved, fileMarks } from "./docs.js";
+import { docOf, readDoc, saveDoc, discard, unsaved, fileMarks, flushDocs } from "./docs.js";
 import { apart, fileKey, join, placeIn, same, tabPath } from "./paths.js";
 
 const kindOf = (tab) => tab.split(":")[0], restOf = (tab) => tab.slice(kindOf(tab).length + 1);
@@ -24,6 +26,9 @@ function infoOf(tab) {
 const FIRST = { crew: "crew", web: "web", file: "file:" };   // what a tool button opens
 const KINDS = ["file", "web", "term", "crew"];
 let tabCount = 0;
+// A window of its own has its own arrangement.
+const layoutOf = (id) => windowId ? windowOf()?.layout || { wide: false, panes: [] } : savedLayout(id);
+const setLayout = (id, layout) => { if (windowId) setWindow(windowId, { layout }); else saveLayout(id, layout); };
 
 // A line that resizes what is beside it: dragged, or moved with the arrow keys.
 export function grip({ vertical, label, key, normal, limits, apply }) {
@@ -57,7 +62,7 @@ export function grip({ vertical, label, key, normal, limits, apply }) {
   return { node, place };
 }
 
-export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onAct, onGive, onQuestion }) {
+export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onAct, onGive, onQuestion, onBack }) {
   let id = "", project = "", folders = [], labels = new Map(), layout = { wide: false, panes: [] }, context = null, views = new Map();
   const away = new Map();   // the tabs a tool button put away, for each chat and tool
   const node = el("section", { class: "work", "aria-label": t("app.work") });
@@ -84,6 +89,11 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     return term ? all.length - 1 : 0;
   }
   function open(tab) {
+    if (!placeOf(tab)) {
+      const other = holder(id, tab);
+      if (other) { if (showWindow(other)) return; putBack(other); reload(); if (placeOf(tab)) { open(tab); return; } }
+      if (windowId) takeOver(id, tab);
+    }
     const next = edit(), empty = kindOf(tab) === "file" && !placeOf(tab) && placeOf("file:"), at = empty || placeOf(tab);
     if (empty) next.panes[at[0]].tabs[at[1]] = tab;   // the picked file takes the place of the tree
     if (at) next.panes[at[0]].on = at[1];
@@ -134,11 +144,17 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     if (id !== chat || !placeOf(tab)) return;
     [i] = placeOf(tab);
     if (!may) { const next = edit(); next.panes[i].on = next.panes[i].tabs.indexOf(tab); change(next, { pane: i }); return; }
+    // With its last tab the window closes, so the main one offers the way back.
+    if (windowId && kindOf(tab) === "term" && !movesOut()) {
+      try { const { name } = await closeTerminal(restOf(tab)); tell("terminal", { chat, tab, name }); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); return; }
+    }
     const next = edit(), pane = next.panes[i], j = pane.tabs.indexOf(tab);
+    if (j < 0) return;
     pane.tabs.splice(j, 1);
     if (j < pane.on || pane.on === pane.tabs.length) pane.on -= 1;
+    const last = next.panes.every((item) => !item.tabs.length);
     change(next, { pane: i });
-    if (kindOf(tab) === "term") {
+    if (kindOf(tab) === "term" && !(windowId && last)) {
       const where = folderOf(tab);
       try {
         const { name, undo } = await closeTerminal(restOf(tab));
@@ -174,14 +190,43 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     change(next);
   }
   function gone(full) { if (keepOnly((tab) => under(tab, full) === null)) { if (layout.panes.length) onChange(); else open("file:"); } }   // the user was in the tree, so it stays
-  const explore = { onTag, onTerminal: terminalAt, onMoved: moved, onGone: gone };
+  const explore = { onTag, onTerminal: terminalAt, onMoved: (from, to) => { moved(from, to); tell("moved", { from: { full: from.full }, to: { full: to.full } }); }, onGone: (full) => { gone(full); tell("gone", { full }); } };
+  // The same in another window. There nobody is in the tree here.
+  hear("moved", ({ from, to }) => moved(from, to));
+  hear("terminal", ({ chat, tab, name }) => { if (!windowId) toast(t("toast.term", { name }), async () => { try { await keepTerminal(restOf(tab)); if (id === chat) showTerminal(tab); } catch (error) { toast(error.message); } }); });
+  hear("gone", ({ full }) => { if (keepOnly((tab) => under(tab, full) === null)) onChange(); });
+
+  /* a window of its own */
+  // at: where the tab was dropped on the screen.
+  function detach(tab, at) {
+    const [i, j] = placeOf(tab), home = windowOf()?.home?.[tab] || homeOf(layout, tab), box = panes[i].node.getBoundingClientRect();
+    flushDocs();
+    const size = { w: Math.max(480, box.width), h: Math.max(320, box.height + 46) };
+    const place = at ? { x: at[0] - 80, y: at[1] - 20 } : { x: screenX + Math.max(40, box.left - 40), y: screenY + 80 };
+    const why = newWindow({ chat: id, root: project, kind: "tabs", layout: { wide: false, panes: [{ tabs: [tab], on: 0 }], root: project }, home: { [tab]: home }, at: { ...size, ...place } });
+    if (why) { const chat = id; toast(t(`win.${why}`), why === "blocked" ? () => { if (id === chat && placeOf(tab)) detach(tab, at); } : undefined, "win.openIt"); return; }
+    const next = edit(), pane = next.panes[i];
+    pane.tabs.splice(j, 1);
+    if (j < pane.on || pane.on === pane.tabs.length) pane.on -= 1;
+    drop(tab);   // the new window has it now, and two never type in one terminal
+    change(next);
+  }
+  // Something else changed the arrangement, such as a window that closed.
+  function reload() {
+    layout = layoutOf(id);
+    for (const tab of [...views.keys()]) if (!placeOf(tab)) drop(tab);
+    onChange();
+  }
   // The project's terminals, or a first one.
   async function bringTerminals() {
     const chat = id, here = () => layout.panes.flatMap((pane) => pane.tabs).filter((tab) => kindOf(tab) === "term");
     const last = here().at(-1) || away.get(`${id} term`)?.on;
     await loadTerminals();
     if (id !== chat) return;
-    const tabs = terminalsOf(folders).map((item) => `term:${item}`);
+    // Those in another window stay there.
+    const all = terminalsOf(folders).map((item) => `term:${item}`), there = all.find((tab) => holder(id, tab));
+    const tabs = all.filter((tab) => placeOf(tab) || !(holder(id, tab) || (windowId && homeOf(savedLayout(id), tab))));
+    if (!tabs.length && there && !windowId) { open(there); return; }
     if (!tabs.length) { await addTerminal(); return; }
     for (const tab of tabs) if (!placeOf(tab)) open(tab);
     showTerminal(tabs.includes(last) ? last : tabs.at(-1));
@@ -241,9 +286,50 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
       { icon: "x", label: t("pane.closeTab"), run: () => close(i, tab) },
       ...(layout.panes.length < 2 && pane.tabs.length > 1 ? [{ icon: "rows-2", label: t("pane.split"), run: () => split(i) }] : []),
       ...(layout.panes.length > 1 ? [{ icon: "square", label: t("pane.join"), run: joinPanes }] : []),
+      ...(movesOut() ? [{ icon: "monitor", label: t("win.open"), run: () => detach(tab) }] : []),
+      ...(windowId ? [{ icon: "minimize-2", label: t("win.back"), run: onBack }] : []),
       "-",
       { icon: "x", label: t("pane.closePane"), run: () => closePane(i) },
     ], t("pane.more"), at);
+  }
+
+  // The only tab of a window has one already.
+  const movesOut = () => !windowId || layout.panes.length > 1 || layout.panes[0].tabs.length > 1;
+  // Dragging a tab out of the window with the mouse. Touch scrolls the tabs instead, and the menu does the same.
+  function draggable(node, tab) {
+    node.addEventListener("pointerdown", (e) => {
+      if (e.button || e.pointerType === "touch" || e.target.closest(".tx") || !movesOut()) return;
+      const from = [e.clientX, e.clientY], label = infoOf(tab).label;
+      let ghost = null;
+      const outside = (m) => m.clientX < 0 || m.clientY < 0 || m.clientX > innerWidth || m.clientY > innerHeight;
+      function move(m) {
+        if (!ghost) {
+          if (Math.hypot(m.clientX - from[0], m.clientY - from[1]) < 8) return;
+          node.setPointerCapture(e.pointerId);
+          ghost = el("div", { class: "pop ghost", "aria-hidden": "true" }, icon(infoOf(tab).icon), el("b", {}, label), el("span", { class: "mute" }, t("win.drag")));
+          document.getElementById("layer").append(ghost);
+          node.classList.add("dragged");
+        }
+        ghost.style.left = Math.max(8, Math.min(m.clientX + 12, innerWidth - ghost.offsetWidth - 8)) + "px";
+        ghost.style.top = Math.max(8, Math.min(m.clientY + 16, innerHeight - ghost.offsetHeight - 8)) + "px";
+      }
+      function end() {
+        for (const [name, run] of all) removeEventListener(name, run);
+        removeEventListener("keydown", stop, true);
+        ghost?.remove();
+        node.classList.remove("dragged");
+      }
+      function up(m) {
+        const out = ghost && outside(m);
+        if (ghost) addEventListener("click", (c) => { c.preventDefault(); c.stopPropagation(); }, { capture: true, once: true, signal: AbortSignal.timeout(50) });   // dragging isn't pressing
+        end();
+        if (out && placeOf(tab)) detach(tab, [m.screenX, m.screenY]);
+      }
+      const all = [["pointermove", move], ["pointerup", up], ["pointercancel", end]];
+      const stop = (k) => { if (ghost && k.key === "Escape") { k.preventDefault(); k.stopPropagation(); end(); } };
+      for (const [name, run] of all) addEventListener(name, run);
+      addEventListener("keydown", stop, true);
+    });
   }
 
   /* drawing */
@@ -265,7 +351,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
       const info = infoOf(tab), marks = el("span", { class: "marks" }), where = el("span", { class: "where" }), button = el("button", { type: "button", class: "tab", role: "tab", id: `tab-${++tabCount}`, title: `${info.label} · ${info.scope}`, onclick: () => select(tab) }, icon(info.icon), info.label, where, marks);
       // Delete does the same from the keyboard, so Tab goes straight to the content.
       const shut = iconButton("x", `${t("pane.close")} ${info.label}`, () => close(i, tab), { class: "ib tx", tabindex: -1 });
-      return Object.assign(el("span", { class: "tw", role: "presentation", oncontextmenu: (e) => {
+      const whole = Object.assign(el("span", { class: "tw", role: "presentation", oncontextmenu: (e) => {
         e.preventDefault();
         select(tab);
         paneMenu(i, more, e.pointerType || e.clientX || e.clientY ? [e.clientX, e.clientY] : undefined);
@@ -281,6 +367,8 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
         for (const name of ["aria-label", "title"]) setAttr(shut, name, `${t("pane.close")} ${info.label}${apartBy && ` ${apartBy}`}`);
         fileMarks(marks, root(), restOf(tab));
       } });
+      draggable(whole, tab);
+      return whole;
     }
     list.addEventListener("keydown", (e) => {
       const { tabs: all, on } = layout.panes[i], step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
@@ -344,6 +432,8 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     use(next, exists, all) {
       folders = all;
       project = folders[0]?.path || "";
+      // The files of a window belong to the project the chat had. When that changes, they come back first.
+      if (!windowId) for (const item of windows()) if (item.chat === next && item.root !== project) { putBack(item.id); if (next === id) layout = layoutOf(id); }
       const other = next !== id;
       if (other) { for (const tab of [...views.keys()]) drop(tab); id = next; layout = layoutOf(id); }
       const moved = id === NEW && changeProject();
@@ -357,6 +447,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
       const panes = mine ? from.panes : others[root] || [];
       if (!mine) delete others[root];
       setLayout(next, { wide: mine && from.wide, panes, root });
+      if (mine) for (const item of windows()) if (item.chat === NEW) setWindow(item.id, { chat: next });
       setLayout(NEW, mine ? { wide: false, panes: [], root, others } : { ...from, others });
       for (const kind of mine ? KINDS : []) if (away.has(`${NEW} ${kind}`)) { away.set(`${next} ${kind}`, away.get(`${NEW} ${kind}`)); away.delete(`${NEW} ${kind}`); }
       if (mine && id === NEW) { id = next; layout = layoutOf(next); }   // its panes stay as they are on screen
@@ -366,6 +457,11 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     // While the work side is hidden, nothing needs to keep up.
     rest() { for (const view of views.values()) view.rest?.(); },
     has: () => layout.panes.length > 0,
+    reload(chat) { if (chat === id) reload(); },
+    title: () => { const pane = layout.panes[0]; return pane ? infoOf(pane.tabs[pane.on]).label : ""; },
+    nameOf: (tab) => infoOf(tab).label,
+    // The user asked for a page an agent waits at, and the browser may be in another window.
+    where: (tab) => holder(id, tab),
     addTerminal,
     wide: () => layout.wide,
     showing: (kind) => layout.panes.some((pane) => kindOf(pane.tabs[pane.on]) === kind),
