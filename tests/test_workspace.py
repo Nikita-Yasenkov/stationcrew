@@ -139,9 +139,9 @@ class FileTests(unittest.TestCase):
 @unittest.skipUnless(has_browser(), "needs Chrome or Edge")
 class PageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        use_home(self, Path(tmp.name) / "home")
+        asyncio.get_running_loop().set_debug(False)  # unittest turns it on. The door for devices runs in this loop too, and needs 12 seconds for a page with it.
+        self.home = shared_chrome.folder(self)
+        use_home(self, self.home / "home")
         self.sent: list[tuple[str | None, str]] = []
         self.started_with: dict[str, Any] = {}
         self.tagged: list[list[str]] = []
@@ -173,8 +173,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agents, "stop_chat", side_effect=lambda number: self.working.pop(number, None)),
             mock.patch.object(agents, "chat_status", side_effect=lambda item, loops: {**item, "working": self.working.get(item["id"]), "jobs": self.jobs.get(item["id"], [])}),
             # Skills, servers and agent files are read from the user's folder, and servers are saved there.
-            mock.patch.object(Path, "home", return_value=Path(tmp.name).resolve() / "user"),
-            mock.patch.object(skills, "BUNDLED", Path(tmp.name).resolve() / "bundled"),
+            mock.patch.object(Path, "home", return_value=self.home / "user"),
+            mock.patch.object(skills, "BUNDLED", self.home / "bundled"),
             mock.patch.object(mcps, "_cli", side_effect=self.cli),
             mock.patch.object(mcps, "sign_in", side_effect=self.signed.append),
             mock.patch.object(providers, "check", side_effect=self.provider),
@@ -190,7 +190,6 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.folders = folders
-        self.home = Path(tmp.name).resolve()
         own = hasattr(getattr(self, self._testMethodName), "own_chrome")
         self.browser = browser.Browser() if own else shared_chrome.PageBrowser()
         self.addAsyncCleanup(self.browser.stop)
@@ -199,7 +198,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         web = self.web = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="error"))
         thread = threading.Thread(target=web.run, daemon=True)
         thread.start()
-        self.addCleanup(thread.join, 10)
+        self.addCleanup(thread.join, 30)  # Its Chrome can take a while to close, and holds files in the folder until then.
         self.addCleanup(setattr, web, "should_exit", True)
         end = time.monotonic() + 15
         while not web.started and time.monotonic() < end:
@@ -207,6 +206,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(web.started, "the test server did not start")
         port = web.servers[0].sockets[0].getsockname()[1]
         self.tab = await self.browser.new_page(await self.browser.space("1", "tester"))
+        # Without it the Chrome of the Browser pane starts twice, to find it out. test_browser.py tests that.
+        server.app.state.browser.user_agent = self.browser.user_agent
         self.address = f"http://127.0.0.1:{port}/"
         await self.browser.navigate(self.tab, f"{self.address}?token={security.token()}")
         await self.until("document.querySelectorAll('.cr').length === 4")
@@ -350,7 +351,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelectorAll('.ch')[2].click()")
         await self.until("document.querySelector('h1:not([hidden] *, [hidden])').textContent === 'Docs'")
         self.assertEqual(await self.js("document.querySelector('.pick').innerText.trim()"), "docs")
-        self.assertEqual(await self.js("document.querySelector('[aria-current]').innerText.includes('Docs')"), True)
+        await self.until("document.querySelector('[aria-current]')?.innerText.includes('Docs')")
         await self.browser.navigate(self.tab, "about:blank")
         await self.browser.navigate(self.tab, f"{self.address}#/chat/3")
         await self.until("document.querySelector('h1:not([hidden] *, [hidden])')?.textContent === 'Docs'")
@@ -2467,9 +2468,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await on_server(browser.run_tool(shared, "1", "tester", "browser_snapshot", {}))
         asyncio.run_coroutine_threadsafe(browser.run_tool(shared, "1", "tester", "browser_click", {"x": 640, "y": 600}), shared.cdp.reader.get_loop())
         await self.until("document.querySelector('.pointer .hit')")
-        await asyncio.sleep(0.5)
-        off = await self.js("(() => { const p = document.querySelector('.pointer').getBoundingClientRect(), c = document.querySelector('canvas').getBoundingClientRect(); return [p.x - c.x - c.width / 2, p.y - c.y - 600 * c.width / 1280]; })()")
-        self.assertTrue(all(abs(value) < 2 for value in off), off)
+        await self.until("(() => { const p = document.querySelector('.pointer').getBoundingClientRect(), c = document.querySelector('canvas').getBoundingClientRect(); return Math.abs(p.x - c.x - c.width / 2) < 2 && Math.abs(p.y - c.y - 600 * c.width / 1280) < 2; })()")
         await self.until("document.querySelector('.note.foot').innerText.includes('Clicked the page')")
         await self.js("document.querySelector('[aria-label=\"What the agent did\"].ib').click()")
         await self.until("document.querySelector('.steps-done').innerText.includes('Clicked the page')")
@@ -2922,8 +2921,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("4,000", await self.js("document.querySelector('.manage .asked').innerText"))
         await self.fill("Memory", long + " mine")
         await self.press("Save")
-        await self.until("document.querySelector('.manage .tb.pri').disabled")
-        self.assertEqual(crew.whole_memory(root), long + " mine")
+        # The button is also off while it saves.
+        await self.wait_for(lambda: crew.whole_memory(root) == long + " mine")
+        await self.until("document.querySelector('.manage .tb.pri').disabled && [...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Saved'))")
         # An agent writes while the user types: nobody's text is lost.
         await self.fill("Memory", "from the user")
         crew.write_memory("from an agent", root)
@@ -2954,8 +2954,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.querySelector('.manage textarea').value === '' && document.querySelector('.manage').innerText.includes('the same in every project')")
         await self.fill("Memory", "In Go")
         await self.press("Save")
-        await self.until("document.querySelector('.manage .tb.pri').disabled")
-        self.assertEqual(crew.whole_memory(api), "In Go")
+        await self.wait_for(lambda: crew.whole_memory(api) == "In Go")
         # The folder of a task is on the agent's line.
         self.write("1", [("user", "you", "Go")])
         chats.append_event("1", "handoff", "tester", "Look at the server", folder="api")

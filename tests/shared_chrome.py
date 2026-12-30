@@ -7,17 +7,39 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import shutil
 import subprocess
 import tempfile
 import time
+import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from stationcrew import agents, browser
 
+# A computer without a mouse, such as GitHub's with Linux, would get the page as phones do.
+MOUSE = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4"
+_popen = subprocess.Popen
 _chrome: browser.Browser | None = None
+
+
+def delete(folder: Path) -> None:
+    """Chrome and shells hold on to their files after they end, on a busy computer for many seconds."""
+    end_by = time.monotonic() + 60
+    while folder.exists() and time.monotonic() < end_by:
+        shutil.rmtree(folder, ignore_errors=True)
+        time.sleep(0.1)
+    if folder.exists():
+        shutil.rmtree(folder)
+
+
+def folder(test: unittest.TestCase) -> Path:
+    """An empty folder for this test."""
+    made = Path(tempfile.mkdtemp()).resolve()  # Some systems have two names for it, and the app uses this one.
+    test.addCleanup(delete, made)
+    return made
 
 
 def own_chrome(test: Any) -> Any:
@@ -26,9 +48,13 @@ def own_chrome(test: Any) -> Any:
     return test
 
 
+def _with_a_mouse(command: Any, *args: Any, **more: Any) -> subprocess.Popen[Any]:
+    return _popen([*command, MOUSE] if "--headless=new" in command else command, *args, **more)
+
+
 async def start(own: browser.Browser, home: Path) -> None:
     """Start a Chrome the way the app does, with its profile in this folder."""
-    with mock.patch.object(agents, "STATE_DIR", home):
+    with mock.patch.object(agents, "STATE_DIR", home), mock.patch.object(subprocess, "Popen", _with_a_mouse):
         try:
             await own._connect()
         except (browser.BrowserError, subprocess.TimeoutExpired):  # A busy computer can need longer than a user would wait.
@@ -76,10 +102,8 @@ def end() -> None:
     browser._end_tree(own.proc)
     own.job.close()
     browser._end_holding(own.profile)
-    end_by = time.monotonic() + 15
-    while own.profile.parent.exists() and time.monotonic() < end_by:
-        shutil.rmtree(own.profile.parent, ignore_errors=True)
-        time.sleep(0.1)
+    with contextlib.suppress(OSError):
+        delete(own.profile.parent)
 
 
 class PageBrowser(browser.Browser):
@@ -94,7 +118,7 @@ class PageBrowser(browser.Browser):
                 await cdp.send("Target.setDiscoverTargets", {"discover": True})
                 self.context = (await cdp.send("Target.createBrowserContext", {"disposeOnDetach": True}))["browserContextId"]
                 await cdp.send("Browser.setDownloadBehavior", {"behavior": "deny", "browserContextId": self.context})
-                self.cdp = cdp
+                self.cdp, self.user_agent = cdp, _chrome.user_agent
             return self.cdp
 
     async def new_page(self, space: browser.Space) -> browser.Page:

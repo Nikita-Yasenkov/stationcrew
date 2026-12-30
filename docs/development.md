@@ -8,7 +8,7 @@ stationcrew is a Python/FastAPI server with a plain HTML/JS page and no front-en
 
 ```bash
 uv run stationcrew                                # run this folder's code
-uv run python -m unittest discover -s tests       # all tests
+uv run python tests/parallel.py                   # all tests, in several processes at once
 uv build                                          # build the package
 ```
 

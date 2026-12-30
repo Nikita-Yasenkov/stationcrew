@@ -84,7 +84,7 @@ class ExplorerPageTests(PageTests):
             if len(self.asked) == 3:
                 break
             await asyncio.sleep(0.05)
-        self.assertEqual(self.asked, [("browse", "page.html"), ("reveal", "src"), ("open", "sum.xlsm")])
+        self.assertCountEqual(self.asked, [("browse", "page.html"), ("reveal", "src"), ("open", "sum.xlsm")])  # None waits for another.
 
         # New folder and file. The file opens.
         await self.pick("src", "New folder…")
