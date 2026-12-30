@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -25,13 +26,18 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from stationcrew import agents  # noqa: E402
+from stationcrew import attachments  # noqa: E402
 from stationcrew import browser  # noqa: E402
 from stationcrew import chats  # noqa: E402
+from stationcrew import files  # noqa: E402
+from stationcrew import launch  # noqa: E402
 from stationcrew import mcps  # noqa: E402
+from stationcrew import variables  # noqa: E402
 from stationcrew import paths  # noqa: E402
 from stationcrew import providers  # noqa: E402
 from stationcrew import security  # noqa: E402
 from stationcrew import server  # noqa: E402
+from stationcrew import tags  # noqa: E402
 from stationcrew import team as crew  # noqa: E402
 from stationcrew import terminals  # noqa: E402
 from stationcrew import views  # noqa: E402
@@ -39,6 +45,7 @@ from tests.test_browser import has_browser  # noqa: E402
 
 APP = ROOT / "stationcrew" / "static" / "app"
 DESIGN = ROOT / "design"
+CREATE_CHAT = chats.create_chat
 
 
 def chat(number: int, title: str, project: str | None, **more: Any) -> dict[str, Any]:
@@ -46,6 +53,22 @@ def chat(number: int, title: str, project: str | None, **more: Any) -> dict[str,
         "id": str(number), "title": title, "project": project, "count": 2, "read": 2, "unread": 0, "archived": False,
         "last_kind": "reply", "last_who": "master", "last_text": "All done.", "working": None, **more,
     }
+
+
+class Passwords(dict):
+    """Stands in for the system's password store."""
+
+    def __bool__(self) -> bool:
+        return True
+
+    def set_password(self, service: str, name: str, value: str) -> None:
+        self[service, name] = value
+
+    def get_password(self, service: str, name: str) -> str | None:
+        return self.get((service, name))
+
+    def delete_password(self, service: str, name: str) -> None:
+        del self[service, name]
 
 
 def use_home(test: unittest.TestCase, home: Path) -> None:
@@ -57,6 +80,10 @@ def use_home(test: unittest.TestCase, home: Path) -> None:
                 patch = mock.patch.object(module, name, home / value.relative_to(real))
                 patch.start()
                 test.addCleanup(patch.stop)
+    test.passwords = Passwords()
+    patch = mock.patch.object(variables, "store", side_effect=lambda: test.passwords)  # never the user's own password store
+    patch.start()
+    test.addCleanup(patch.stop)
     paths.STATE_DIR.mkdir(parents=True)
     paths.CONFIG_PATH.write_text((ROOT / "stationcrew" / "agents.example.json").read_text(encoding="utf-8"), encoding="utf-8")
     for path in (agents.LOOP_PATH, chats._index_path(), agents.state_path("x"), agents.CONFIG_PATH):
@@ -69,16 +96,28 @@ class FileTests(unittest.TestCase):
         for name in ("tokens.css", "icons.svg", "strings.json"):
             self.assertEqual((APP / name).read_text(encoding="utf-8"), (DESIGN / name).read_text(encoding="utf-8"), name)
 
+    @unittest.skipUnless(DESIGN.is_dir(), "the design folder is not part of the package")
+    def test_the_logo_is_the_one_from_the_kit(self) -> None:
+        plain = lambda path: path.read_bytes().replace(b"\r\n", b"\n")  # noqa: E731
+        for path in (APP / "logo").iterdir():
+            self.assertEqual(plain(path), plain(DESIGN / "logo" / path.name), path.name)
+        rings = re.findall(r'<path d="[^"]+"/>', (DESIGN / "logo" / "symbol.svg").read_text(encoding="utf-8"))
+        self.assertEqual(len(rings), 3)
+        for ring in rings:
+            self.assertIn(ring, security.SIGN_IN_PAGE)
+
     def test_every_text_and_icon_exists_once(self) -> None:
         ours, extra = (json.loads((APP / name).read_text(encoding="utf-8")) for name in ("strings.json", "strings-extra.json"))
         self.assertEqual(set(ours) & set(extra), set())
         code = "\n".join(path.read_text(encoding="utf-8") for path in APP.glob("*.js"))
         used = set(re.findall(r'"([a-z]+\.[A-Za-z0-9]+)"', code)) - {"strings.json"}
         self.assertEqual(used - set(ours) - set(extra), set())
-        icons = set(re.findall(r'<symbol id="i-([a-z0-9-]+)"', (APP / "icons.svg").read_text(encoding="utf-8")))
+        icons, more = (set(re.findall(r'<symbol id="i-([a-z0-9-]+)"', (APP / name).read_text(encoding="utf-8"))) for name in ("icons.svg", "icons-extra.svg"))
+        self.assertEqual(icons & more, set())
+        self.assertEqual(more, set(re.findall(r'"([a-z0-9-]+)"', re.search(r"EXTRA = new Set\(\[(.*?)\]", code)[1])))
         named = set(re.findall(r'icon(?:Button)?\("([a-z0-9-]+)"', code)) | set(re.findall(r'icon: "([a-z0-9-]+)"', code))
         self.assertTrue(named)
-        self.assertEqual(named - icons, set())
+        self.assertEqual(named - icons - more, set())
 
     def test_the_page_needs_the_access_link(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(agents, "STATE_DIR", Path(tmp)):
@@ -92,18 +131,19 @@ class FileTests(unittest.TestCase):
             self.assertIn("default-src 'self'", page.headers["content-security-policy"])
             self.assertIn("/static/app/main.js", page.text)
             self.assertEqual(client.get("/static/app/main.js").headers["cache-control"], "no-cache")
-            self.assertEqual(client.get("/workspace").headers["location"], "/")
-            self.assertEqual(client.get("/old").content, (APP.parent / "next.html").read_bytes())
+            for earlier in ("/workspace", "/old", "/classic"):
+                self.assertEqual(client.get(earlier).headers["location"], "/")
 
 
 @unittest.skipUnless(has_browser(), "needs Chrome or Edge")
 class PageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         use_home(self, Path(tmp.name) / "home")
         self.sent: list[tuple[str | None, str]] = []
         self.started_with: dict[str, Any] = {}
+        self.tagged: list[list[str]] = []
         self.jobs: dict[str, list[dict[str, Any]]] = {}
         self.acted: list[tuple[str, ...]] = []
         self.send_error = ""
@@ -153,7 +193,10 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.browser.stop)
         # The server runs a Chrome too, for its Browser pane. Two can't share one profile.
         with mock.patch.object(agents, "STATE_DIR", self.home / "test-chrome"):
-            await self.browser._connect()
+            try:
+                await self.browser._connect()
+            except (browser.BrowserError, subprocess.TimeoutExpired):  # A busy computer can need longer than a user would wait.
+                await self.browser._connect()
         web = self.web = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="error"))
         thread = threading.Thread(target=web.run, daemon=True)
         thread.start()
@@ -194,13 +237,17 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             chats.update_chat(number, count=len(rows), read=len(rows), last_kind=events[-1][0], last_text=events[-1][2])
 
-    def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "") -> dict[str, Any]:
+    def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "", files: list[str] | None = None, again: bool = False, flow: str = "", instead: dict[str, str] | None = None, make: str = "") -> dict[str, Any]:
         if self.send_error:
             raise agents.AgentError(self.send_error)
         self.sent.append((number, message))
         self.started_with = {"project": project, "models": models}
+        self.tagged.append([*(files or []), *(["again"] if again else [])])
         number = number or chats.create_chat(message, project)["id"]
-        chats.append_event(number, "user", "you", message)
+        folders = agents.chat_folders(chats.get_chat(number)) if files else []
+        tagged = attachments.settle(number, agents.check_tags(folders, files))
+        self.chats = [{**item, "attachments": chats.get_chat(number).get("attachments")} if item["id"] == number else item for item in self.chats]
+        chats.append_event(number, "user", "you", message, **agents.shown_tags(tagged))
         self.working[number] = {"who": "master", "since": datetime.now(timezone.utc).isoformat(), "note": "", "queued": False, "all": [{"who": "master"}]}
         return chats.get_chat(number)
 
@@ -263,6 +310,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
     async def size(self, width: int, height: int = 800) -> None:
         await self.browser.cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, self.tab.session)
         await self.until(f"innerWidth === {width}")
+        # The page reacts to the new size only when it draws. A click before that would be undone.
+        await self.js("(() => { const page = document.body; delete page.dataset.drawn; requestAnimationFrame(() => requestAnimationFrame(() => { page.dataset.drawn = 'yes'; })); })()")
+        await self.until("document.body.dataset.drawn")
 
     async def test_chats_are_grouped_and_updated_in_place(self) -> None:
         self.assertEqual(await self.js("[...document.querySelectorAll('.grp')].map(e => e.innerText.trim())"), ["shop", "docs", "No project"])
@@ -521,6 +571,28 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("!document.querySelector('.down')", 12)
         self.assertEqual(await self.js("[location.hash, document.activeElement === kept, kept.value, document.querySelector('#notice').hidden]"), ["#/chat/3", True, "Half a sentence", True])
 
+    async def test_it_opens_while_stationcrew_is_stopped(self) -> None:
+        """As an installed app does. The browser itself says whether it could be installed."""
+        await self.until("navigator.serviceWorker.controller && localStorage.getItem('stationcrew.command')", 15)
+        send = lambda method: self.browser.cdp.send(method, {}, self.tab.session)  # noqa: E731
+        manifest = await send("Page.getAppManifest")
+        self.assertEqual((manifest["errors"], json.loads(manifest["data"])["name"]), ([], "stationcrew"))
+        self.assertEqual((await send("Page.getInstallabilityErrors"))["installabilityErrors"], [])
+        # Only the page's own files are kept, never chats, files or the access link.
+        await self.js("caches.keys().then(async names => (await Promise.all(names.map(async n => (await (await caches.open(n)).keys()).map(r => r.url.replace(location.origin, ''))))).flat()).then(all => { window.kept = all; }); 0")
+        await self.until("window.kept")
+        kept = await self.js("window.kept")
+        self.assertIn("/", kept)
+        self.assertEqual([path for path in kept if path != "/" and not path.startswith("/static/app/")], [])
+        self.web.should_exit = True
+        end = time.monotonic() + 15
+        while self.web.started and self.web.servers and any(item.is_serving() for item in self.web.servers) and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        await send("Page.reload")
+        await self.until("document.querySelector('.down')?.open", 15)
+        self.assertEqual(await self.js("document.querySelector('.down code').innerText"), launch.command())
+        self.assertTrue(await self.js("document.fonts.check('16px Inter') && !!document.querySelector('.down .logo')"))
+
     async def test_unread_chats_are_counted(self) -> None:
         news = "[...document.querySelectorAll('.ch .news')].map(e => e.innerText)"
         self.assertEqual(await self.js(news), ["", "", "1 new", ""])
@@ -683,6 +755,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         pick = "(() => { const s = document.querySelector('#model-%s'); s.value = '%s'; s.dispatchEvent(new Event('change')); })()"
         await self.until("document.querySelector('.chip').innerText.includes('Claude Code Opus')")
         await self.js("document.querySelector('.chip').click()")
+        await self.until("document.querySelector('#model-agent')")
         self.assertEqual(await self.js("[...document.querySelectorAll('#model-agent option')].slice(0, 2).map(e => e.innerText)"), ["Master", "Researcher"])
         await self.js(pick % ("agent", "tester"))
         self.assertIn("For Tester in this chat only", await self.js("document.querySelector('.form').innerText"))
@@ -703,6 +776,44 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js(pick % ("model", "haiku"))
         await self.until("[...document.querySelectorAll('#model-agent option')].some(e => e.innerText === 'Researcher: Claude Code Haiku')")
         self.assertEqual(chats.get_chat("6")["models"]["researcher"]["model"], "haiku")
+
+    async def test_agents_that_arrive_after_the_model_menu_opened(self) -> None:
+        late = "{ const real = fetch; window.fetch = async (url, more) => { if (String(url) === '/api/presets') await new Promise((go) => { window.arrive = go; }); return real(url, more); }; }"
+        await self.browser.cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": late}, self.tab.session)
+        await self.browser.navigate(self.tab, f"{self.address}?again")
+        await self.until("document.querySelector('.chip')?.innerText.includes('Claude Code Opus')")
+        await self.js("document.querySelector('.chip').click()")
+        self.assertFalse(await self.js("!!document.querySelector('#model-agent')"))
+        await self.js("document.querySelector('#model-model').focus()")
+        await self.browser.cdp.send("Runtime.evaluate", {"expression": "window.arrive()"}, self.tab.session)
+        await self.until("document.querySelectorAll('#model-agent option').length > 1")
+        self.assertEqual(await self.js("document.activeElement.id"), "model-model")
+        self.assertTrue(await self.js("(() => { const a = document.querySelector('.form').getBoundingClientRect(), b = document.querySelector('.chip').getBoundingClientRect(); return a.bottom <= b.top || a.top >= b.bottom; })()"), "it doesn't cover its button")
+
+    async def test_a_model_saved_while_the_chats_are_read_again(self) -> None:
+        await self.open("1")
+        await self.js("document.querySelector('.chip').click()")
+        # A list read before the choice was saved arrives before the answer does.
+        slow = """(async () => {
+            const real = window.fetch, before = await (await real('/api/chats')).text();
+            let saving = false;
+            window.fetch = async (url, ...more) => {
+                if (saving && url === '/api/chats') return new Response(before, { headers: { 'Content-Type': 'application/json' } });
+                if (!String(url).endsWith('/model')) return real(url, ...more);
+                saving = true;
+                const got = await real(url, ...more);
+                await new Promise((done) => setTimeout(done, 2500));
+                saving = false;
+                return got;
+            };
+            document.body.dataset.slow = 'yes';
+        })()"""
+        await self.browser.cdp.send("Runtime.evaluate", {"expression": slow}, self.tab.session)
+        await self.until("document.body.dataset.slow")
+        await self.js("(() => { const s = window.old = document.querySelector('#model-model'); s.value = 'haiku'; s.dispatchEvent(new Event('change')); })()")
+        await self.wait_for(lambda: (chats.get_chat("1").get("models") or {}).get("master"))
+        await self.until("!window.old.isConnected && document.querySelector('#model-model')")
+        self.assertEqual(await self.js("document.querySelector('#model-model').value"), "haiku")
 
     async def test_how_long_each_agent_worked(self) -> None:
         at = lambda second: {"at": (datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=600 - second)).isoformat()}  # noqa: E731
@@ -849,6 +960,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelector('.log .card.fail button').click()")
         await self.until("!document.querySelector('.log .card.fail button')")
         self.assertEqual(self.sent, [("3", "Try again"), ("5", "Quick question")])
+        self.assertEqual(self.tagged, [["again"], ["again"]])  # what was tagged goes along
 
     async def test_news_is_said_once_and_together(self) -> None:
         await self.open("3")
@@ -995,7 +1107,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_agents_ask_while_another_works(self) -> None:
         self.agents_can()
-        def answered(number: str, alias: str, text: str, asked: int) -> None:
+        def answered(number: str, alias: str, text: str, asked: int, files: list[str]) -> None:
             if self.send_error:
                 raise agents.AgentError(self.send_error)
             self.acted.append(("answer", number, alias, text, asked))
@@ -1267,7 +1379,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         # A browser that knows nothing gets all of it from the server, without the tab of an agent that is gone.
         saved = views.load()["1"]
-        self.assertEqual(saved["layout"], {"wide": False, "panes": [{"tabs": ["crew", "run:tester"], "on": 1}, {"tabs": ["run:implementer"], "on": 0}]})
+        self.assertEqual({key: saved["layout"][key] for key in ("wide", "panes")}, {"wide": False, "panes": [{"tabs": ["crew", "run:tester"], "on": 1}, {"tabs": ["run:implementer"], "on": 0}]})
         saved["layout"]["panes"][0]["tabs"].append("run:gone")
         views.save("1", **saved)
         await self.browser.navigate(self.tab, "about:blank")
@@ -1315,6 +1427,98 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelector('.tooling button').click()")
         await self.until("!document.querySelector('.work').offsetParent && document.querySelector('.log').offsetParent")
 
+    STEPS = "[...document.querySelectorAll('.flow .step')].map(e => [e.querySelector('b').innerText, e.className.split(' ')[1]].join(' '))"
+
+    def flow(self) -> None:
+        """A request with a task that is sent back, two agents at once, and a question."""
+        done = {"outcome": "finished"}
+        self.write("1", [
+            ("user", "you", "Export invoices as a PDF"),
+            ("handoff", "researcher", "Compare the PDF libraries\nand their size", {"runtime": "claude"}), ("result", "researcher", "## Three libraries\nThe small one is enough.", done),
+            ("handoff", "implementer", "Write the export", {"runtime": "codex"}), ("result", "implementer", "Written.\nSTATUS: fix_done", done),
+            ("handoff", "tester", "Test the export", {"runtime": "claude", "by": "implementer"}), ("result", "tester", "December lands in January.\nSTATUS: fix_requested", done),
+            ("handoff", "implementer", "Fix the reported bugs", {"runtime": "codex", "by": "tester", "returned": True}), ("result", "implementer", "Fixed.", done),
+            ("handoff", "tester", "Look at the page", {"batch": 2}), ("handoff", "researcher", "Read the old code", {"batch": 2, "folder": "api"}),
+            ("result", "researcher", "Nothing old is left.", done), ("ask", "tester", "Which month?", {"question": "Which month?", "options": []}),
+            ("answer", "you", "June", {"to": "tester"}), ("handoff", "tester", "Look at the page", {"again": True}), ("result", "tester", "June works.", done),
+            ("reply", "master", "The export **works**."),
+        ])
+
+    async def open_flow(self) -> None:
+        await self.js("document.querySelector('.tooling button[aria-label=Flow]').click()")
+        await self.until("document.querySelector('.flowing')")
+
+    async def test_the_flow_of_a_request(self) -> None:
+        self.working.pop("1")
+        self.flow()
+        await self.size(1440)
+        await self.open("1")
+        await self.open_flow()
+        self.assertEqual(await self.js(self.STEPS), [f"{who} ok" for who in ("Researcher", "Implementer", "Tester", "Implementer", "Tester", "Researcher", "Tester", "Master")])
+        said = await self.js("document.querySelector('.flow').innerText")
+        for text in ("Compare the PDF libraries", "Three libraries", "Codex", "Tester sent it back", "At the same time", "api", "You answered: June", "The export works."):
+            self.assertIn(text, said)
+        self.assertNotIn("STATUS", said)
+        self.assertEqual(await self.js("document.querySelectorAll('.flow .atonce .step').length"), 2)
+        self.assertIn("7 steps", await self.js("document.querySelector('.flowing').parentNode.innerText"))
+        # A step shows what went in and what came out, and stays open while the page is updated.
+        head = "document.querySelectorAll('.did-head')[2]"
+        await self.js(f"{head}.click()")
+        self.assertEqual(await self.js(f"[...{head}.nextSibling.querySelectorAll('h3')].map(e => e.innerText)"), ["Task", "Result"])
+        with chats.LOCK:
+            chats.append_event("1", "user", "you", "Thanks")
+            chats.append_event("1", "reply", "master", "You are welcome")
+        # The newest request is shown by itself, and an older one can be picked.
+        await self.until("document.querySelector('.flowing select')?.checkVisibility() && document.querySelector('.about').innerText === 'Thanks'")
+        self.assertEqual(await self.js(self.STEPS), ["Master ok"])
+        await self.js("(() => { const s = document.querySelector('.flowing select'); s.value = s.options[1].value; s.dispatchEvent(new Event('change')); })()")
+        self.assertEqual(await self.js("document.querySelector('.about').innerText"), "Export invoices as a PDF")
+        # The first run of the implementer is the one before its last.
+        await self.js("document.querySelectorAll('.did-head')[1].click()")
+        await self.js("document.querySelectorAll('.did-head')[1].nextSibling.querySelector('button').click()")
+        await self.until("document.querySelector('.tab[aria-selected=true]').innerText.includes('Implementer')")
+
+    async def test_the_flow_grows_while_agents_work(self) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self.write("1", [("user", "you", "Go"), ("handoff", "tester", "Test it")])
+        self.working["1"] = {"who": "tester", "since": now, "note": "", "queued": False, "all": [{"who": "tester", "since": now}]}
+        await self.size(1440)
+        await self.open("1")
+        await self.open_flow()
+        self.assertEqual(await self.js(self.STEPS), ["Tester run"])
+        await self.js("document.querySelector('.did-head').click()")
+        self.assertTrue(await self.js("!!document.querySelector('.step.run .num').dataset.since"))
+        with chats.LOCK:
+            chats.append_event("1", "result", "tester", "Broken", outcome="finished")
+            self.working["1"] = {"who": "master", "since": now, "note": "", "queued": False, "all": [{"who": "master", "since": now}]}
+        await self.until(f"{self.STEPS}.join() === 'Tester ok,Master run'")
+        self.assertIn("Decides what comes next", await self.js("document.querySelector('.flow').innerText"))
+        self.assertEqual(await self.js("document.querySelector('.did-head').getAttribute('aria-expanded')"), "true")
+        self.assertIn("Broken", await self.js("document.querySelector('.in-out').innerText"))
+        with chats.LOCK:
+            chats.append_event("1", "stopped", "controller", "You stopped this.", outcome="stopped")
+            self.working.pop("1")
+        await self.until(f"{self.STEPS}.join() === 'Tester ok,stationcrew stop'")
+        # Going on after a stop is still the same request, and a new message is a new one.
+        with chats.LOCK:
+            chats.append_event("1", "user", "you", "Go on", again=True)
+            chats.append_event("1", "handoff", "tester", "Test again")
+            chats.append_event("1", "result", "tester", "tester failed: no connection", outcome="failed")
+            chats.append_event("1", "reply", "master", "Not tested")
+        await self.until(f"{self.STEPS}.join() === 'Tester ok,stationcrew stop,Tester fail,Master ok'")
+        self.assertIn("You: Go on", await self.js("document.querySelector('.flow').innerText"))
+        with chats.LOCK:
+            chats.append_event("1", "user", "you", "Something else")
+        await self.until("document.querySelector('.about').innerText === 'Something else'")
+        self.assertEqual(await self.js("document.querySelector('.flow').children.length"), 0)
+
+    async def test_a_chat_without_a_flow(self) -> None:
+        await self.js("location.hash = '#/new'")
+        await self.until("location.hash === '#/new' && !document.querySelector('[aria-current]')")
+        await self.open_flow()
+        self.assertIn("Nothing here yet", await self.js("document.querySelector('.work').innerText"))
+        self.assertFalse(await self.js("document.querySelector('.flowing').checkVisibility()"))
+
     def shop(self) -> Path:
         """Give chat 1 a project folder that really exists."""
         root = self.home / "my shop"
@@ -1341,6 +1545,18 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         find = f"[...document.querySelectorAll('[role=treeitem]')].find(e => e.offsetParent && e.textContent.trim() === {json.dumps(name)})"
         await self.until(find)
         await self.js(f"{find}.click()")
+
+    async def test_files_open_in_the_order_they_were_pressed(self) -> None:
+        self.shop()
+        await self.size(1440)
+        self.write("1", [("user", "you", "Go"), ("reply", "master", "See [one](one.txt), [gone](gone.ts) and [the guide](docs/guide.md).")])
+        await self.open("1")
+        # The answer about the first file comes last.
+        await self.browser.cdp.send("Runtime.evaluate", {"expression": "{ const real = fetch; window.fetch = async (url, more) => { if (String(url).includes('one.txt')) await new Promise((go) => setTimeout(go, 700)); return real(url, more); }; }"}, self.tab.session)
+        await self.js("document.querySelectorAll('.log a[data-path]').forEach((link) => link.click())")
+        await self.until(f"{self.FILE}?.querySelector('.doc')")
+        await asyncio.sleep(1)
+        self.assertEqual(await self.js(self.TABS), ["one.txt", "guide.md*"])
 
     async def test_files_open_from_replies(self) -> None:
         root = self.shop()
@@ -1430,6 +1646,431 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.open("5")
         await self.browser.press(self.tab, "Control+Shift+E")
         await self.until("document.querySelector('.tree')?.innerText.includes('no project folder')")
+
+    ROWS = "[...document.querySelectorAll('[role=treeitem]')].filter(e => e.offsetParent).map(e => e.textContent.trim())"
+
+    async def shops(self) -> tuple[Path, Path]:
+        """Chat 1 in a project with two folders that both have a README.md. Chat 2 only in the second."""
+        web, api = self.home / "web", self.home / "api"
+        for root in (web, api):
+            (root / "src").mkdir(parents=True)
+            (root / "README.md").write_text(f"About {root.name}\n", encoding="utf-8")
+            (root / "src" / "same.ts").write_text(f"{root.name} code\n", encoding="utf-8")
+        (api / "main.go").write_text("go\n", encoding="utf-8")
+        self.folders += [{"path": str(root), "pinned": False, "exists": True} for root in (web, api)]
+        agents.save_config({**agents.load_config(), "projects": [{"id": "p1", "name": "Shop", "folders": [{"path": str(web), "note": ""}, {"path": str(api), "note": ""}]}]})
+        self.chats = [{**item, "project": str(web), "group": "p1"} if item["id"] == "1" else {**item, "project": str(api)} if item["id"] == "2" else item for item in self.chats]
+        await self.size(1440)
+        return web, api
+
+    OPTIONS = "[...document.querySelectorAll('.slash:not([hidden]) [role=option]')].map(e => [...e.querySelectorAll('b, span')].map(p => p.textContent).join(' ') + (e.getAttribute('aria-selected') === 'true' ? '*' : ''))"
+    LABELS = "[...document.querySelectorAll('.comp .ref:not(.coming)')].map(e => e.querySelector('a').textContent + (e.classList.contains('gone') ? '!' : ''))"
+
+    async def test_drafts_from_before_tags_are_kept(self) -> None:
+        # One in this browser that never reached the server, one on the server.
+        await self.browser.navigate(self.tab, f"{self.address}static/app/strings.json")
+        await self.js("localStorage.setItem('stationcrew.drafts', JSON.stringify({ 3: 'Old draft' })); localStorage.removeItem('stationcrew.draftTags')")
+        views.save("2", draft="From the server")
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, f"{self.address}#/chat/3")
+        await self.until("document.querySelector('textarea')?.value === 'Old draft'")
+        await self.open("2")
+        self.assertEqual(await self.js("document.querySelector('textarea').value"), "From the server")
+        self.assertEqual(await self.js(self.LABELS), [])
+
+    async def test_tagging_files_with_the_keyboard(self) -> None:
+        web, api = await self.shops()
+        (web / "a big file.md").write_text("Big\n", encoding="utf-8")
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.js("document.querySelector('textarea').focus()")  # by itself only where there is a mouse
+        await self.type("Compare @sam")
+        await self.until(f"{self.OPTIONS}.length === 2")
+        self.assertEqual(await self.js(self.OPTIONS), ["same.ts web/src*", "same.ts api/src"])
+        await self.browser.press(self.tab, "ArrowDown")
+        await self.browser.press(self.tab, "Enter")
+        self.assertEqual(await self.js(f"[document.querySelector('textarea').value, document.querySelectorAll('.slash:not([hidden])').length, {self.LABELS}]"), ["Compare same.ts ", 0, ["same.tsapi/src"]])
+        # Enter right after the last letter picks the file. It must not send half a name.
+        await self.type("with @big")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.LABELS}.length === 2")
+        await self.type("and @docs-that-do-not-exist me@example.com")
+        self.assertEqual(await self.js(self.OPTIONS), [])
+        self.assertEqual(self.sent, [])
+        text = "Compare same.ts with a big file.md and @docs-that-do-not-exist me@example.com"
+        await self.wait_for(lambda: len((views.load().get("1") or {}).get("tags") or []) == 2)
+        # They stay with the draft, also in another browser.
+        await self.js("localStorage.clear()")
+        await self.reload()
+        await self.until(f"{self.LABELS}.length === 2 && document.querySelector('textarea').value === {json.dumps(text)}")
+        await self.open("2")
+        self.assertEqual(await self.js(self.LABELS), [])
+        await self.open("1")
+        await self.js("document.querySelector('textarea').focus()")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelectorAll('.me .ref').length === 2")
+        self.assertEqual((self.sent, self.tagged), ([("1", text)], [[str(api / "src" / "same.ts"), str(web / "a big file.md")]]))
+        self.assertEqual(await self.js(f"[{self.LABELS}, document.querySelector('textarea').value]"), [[], ""])
+        # In the sent message they open the file.
+        await self.js("document.querySelector('.me .ref a').focus()")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.CODE}?.innerText.includes('api code')")
+
+    async def test_a_tagged_file_that_is_gone_or_not_saved(self) -> None:
+        web, api = await self.shops()
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.js("document.querySelector('.comp .at').click()")
+        await self.until(f"{self.OPTIONS}.length > 4")
+        await self.type("main")
+        await self.until(f"{self.OPTIONS}.join() === 'main.go api*'")
+        await self.js("document.querySelector('.slash [role=option]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }))")
+        await self.type("and @api")
+        await self.until(f"{self.OPTIONS}[0] === 'api*'")
+        await self.browser.press(self.tab, "Enter")
+        self.assertEqual(await self.js(self.LABELS), ["main.goapi", "api"])
+        (api / "main.go").rename(api / "other.go")
+        patch = mock.patch.object(tags, "AGAIN", 0)  # The test is faster than anyone who adds a file and then tags it.
+        patch.start()
+        self.addCleanup(patch.stop)
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.LABELS}[0].endsWith('!') && document.querySelector('.comp .wrong').innerText.includes('Remove it')")
+        self.assertEqual(self.sent, [])
+        await self.js("document.querySelector('.comp .ref button').click()")
+        self.assertEqual(await self.js(f"[{self.LABELS}, document.activeElement.tagName, document.querySelector('.comp .wrong').innerText]"), [["api"], "TEXTAREA", ""])
+        # A file with unsaved text.
+        await self.js("document.querySelector('.comp .ref a').click()")
+        await self.row("other.go")
+        await self.until(f"{self.CODE}")
+        await self.js("[...document.querySelectorAll('.cm-content')].find(e => e.offsetParent).focus()")
+        await self.type("NEW ")
+        await self.until(f"{self.BARS}.length")
+        await self.js("document.querySelector('textarea').focus()")
+        await self.type("@other")
+        await self.until(f"{self.OPTIONS}.length === 1")
+        await self.browser.press(self.tab, "Enter")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('dialog[open]')?.innerText.includes('api/other.go')")
+        await self.browser.press(self.tab, "Escape")
+        await self.until("!document.querySelector('dialog[open]')")
+        self.assertEqual((self.sent, (api / "other.go").read_text(encoding="utf-8")), ([], "go\n"))
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('dialog[open]')")
+        await self.js("document.querySelector('dialog[open] [type=submit]').click()")
+        await self.until("document.querySelectorAll('.me .ref').length === 2")
+        self.assertEqual((api / "other.go").read_text(encoding="utf-8"), "NEW go\n")
+        self.assertEqual(self.tagged, [[str(api), str(api / "other.go")]])
+
+    async def test_tagging_from_files_and_from_the_editor(self) -> None:
+        web, api = await self.shops()
+        (api / "src" / "same.ts").write_text("".join(f"line {n}\n" for n in range(1, 9)), encoding="utf-8")
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.js("document.querySelector('.tooling [aria-label=Files]').click()")
+        # The button in the row, and the menu from the keyboard.
+        api_row = "[...document.querySelectorAll('[role=treeitem]')].find(e => e.offsetParent && e.textContent.trim() === 'api')"
+        await self.until(api_row)
+        await self.js(f"{api_row}.querySelector('.add').dispatchEvent(new MouseEvent('click', {{ bubbles: true }}))")
+        await self.until(f"{self.LABELS}.join() === 'api'")
+        self.assertEqual(await self.js(f"{api_row}.getAttribute('aria-expanded')"), "false")
+        await self.row("api")
+        go = api_row.replace("'api'", "'main.go'")
+        await self.until(go)
+        await self.js(f"{go}.focus(); {go}.dispatchEvent(new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true }}))")
+        await self.menu("Add to message")
+        self.assertEqual(await self.js(self.LABELS), ["api", "main.goapi"])
+        self.assertTrue(await self.js(f"document.activeElement === {go}"))
+        # Lines of a file outside the main folder, with changes that are not saved.
+        src = api_row.replace("'api'", "'src'")
+        await self.until(src)
+        await self.js(f"{src}.click()")
+        await self.row("same.ts")
+        await self.until(f"{self.CODE}?.innerText.includes('line 8')")
+        add = "[...document.querySelectorAll('.own button')].find(e => e.offsetParent && /^Add/.test(e.title))"
+        await self.js(f"{add}.click()")
+        self.assertEqual((await self.js(self.LABELS))[2:], ["same.tsapi/src"])
+        await self.js("[...document.querySelectorAll('.cm-content')].find(e => e.offsetParent).focus()")
+        await self.browser.press(self.tab, "Control+Home")
+        await self.type("NEW ")
+        await self.browser.press(self.tab, "ArrowDown")
+        await self.browser.press(self.tab, "Home")
+        # Down twice ends at the start of line 4, which is not meant.
+        await self.browser.press(self.tab, "Shift+ArrowDown")
+        await self.browser.press(self.tab, "Shift+ArrowDown")
+        await self.js(f"{add}.dispatchEvent(new PointerEvent('pointerenter'))")
+        self.assertEqual(await self.js(f"{add}.title"), "Add lines 2 to 3 to message")
+        await self.js(f"{add}.click(); {add}.click()")
+        self.assertEqual((await self.js(self.LABELS))[2:], ["same.tsapi/src", "same.ts:2-3api/src"])
+        await self.wait_for(lambda: ((views.load().get("1") or {}).get("tags") or [{}])[-1].get("text") == "line 2\nline 3")
+        await self.js("document.querySelector('textarea').focus()")
+        await self.type("Why?")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('dialog[open]')")
+        self.assertEqual((await self.js("document.querySelector('dialog[open] p').innerText")).count("same.ts"), 1)
+        await self.js("[...document.querySelectorAll('dialog[open] button')].find(e => e.innerText === 'Send without saving').click()")
+        await self.until("document.querySelectorAll('.me .ref').length === 4")
+        same = str(api / "src" / "same.ts")
+        self.assertEqual(self.tagged, [[str(api), str(api / "main.go"), same, {"path": same, "lines": (2, 3), "text": "line 2\nline 3"}]])
+        # The label in the sent message goes to the line.
+        await self.js("[...document.querySelectorAll('.me .ref a')].at(-1).click()")
+        await self.until(f"{self.CODE}.querySelector('.cm-at')?.innerText === 'line 2'")
+
+    async def test_tagging_in_an_answer(self) -> None:
+        web, api = await self.shops()
+        answered: list[tuple[Any, ...]] = []
+        def answer(number: str, who: str, text: str, asked: int, files: list[str]) -> None:
+            answered.append((number, who, text, files))
+            chats.append_event(number, "answer", "you", text, to=who, **agents.shown_tags(agents.check_tags(agents.chat_folders(chats.get_chat(number)), files)))
+            self.jobs[number] = []
+        patch = mock.patch.object(agents, "answer_job", side_effect=answer)
+        patch.start()
+        self.addCleanup(patch.stop)
+        n = chats.append_event("1", "ask", "tester", "Which file?", question="Which file?", options=[])["n"]
+        self.jobs["1"] = [{"who": "tester", "state": "asking", "question": "Which file?", "options": [], "asked": n, "text": "Test"}]
+        await self.reload()
+        await self.until("document.querySelector('.log .card button')")
+        await self.js("document.querySelector('.log .card button').click()")
+        await self.type("This @main")
+        await self.until(f"{self.OPTIONS}.length === 1")
+        # Escape closes the list first, and then the answer.
+        await self.browser.press(self.tab, "Escape")
+        self.assertEqual(await self.js(f"[{self.OPTIONS}.length, document.activeElement.value]"), [0, "This @main"])
+        await self.type(".")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('.card .ref a')?.textContent === 'main.goapi'")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('.said .ref')")
+        self.assertEqual(answered, [("1", "tester", "This main.go", [str(api / "main.go")])])
+
+    # Files as the browser hands them over: {name: content}, or a picture.
+    GIVE = """(kind, target, files, text = '') => {
+        const data = new DataTransfer(), png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), c => c.charCodeAt(0));
+        for (const [name, content] of files) data.items.add(new File([content ?? png], name, { type: content ? 'text/plain' : 'image/png' }));
+        if (text) data.setData('text/plain', text);
+        const node = document.querySelector(target), more = { bubbles: true, cancelable: true };
+        if (kind === 'pick') { node.files = data.files; node.dispatchEvent(new Event('change', more)); return true; }
+        return node.dispatchEvent(kind === 'paste' ? new ClipboardEvent('paste', { ...more, clipboardData: data }) : new DragEvent(kind, { ...more, dataTransfer: data }));
+    }"""
+
+    async def give(self, kind: str, target: str, *files: tuple[str, str | None], text: str = "") -> bool:
+        """Returns False when the page took the files and stopped the browser from doing something with them."""
+        return await self.js(f"({self.GIVE})({json.dumps(kind)}, {json.dumps(target)}, {json.dumps(files)}, {json.dumps(text)})")
+
+    async def test_attaching_files(self) -> None:
+        web, _ = await self.shops()
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.js("document.querySelector('.comp textarea').focus()")
+        # Text that comes with a picture of itself is pasted as text.
+        self.assertTrue(await self.give("paste", ".comp textarea", ("image.png", None), text="A1\tB1"))
+        self.assertFalse(await self.give("paste", ".comp textarea", ("image.png", None)))
+        await self.until(f"{self.LABELS}.length === 1 && document.querySelector('.comp .ref img')?.naturalWidth === 1")
+        self.assertRegex((await self.js(self.LABELS))[0], r"^screenshot \d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d\.png$")
+        # While files are over the page, the box says where to drop them. Elsewhere nothing happens to the page.
+        self.assertFalse(await self.give("dragover", ".log", ("a.txt", "one")))
+        self.assertTrue(await self.js("!!document.querySelector('.comp .drop').offsetParent"))
+        self.assertFalse(await self.give("drop", ".log", ("a.txt", "one")))
+        self.assertFalse(await self.js("!!document.querySelector('.comp .drop').offsetParent"))
+        self.assertFalse(await self.give("drop", ".comp textarea", ("a.txt", "one")))
+        await self.give("pick", ".comp input[type=file]", ("a.txt", "two"), ("gone.txt", "three"))
+        await self.until(f"{self.LABELS}.slice(1).join() === 'a.txt,a.txt,gone.txt'")
+        self.assertIn("providers can read it", await self.js("document.querySelector('.comp .copies').innerText"))
+        await self.wait_for(lambda: len((views.load().get("1") or {}).get("tags") or []) == 4)
+        gone = views.load()["1"]["tags"][3]
+        # They stay with their own chat, also in another browser.
+        await self.open("2")
+        self.assertEqual(await self.js(self.LABELS), [])
+        await self.open("1")
+        await self.js("localStorage.clear()")
+        await self.reload()
+        await self.until(f"{self.LABELS}.length === 4")
+        attachments.discard(gone["attached"])
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.type("Look")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.LABELS}[3]?.endsWith('!') && document.querySelector('.comp .wrong').innerText.includes('attach it again')")
+        self.assertEqual(self.sent, [])
+        await self.js("[...document.querySelectorAll('.comp .ref button')].at(-1).click()")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelectorAll('.me .ref').length === 3 && document.querySelector('.me .ref img').naturalWidth === 1")
+        self.assertEqual(await self.js(self.LABELS), [])
+        self.assertEqual(await self.js("[...document.querySelectorAll('.me .ref')].slice(1).map(e => e.innerText.trim())"), ["a.txt", "a (2).txt"])
+        folder = Path(chats.get_chat("1")["attachments"])
+        self.assertTrue(folder.is_relative_to(web / ".stationcrew"))
+        self.assertEqual((folder / "a (2).txt").read_text(encoding="utf-8"), "two")
+        await self.js("[...document.querySelectorAll('.me .ref a')].at(-1).click()")
+        await self.until(f"{self.CODE}?.innerText.includes('two')")
+
+    async def test_attaching_waits_for_the_copy_and_can_be_taken_back(self) -> None:
+        await self.shops()
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        free, real = threading.Event(), attachments._Upload
+        self.addCleanup(free.set)
+
+        def slow(file: Any) -> Any:
+            upload = real(file)
+            write = upload.write
+            upload.write = lambda part: (free.wait(20), write(part))
+            return upload
+
+        patch = mock.patch.object(attachments, "_Upload", side_effect=slow)
+        patch.start()
+        self.addCleanup(patch.stop)
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.type("Look")
+        await self.give("drop", ".comp textarea", ("a.txt", "one"), ("b.txt", "two"))
+        coming = "[...document.querySelectorAll('.comp .coming b')].map(e => e.textContent).join()"
+        await self.until(f"{coming} === 'a.txt,b.txt'")
+        await self.js("[...document.querySelectorAll('.comp .coming button')].at(-1).click()")
+        await self.browser.press(self.tab, "Enter")
+        await asyncio.sleep(0.3)
+        self.assertEqual((self.sent, await self.js(coming)), ([], "a.txt"))
+        free.set()
+        await self.until("document.querySelectorAll('.me .ref').length === 1")
+        self.assertEqual([len(files) for files in self.tagged], [1])
+        # A copy that fails leaves the message where it is.
+        with mock.patch.object(attachments, "receive", side_effect=attachments.AttachError("The disk is full.")):
+            await self.type("Again")
+            await self.give("drop", ".comp textarea", ("c.txt", "one"))
+            await self.until("document.body.innerText.includes('The disk is full.')")
+        self.assertEqual(await self.js("[document.querySelector('.comp textarea').value, document.querySelectorAll('.comp .ref').length]"), ["Again", 0])
+
+    async def test_attaching_in_an_answer(self) -> None:
+        await self.shops()
+        got: list[Any] = []
+        patch = mock.patch.object(agents, "answer_job", side_effect=lambda number, who, text, asked, files: got.append(files))
+        patch.start()
+        self.addCleanup(patch.stop)
+        n = chats.append_event("1", "ask", "tester", "Which?", question="Which?", options=[])["n"]
+        self.jobs["1"] = [{"who": "tester", "state": "asking", "question": "Which?", "options": [], "asked": n, "text": "Test"}]
+        await self.reload()
+        await self.until("document.querySelector('.log .card button')")
+        waiting = lambda: len(list(attachments._waiting().iterdir()))  # noqa: E731
+        for giving_up in (True, False):
+            await self.js("document.querySelector('.log .card button').click()")
+            await self.type("This")
+            await self.give("paste", ".card .reply input.in", ("image.png", None))
+            await self.until("document.querySelector('.card .ref img')")
+            self.assertEqual(waiting(), 1)
+            await self.browser.press(self.tab, "Escape" if giving_up else "Enter")
+            if giving_up:
+                await self.wait_for(lambda: waiting() == 0)
+        await self.wait_for(lambda: got)
+        self.assertEqual(list(got[0][0]), ["attached"])
+
+    async def test_attaching_to_a_new_chat_without_a_project(self) -> None:
+        await self.js("location.hash = '#/'")
+        await self.until("document.querySelector('.start')?.offsetParent")
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.give("paste", ".comp textarea", ("image.png", None))
+        await self.until(f"{self.LABELS}.length === 1")
+        await self.wait_for(lambda: (views.load().get("new") or {}).get("tags"))
+        await self.type("Look")
+        with mock.patch.object(chats, "create_chat", side_effect=lambda message, project: CREATE_CHAT(message, None)):
+            await self.browser.press(self.tab, "Enter")
+            await self.wait_for(lambda: self.sent)
+        self.assertEqual(self.sent, [(None, "Look")])
+        await self.until(f"{self.LABELS}.length === 0")
+
+    async def reload(self) -> None:
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, f"{self.address}#/chat/1")
+
+    async def test_unsaved_text_from_earlier_versions_is_found_again(self) -> None:
+        web, api = await self.shops()
+        key = lambda root, path: json.dumps(f"stationcrew.edit:{root}\n{path}")  # noqa: E731
+        edit = lambda text, base: json.dumps(json.dumps({"text": text, "base": base, "version": files._version(base.encode())}))  # noqa: E731
+        # One only in this browser, one only on the server, and two for the same file from two projects.
+        await self.js(f"localStorage.setItem({key(web, 'README.md')}, {edit('Mine web', 'About web' + chr(10))})")
+        await self.js(f"localStorage.setItem({key(web, str(api / 'main.go'))}, {edit('Mine go', 'go' + chr(10))})")
+        await self.js(f"localStorage.setItem({key(api, 'main.go')}, {edit('Other go', 'go' + chr(10))})")
+        files.keep_edit(str(api), "README.md", "Mine api", "About api\n", files._version(b"About api\n"))
+        views.save("1", layout={"wide": False, "panes": [{"tabs": ["file:README.md", f"file:{api / 'main.go'}", f"file:{api / 'README.md'}"], "on": 1}]})
+        await self.reload()
+        await self.until(f"{self.CODE}?.innerText.includes('go')")
+        self.assertIn(await self.js(f"{self.CODE}.innerText.trim().split(String.fromCharCode(10)).at(-1)"), ["Mine go", "Other go"])
+        self.assertEqual(await self.js("document.querySelectorAll('.work:not(.manage) .unsaved').length"), 3)
+        self.assertEqual(await self.js("Object.keys(localStorage).filter(k => k.startsWith('stationcrew.edit:') && k.includes(String.fromCharCode(10))).length"), 1, "the second text for the same file waits")
+        for n, text in ((0, "Mine web"), (2, "Mine api")):
+            await self.js(f"document.querySelectorAll('.work:not(.manage) [role=tab]')[{n}].click()")
+            await self.until("[...document.querySelectorAll('[aria-label=Edit]')].some(e => e.offsetParent)")
+            await self.js("[...document.querySelectorAll('[aria-label=Edit]')].find(e => e.offsetParent).click()")
+            await self.until(f"{self.CODE}?.innerText.includes('{text}')")
+
+    async def test_files_of_a_project_with_several_folders(self) -> None:
+        web, api = await self.shops()
+        self.write("1", [("user", "you", "Go"), ("reply", "master", "See `README.md`, `api/README.md`, `main.go:1` and `same.ts`.")])
+        await self.reload()
+        await self.until("document.querySelectorAll('.log a[data-path]').length === 4")
+        # Each folder is a row, and its files are below it.
+        await self.browser.press(self.tab, "Control+Shift+E")
+        await self.until(f"{self.ROWS}.join() === 'web,api'")
+        await self.row("api")
+        await self.until(f"{self.ROWS}.join() === 'web,api,src,main.go,README.md'")
+        await self.js("[...document.querySelectorAll('[role=treeitem]')].find(e => e.textContent === 'main.go').focus()")
+        await self.browser.press(self.tab, "ArrowLeft")
+        self.assertEqual(await self.js("document.activeElement.textContent"), "api")
+        # Search looks in both and names the folder.
+        await self.js("(e => { e.value = 'readme'; e.dispatchEvent(new Event('input')); })([...document.querySelectorAll('.tree input')].find(e => e.offsetParent))")
+        await self.until(f"{self.ROWS}.sort().join() === 'api/README.md,web/README.md'")
+        await self.row("api/README.md")
+        await self.until(f"{self.FILE}?.innerText.includes('About api')")
+        tabs = "[...document.querySelectorAll('.work:not(.manage) [role=tab]')].map(e => e.innerText.replace(/\\s+/g, ' ').trim() + (e.ariaSelected === 'true' ? '*' : ''))"
+        self.assertEqual(await self.js(tabs), ["README.md*"])
+        # A name that fits several files asks. Cancel opens nothing.
+        links = "[...document.querySelectorAll('.log a[data-path]')]"
+        await self.js(f"{links}[0].click()")
+        await self.until("document.querySelector('dialog h2')?.innerText === 'Which README.md?'")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.choice button')].map(e => e.textContent.trim())"), ["web/README.md", "api/README.md"])
+        await self.js("[...document.querySelectorAll('dialog button')].at(-1).click()")
+        await self.until("!document.querySelector('dialog')")
+        self.assertEqual(await self.js(tabs), ["README.md*"])
+        await self.js(f"{links}[0].click()")
+        await self.until("document.querySelector('.choice button')")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.FILE}?.innerText.includes('About web')")
+        self.assertEqual(await self.js(tabs), ["README.md api", "README.md web*"])
+        self.assertIn("api/README.md", await self.js("document.querySelector('.work:not(.manage) [role=tab]').title"))
+        # The folder's name in the link is enough, and the file does not open twice.
+        await self.js(f"{links}[1].click()")
+        await self.until(f"{tabs}.join() === 'README.md api*,README.md web'")
+        await self.js(f"{links}[2].click()")
+        await self.until(f"{tabs}.join() === 'README.md api,README.md web,main.go*'")
+        # The palette names the folder too.
+        await self.browser.press(self.tab, "Control+k")
+        await self.type("same")
+        await self.until("[...document.querySelectorAll('.pal li')].filter(e => /(web|api).src.same.ts/.test(e.innerText)).length === 2")
+        await self.browser.press(self.tab, "Escape")
+        # Text typed here is there in the other project as well, and saving it there is enough.
+        await self.write_here("My ")
+        await self.eventually(lambda: self.kept() == ["My go\n"], "the server has the unsaved text")
+        await self.open("2")
+        await self.browser.press(self.tab, "Control+Shift+E")
+        await self.until(f"{self.ROWS}.length === 3")
+        await self.row("main.go Unsaved")
+        await self.until(f"{self.CODE}?.innerText.includes('My go')")
+        await self.browser.press(self.tab, "Control+s")
+        await self.eventually(lambda: (api / "main.go").read_text(encoding="utf-8") == "My go\n", "saved")
+        await self.open("1")
+        await self.until(f"{self.CODE}?.innerText.includes('My go') && !document.querySelector('.work:not(.manage) .unsaved')")
+        # A folder that is gone stays in the list, in red.
+        shutil.rmtree(web / "src")
+        web.rename(self.home / "moved")
+        await self.js("[...document.querySelectorAll('[aria-label=\"Show files\"]')].find(e => e.offsetParent).click()")
+        await self.until("[...document.querySelectorAll('[role=treeitem].bad')].some(e => e.offsetParent && e.title.startsWith('Missing'))")
+
+    async def test_tabs_keep_their_files_when_the_main_folder_changes(self) -> None:
+        web, api = await self.shops()
+        views.save("1", layout={"wide": False, "root": str(web), "panes": [{"tabs": ["file:README.md", f"file:{api / 'README.md'}"], "on": 0}]})
+        await self.reload()
+        await self.until(f"{self.FILE}?.innerText.includes('About web')")
+        cfg = agents.load_config()
+        cfg["projects"][0]["folders"].reverse()
+        agents.save_config(cfg)
+        self.chats = [{**item, "project": str(api)} if item["id"] == "1" else item for item in self.chats]
+        await self.eventually(lambda: views.load()["1"]["layout"]["panes"][0]["tabs"] == [f"file:{web / 'README.md'}", "file:README.md"], "the tabs name the same files")
+        await self.until(f"{self.FILE}?.innerText.includes('About web')")
 
     async def bar(self, label: str) -> None:
         """Press a button in the lines above the file."""
@@ -1686,6 +2327,60 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await self.until(f"JSON.stringify({shown}) === {json.dumps(json.dumps(tabs, separators=(',', ':')))}")
         self.assertEqual([item["alive"] for item in shared.listed()], [True, True])
 
+    async def test_terminals_in_several_folders(self) -> None:
+        web, api = await self.shops()
+        shell = [shutil.which("powershell"), "-NoLogo", "-NoProfile"] if sys.platform == "win32" else ["/bin/sh"]
+        patch = mock.patch.object(terminals, "shell", return_value=shell)
+        patch.start()
+        self.addCleanup(patch.stop)
+        shared = server.app.state.terminals
+        tabs = "[...document.querySelectorAll('.work:not(.manage) [role=tab]')].map(e => e.innerText.replace(/\\s+/g, ' ').trim() + (e.ariaSelected === 'true' ? '*' : '')).join()"
+        foot = "[...document.querySelectorAll('.note.foot')].find(e => e.offsetParent)?.querySelector('.grow')"
+        text = "[...document.querySelectorAll('.screen')].find(e => e.offsetParent)?.querySelector('.xterm-rows')?.innerText.replaceAll('\\xa0', ' ')"
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.until(f"{tabs} === ''")
+        # It asks for the folder. Cancel opens nothing.
+        await self.browser.press(self.tab, "Control+j")
+        await self.until("document.querySelector('dialog h2')?.innerText === 'Open a terminal in which folder?'")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.choice button')].map(e => e.textContent.trim())"), ["web", "api"])
+        await self.js("[...document.querySelectorAll('dialog button')].at(-1).click()")
+        await self.until("!document.querySelector('dialog')")
+        self.assertEqual(shared.listed(), [])
+        await self.browser.press(self.tab, "Control+j")
+        await self.until("document.querySelector('.choice')")
+        await self.js("[...document.querySelectorAll('.choice button')][1].click()")
+        await self.until(f"{tabs} === 'Terminal api*' && {foot}?.innerText === 'api'")
+        await self.js("[...document.querySelectorAll('.own [aria-label=\"New terminal\"]')].find(e => e.offsetParent).click()")
+        await self.until("document.querySelector('.choice')")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{tabs} === 'Terminal api,Terminal web*' && {foot}.title === {json.dumps(str(web))}")
+        self.assertEqual([item["root"] for item in shared.listed()], [str(api), str(web)])
+        await self.until(f"{text}?.trim()", 20)
+        await self.type("echo in-$((Get-Location | Split-Path -Leaf))" if sys.platform == "win32" else "echo in-$(basename $PWD)")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{text}.includes('in-web')", 20)
+
+        async def restart() -> None:
+            await shared.stop()
+            server.app.state.terminals = terminals.Terminals()
+
+        # After a restart both are back, each with its folder and what it showed.
+        await self.browser.navigate(self.tab, "about:blank")
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(restart(), shared.loop))
+        await self.reload()
+        await self.until(f"{tabs} === 'Terminal api,Terminal web*' && {foot}?.innerText === 'web' && {text}?.trim()", 20)
+        self.assertIn("in-web", "".join(item.text for item in server.app.state.terminals.all.values()))
+        # A chat that only has the second folder shows only that one, and doesn't ask.
+        await self.open("2")
+        await self.browser.press(self.tab, "Control+j")
+        await self.until(f"{tabs} === 'Terminal*' && {foot}?.innerText === 'api'")
+        await self.js("[...document.querySelectorAll('.own [aria-label=\"New terminal\"]')].find(e => e.offsetParent).click()")
+        await self.until(f"{tabs} === 'Terminal,Terminal 2*'")
+        await self.open("1")
+        await self.js("document.querySelector('[aria-label=\"Close Terminal web\"]').click()")
+        await self.until("document.querySelector('.toast')?.innerText.includes('Closed Terminal web')")
+
     async def test_using_a_live_page(self) -> None:
         class Site(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -1774,6 +2469,117 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             # The page rearranges itself just after the window changes.
             await self.until(f"document.documentElement.dataset.docked === '{str(width < 1000).lower()}' && document.documentElement.scrollWidth <= innerWidth")
 
+
+    async def test_a_new_chat_has_its_tools_before_the_first_message(self) -> None:
+        class Site(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<title>Orders</title>")
+
+            def log_message(self, *_: Any) -> None:
+                pass
+
+        site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        shared = server.app.state.browser
+        root, other = self.shop(), self.home / "other"
+        other.mkdir()
+        (other / "one.txt").write_text("Another one\n", encoding="utf-8")
+        self.folders.append({"path": str(other), "pinned": False, "exists": True})
+        self.set_default(str(root))
+        tool = "document.querySelector('.tooling [aria-label={}]').click()"
+        names = "[...document.querySelectorAll('.tooling button')].filter(e => e.offsetParent).map(e => e.ariaLabel)"
+        for width in (390, 1440):
+            await self.size(width)
+            await self.js("location.hash = '#/new'")
+            await self.until("document.querySelector('.start h1')?.innerText.endsWith('my shop?')")
+            self.assertEqual((await self.js(names))[-5:], ["Files", "Browser", "Terminal", "Crew", "Flow"])
+        # Files: a file is tagged in the tree, and another one opened.
+        await self.js(tool.format("Files"))
+        row = "[...document.querySelectorAll('[role=treeitem]')].find(e => e.offsetParent && e.textContent.trim() === 'one.txt')"
+        await self.until(row)
+        self.assertTrue(await self.js("!!document.querySelector('.start h1').offsetParent"))
+        await self.js(f"{row}.querySelector('.add').dispatchEvent(new MouseEvent('click', {{ bubbles: true }}))")
+        await self.until(f"{self.LABELS}.join() === 'one.txt'")
+        await self.row("one.txt")
+        await self.until(f"{self.TEXT}.includes('One <b>1</b>')")
+        # The crew is the team that can help. Nobody has a run to open yet.
+        await self.js(tool.format("Crew"))
+        await self.until("document.querySelectorAll('.work .list .li').length > 1")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.work .list .open')].filter(e => !e.disabled).length"), 0)
+        # A page opened now is there for the agents later.
+        await self.js(tool.format("Browser"))
+        await self.until("document.querySelector('.web')?.innerText.includes('Enter a web address')")
+        await self.js("document.querySelector('.addr input').focus()")
+        await self.type(f"127.0.0.1:{site.server_address[1]}/")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('canvas')?.getAttribute('aria-label') === 'Page: Orders'", 30)
+        # With the full width, only the message box is left of the chat.
+        await self.js("document.querySelector('[aria-label=\"Full width, chat below\"]').click()")
+        await self.until("document.documentElement.dataset.docked === 'true'")
+        self.assertFalse(await self.js("!!document.querySelector('.start h1')?.offsetParent"))
+        await self.js("document.querySelector('[aria-label=\"Chat beside the work\"]').click()")
+        await self.until("document.querySelector('.start h1').offsetParent")
+        # Another project never shows this one's files, and they are back with it.
+        tabs = await self.js(self.TABS)
+        self.assertEqual(tabs, ["one.txt", "Crew", "Browser*"])
+        self.set_default(str(other))
+        await self.until(f"{self.TABS}.join() === 'Crew,Browser*'")
+        await self.js(tool.format("Files"))
+        await self.row("one.txt")
+        await self.until(f"{self.TEXT}.includes('Another one')")
+        self.set_default(str(root))
+        await self.until(f"{self.TABS}.join() === {json.dumps(','.join(tabs))}")
+        # A reload brings it all back.
+        await asyncio.sleep(0.6)
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, self.address)
+        await self.until(f"{self.TABS}.join() === {json.dumps(','.join(tabs))} && {self.LABELS}.join() === 'one.txt'")
+        await self.until("document.querySelector('canvas')?.getAttribute('aria-label') === 'Page: Orders'")
+        # The first message takes everything along to the chat it makes.
+        await self.js("window.kept = document.querySelector('.web'); document.querySelector('textarea').focus()")
+        await self.type("Look at this")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("/^#.chat/.test(location.hash) && document.querySelector('.me')")
+        number = await self.js("location.hash.split('/').at(-1)")
+        self.assertEqual(self.tagged, [[str(root / "one.txt")]])
+        await self.until(f"{self.TABS}.join() === {json.dumps(','.join(tabs))}")
+        self.assertTrue(await self.js("kept === document.querySelector('.web')"))
+        self.assertEqual({key for key, space in shared.spaces.items() if space.pages}, {(number, "You")})
+        await self.until("document.querySelector('canvas').offsetParent && document.querySelector('canvas').getAttribute('aria-label') === 'Page: Orders'")
+        # The next new chat starts empty.
+        await self.js("location.hash = '#/new'")
+        await self.until("document.querySelector('.start h1').offsetParent && !document.querySelector('.work').offsetParent")
+        self.assertEqual(await self.js(self.LABELS), [])
+        await self.open(number)
+        await self.until(f"{self.TABS}.join() === {json.dumps(','.join(tabs))}")
+
+    async def test_a_terminal_in_a_new_chat(self) -> None:
+        root = self.shop()
+        self.set_default(str(root))
+        shell = [shutil.which("powershell"), "-NoLogo", "-NoProfile"] if sys.platform == "win32" else ["/bin/sh"]
+        patch = mock.patch.object(terminals, "shell", return_value=shell)
+        patch.start()
+        self.addCleanup(patch.stop)
+        await self.size(390)
+        await self.until("document.querySelector('.start h1')?.innerText.endsWith('my shop?')")
+        await self.browser.press(self.tab, "Control+j")
+        await self.until(f"{self.TABS}.join() === 'Terminal*' && document.querySelector('.screen')?.offsetParent", 20)
+        self.assertEqual([item["root"] for item in server.app.state.terminals.listed()], [str(root)])
+        self.assertTrue(await self.js("document.documentElement.scrollWidth <= innerWidth"))
+        # Back to the start screen, and the message goes to a chat that has the terminal.
+        await self.js("document.querySelector('.tooling button').click()")
+        await self.until("document.querySelector('.start h1').offsetParent")
+        await self.type("Run the tests")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('.me')?.offsetParent")
+        await self.browser.press(self.tab, "Control+j")
+        await self.until(f"{self.TABS}.join() === 'Terminal*' && document.querySelector('.screen')?.offsetParent")
+        self.assertEqual(len(server.app.state.terminals.listed()), 1)
 
     async def test_tabs_and_taking_over(self) -> None:
         class Site(BaseHTTPRequestHandler):

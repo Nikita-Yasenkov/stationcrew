@@ -8,6 +8,23 @@ export async function loadTexts() {
     return res.json();
   }));
   texts = Object.assign({}, ...files);
+  if (AWAY) texts["down.title"] = texts["away.down"];
+}
+
+// The logo is drawn inside the page, so that it has the color of the text around it, and is there when the server is not.
+const logos = {};
+export const loadLogos = () => Promise.all(["combined", "symbol"].map(async (name) => {
+  try {
+    const res = await fetch(`/static/app/logo/${name}.svg`), svg = new DOMParser().parseFromString(await res.text(), "image/svg+xml").documentElement;
+    if (res.ok && svg.localName === "svg") logos[name] = svg;
+  } catch { /* the page works without it */ }
+}));
+export function logo(name, text) {
+  const svg = logos[name] && document.importNode(logos[name], true);
+  if (!svg) return null;
+  svg.setAttribute("class", `logo ${name}`);
+  if (text) { svg.setAttribute("role", "img"); svg.setAttribute("aria-label", text); } else svg.setAttribute("aria-hidden", "true");
+  return svg;
 }
 export const t = (key, values = {}) => (texts[key] ?? key).replace(/\{(\w+)\}/g, (all, name) => values[name] ?? all);
 
@@ -23,12 +40,12 @@ export function el(tag, props = {}, ...children) {
   return node;
 }
 
-const SVG = "http://www.w3.org/2000/svg";
+const SVG = "http://www.w3.org/2000/svg", EXTRA = new Set(["circle", "mic", "volume-2", "volume-x"]);   // in icons-extra.svg
 export function icon(name) {
   const svg = document.createElementNS(SVG, "svg"), use = document.createElementNS(SVG, "use");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("aria-hidden", "true");
-  use.setAttribute("href", `/static/app/icons.svg#i-${name}`);
+  use.setAttribute("href", `/static/app/${EXTRA.has(name) ? "icons-extra" : "icons"}.svg#i-${name}`);
   svg.append(use);
   return svg;
 }
@@ -46,11 +63,15 @@ export function arrange(parent, children) {
   if (focused !== document.activeElement && parent.contains(focused)) focused.focus({ preventScroll: true });
 }
 
+const LONGEST = 12000;   // from another device: without its VPN, a request would hang for a minute
 export async function api(path, body, options = {}) {
-  const res = await fetch("/api/" + path, body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), ...options,
-  });
-  const data = await res.json().catch(() => ({}));
+  let res, data;
+  try {
+    res = await fetch("/api/" + path, { ...(AWAY ? { signal: AbortSignal.timeout(LONGEST) } : {}), ...(body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), ...options,
+    }) });
+    data = await res.json().catch((error) => { if (AWAY && res.ok) throw error; return {}; });
+  } catch (error) { throw AWAY && (!res || res.ok) && !options.signal?.aborted ? new TypeError(error.message) : error; }   // as if there was no connection
   if (!res.ok) {
     const error = new Error(typeof data.detail === "string" ? data.detail : t("app.error"));
     error.status = res.status;
@@ -63,12 +84,19 @@ export const esc = (text) => String(text ?? "").replace(/[&<>"']/g, (c) => ({ "&
 export function load(key) { try { return JSON.parse(localStorage.getItem("stationcrew." + key)); } catch { return null; } }
 export function save(key, value) { try { localStorage.setItem("stationcrew." + key, JSON.stringify(value)); } catch { /* storage is off */ } }
 
+// On another device of the user. Much is refused there, see outside.py.
+export const AWAY = "away" in document.documentElement.dataset;
 export const MAC = /Mac|iP/.test(navigator.platform);
 export const keys = (key, shift) => (MAC ? (shift ? "⌘⇧" : "⌘") : shift ? "Ctrl+Shift+" : "Ctrl+") + key;
 
 export function clock(iso, until) {
   const s = Math.max(0, Math.floor(((until ? new Date(until) : Date.now()) - new Date(iso)) / 1000)), two = (n) => String(n).padStart(2, "0");
   return s < 3600 ? `${Math.floor(s / 60)}:${two(s % 60)}` : `${Math.floor(s / 3600)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+}
+// A time of today, or a day and a time.
+export function moment(at) {
+  const day = new Date(at), today = day.toDateString() === new Date().toDateString();
+  return day.toLocaleString([], today ? { timeStyle: "short" } : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 export const agentName = (alias) => alias ? alias[0].toUpperCase() + alias.slice(1) : "";
 export const plain = (text) => (text || "").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim();

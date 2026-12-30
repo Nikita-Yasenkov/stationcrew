@@ -1,2 +1,6 @@
 * text=auto
 *.cmd text eol=crlf
+# Fonts and tables that must not change, not even in their line ends.
+stationcrew/static/app/lib/pdfjs/** -text
+stationcrew/static/app/lib/xlsx.js -text
+stationcrew/static/app/lib/docx.js -text

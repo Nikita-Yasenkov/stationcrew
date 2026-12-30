@@ -1,5 +1,5 @@
 // A question in the middle of the page. Resolves to null when cancelled, otherwise to the text typed (or ""), and to false for the second choice, no.
-import { t, el } from "./util.js";
+import { t, el, icon } from "./util.js";
 
 export const dialogOpen = () => !!document.querySelector("dialog[open]");
 // A window with something to read.
@@ -20,10 +20,23 @@ export function form({ title, body, yes, off }) {
     box.showModal();
   });
 }
-export function ask({ title, body, yes, no, bad, label, value }) {
+// One of several: items are {icon, label, title}. Resolves to the picked one, or to null.
+export function choose({ title, body, items }) {
+  return new Promise((resolve) => {
+    let picked = null;
+    const box = el("dialog", { class: "dlg", "aria-labelledby": "dialog-title", onclose: () => { box.remove(); resolve(picked); } },
+      el("form", { method: "dialog" }, el("h2", { id: "dialog-title" }, title), body ? el("p", { class: "mute" }, body) : null,
+        el("ul", { class: "rows choice" }, ...items.map((item) => el("li", {}, el("button", { type: "button", title: item.title, onclick: () => { picked = item; box.close(); } }, icon(item.icon), el("span", { class: "el grow" }, item.label))))),
+        el("div", { class: "row end" }, el("button", { class: "tb" }, t("app.cancel")))));
+    document.body.append(box);
+    box.showModal();
+    box.querySelector(".rows button").focus();
+  });
+}
+export function ask({ title, body, yes, no, bad, label, value, stem, max = 120 }) {
   return new Promise((resolve) => {
     let answer = null;
-    const field = label && el("input", { class: "in", type: "text", id: "dialog-field", value, required: true, maxlength: 120, autocomplete: "off" });
+    const field = label && el("input", { class: "in", type: "text", id: "dialog-field", value, required: true, maxlength: max, autocomplete: "off" });
     const form = el("form", { onsubmit: (e) => {
       e.preventDefault();
       if (field && !field.value.trim()) return;
@@ -40,6 +53,6 @@ export function ask({ title, body, yes, no, bad, label, value }) {
     const box = el("dialog", { class: "dlg", "aria-labelledby": "dialog-title", onclose: () => { box.remove(); resolve(answer); } }, form);
     document.body.append(box);
     box.showModal();
-    if (field) { field.focus(); field.select(); }
+    if (field) { field.focus(); field.setSelectionRange(0, stem > 0 ? stem : field.value.length); }   // stem: the length of a file name without its ending
   });
 }

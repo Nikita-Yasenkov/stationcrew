@@ -239,7 +239,7 @@ export function webView() {
     // Pictures are only sent while someone looks.
     rest, end: rest,
     draw({ chat }) {
-      chatId = chat.id;
+      if (chatId !== chat.id) { rest(); chatId = chat.id; }   // a new chat has its own id once it is sent
       working = (chat.working?.all || []).map((agent) => agent.who);
       if (!socket && !retry) connect();
       show();

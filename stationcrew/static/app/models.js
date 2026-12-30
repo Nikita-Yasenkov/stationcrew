@@ -33,7 +33,7 @@ function resolve(choice, own) {
 
 // get(who) returns {choice, own}; set(who, choice) saves it; team() lists the agents other than the master.
 export function modelButton(get, set, team) {
-  let who = "master";
+  let who = "master", late = () => {};
   const name = el("span", { class: "el" }), effort = el("span"), gauge = icon("gauge");
   const button = el("button", { type: "button", class: "chip opt", "aria-haspopup": "dialog", "aria-expanded": "false", title: t("chat.model"), onclick: open }, icon("cpu"), name, gauge, effort, icon("chevron-down"));
   const now = (name = "master") => { const { choice, own } = get(name); return resolve(choice, own || (name === "master" ? master : agents.find((agent) => agent.name === name))); };
@@ -45,6 +45,7 @@ export function modelButton(get, set, team) {
     setText(effort, level ? effortName(level) : "");
     gauge.style.display = level ? "" : "none";
     setAttr(button, "aria-label", `${t("chat.model")}: ${text}${level ? ", " + effortName(level) : ""}`);
+    late();
   }
   function open() {
     who = "master";
@@ -55,7 +56,10 @@ export function modelButton(get, set, team) {
       return el("div", { class: "f" }, el("label", { for: `model-${id}` }, label), box);
     };
     const standard = (value) => value ? t("chat.defaultIs", { value }) : t("chat.default");
+    let shown = "";
+    const offered = () => JSON.stringify([team(), offers]);
     function fill() {
+      shown = offered();
       const at = now(who), names = ["master", ...team()], models = offers[at.runtime]?.models || [];
       const providers = Object.keys(NAMES).filter((id) => id === at.runtime || offers[id]?.available);
       const known = at.model && !models.some((model) => model.id === at.model) ? [...models, { id: at.model, label: at.model }] : models;
@@ -71,6 +75,14 @@ export function modelButton(get, set, team) {
         el("p", { class: "mute row" }, icon("message-square"), who === "master" ? t("chat.modelNote") : t("chat.modelNoteFor", { agent: agentName(who) })),
       );
     }
+    // Agents and providers can arrive after the panel was opened.
+    late = () => {
+      if (!panel.isConnected || shown === offered()) return;
+      const at = panel.contains(document.activeElement) && document.activeElement.id, tall = panel.offsetHeight, above = panel.offsetTop < button.getBoundingClientRect().top;
+      fill();
+      if (above) panel.style.top = Math.max(8, panel.offsetTop + tall - panel.offsetHeight) + "px";   // it still ends above its button
+      if (at) panel.querySelector(`#${at}`)?.focus();
+    };
     fill();
     if (openPanel(button, panel)) panel.querySelector("select").focus();
   }

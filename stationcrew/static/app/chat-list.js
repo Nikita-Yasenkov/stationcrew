@@ -1,6 +1,6 @@
 // The chat list: every chat, grouped by project. Rows are kept and updated in place.
-import { t, el, icon, iconButton, setText, setAttr, arrange, clock, leaf, parts, agentName, plain, load, save } from "./util.js";
-import { showStatus, chatStatus, questions, questionText, held, silent, silentText, signs, signText, pagesOf, pageText } from "./status.js";
+import { t, el, icon, iconButton, setText, setAttr, arrange, clock, leaf, parts, agentName, plain, load, save, AWAY } from "./util.js";
+import { showStatus, chatStatus, needsYou, questions, questionText, held, silent, silentText, signs, signText, pagesOf, pageText } from "./status.js";
 
 const newsText = (n) => n ? t("list.unread", { n }) : "";
 const pathKey = (path) => (/^([a-z]:|\\\\)/i.test(path) ? path.toLowerCase() : path).replaceAll("\\", "/");
@@ -109,7 +109,10 @@ export function chatList(nav, { onNew, manageButtons, onMenu, onFolders, onProje
     const shown = chats.filter(hit), byProject = new Map();
     // A project without chats is listed too, or a new one could not be found again.
     for (const item of projects) if (!chats.some((chat) => chat.group === item.id && !chat.archived) && item.name.toLowerCase().includes(words)) byProject.set(`project ${item.id}`, { several: item, path: item.folders[0].path, chats: [] });
-    for (const chat of shown.filter((c) => !c.archived)) {
+    // Away from the computer, those that wait for the user come first.
+    const urgent = AWAY ? shown.filter(needsYou) : [];
+    if (urgent.length) byProject.set("needs", { path: null, chats: urgent, needs: true });
+    for (const chat of shown.filter((c) => !c.archived && !urgent.includes(c))) {
       const several = projectOf(chat), key = several ? `project ${several.id}` : chat.project ? pathKey(chat.project) : "";
       if (!byProject.has(key)) byProject.set(key, { several, path: chat.project, chats: [] });
       byProject.get(key).chats.push(chat);
@@ -118,10 +121,10 @@ export function chatList(nav, { onNew, manageButtons, onMenu, onFolders, onProje
     const names = new Map();
     for (const key of new Set(chats.filter((c) => !projectOf(c)).map((c) => c.project ? pathKey(c.project) : ""))) { const n = leaf(key).toLowerCase(); names.set(n, (names.get(n) || 0) + 1); }
     arrange(live, [...byProject].map(([key, group]) => {
-      if (!groups.has(key)) groups.set(key, makeGroup(() => { if (!folded.delete(key)) folded.add(key); save("folded", [...folded]); draw(); }, group.several ? "layers" : "folder", group.path && ((button) => onFolders(group.path, group.several?.id || "", button)), () => onNewIn(projects.find((item) => item.id === group.several.id))));
+      if (!groups.has(key)) groups.set(key, makeGroup(() => { if (!folded.delete(key)) folded.add(key); save("folded", [...folded]); draw(); }, group.needs ? "message-circle-question-mark" : group.several ? "layers" : "folder", group.path && ((button) => onFolders(group.path, group.several?.id || "", button)), () => onNewIn(projects.find((item) => item.id === group.several.id))));
       const twin = names.get(leaf(key).toLowerCase()) > 1;
-      const label = group.several ? group.several.name : !group.path ? t("list.noProject") : twin ? parts(group.path).slice(-2).join("/") : leaf(group.path);
-      groups.get(key).draw(label, group.several ? group.several.folders.map((item) => item.path).join("\n") : group.path, group.chats, !!words || !folded.has(key), rowFor, group.several?.folders);
+      const label = group.needs ? t("st.ask") : group.several ? group.several.name : !group.path ? t("list.noProject") : twin ? parts(group.path).slice(-2).join("/") : leaf(group.path);
+      groups.get(key).draw(label, group.several ? group.several.folders.map((item) => item.path).join("\n") : group.path, group.chats, !!words || group.needs || !folded.has(key), rowFor, group.several?.folders);
       return groups.get(key);
     }));
     const archived = shown.filter((c) => c.archived), open = showOld || !!words;

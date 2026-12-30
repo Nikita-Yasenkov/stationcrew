@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Copies PDF.js into stationcrew/static/app/lib/pdfjs/. Only needed to update it: npm ci && npm run build",
+  "type": "module",
+  "scripts": { "build": "node build.js" },
+  "devDependencies": { "pdfjs-dist": "6.5.438" }
+}

@@ -256,7 +256,7 @@ class LoopTests(unittest.TestCase):
         self.assertFalse(loop["active"])
         self.assertEqual(self.turns, [])
         messages = team.thread_messages()
-        self.assertTrue(any("set" in (item.get("text") or "").lower() and "key" in (item.get("text") or "").lower() for item in messages))
+        self.assertTrue(any("OPENAI_API_KEY under Connections, Variables" in (item.get("text") or "") for item in messages))
         self.assertFalse(any("test-key" in (item.get("text") or "") for item in messages))
 
     def test_handoff_asks_user_when_required_api_key_is_missing(self) -> None:

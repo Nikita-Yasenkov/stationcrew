@@ -1,99 +1,121 @@
-// The message box: drafts per chat, the / list, model choice, stop and send. It is built once and never redrawn.
-import { t, el, icon, iconButton, api, keys, setAttr } from "./util.js";
-import { draftOf, setDraft } from "./views.js";
+// The message box: drafts per chat, the lists at / and @, model choice, stop and send. It is built once and never redrawn.
+import { t, el, icon, iconButton, api, keys, AWAY } from "./util.js";
+import { draftOf, setDraft, tagsOf, setTags, setFlow } from "./views.js";
+import { suggest } from "./suggest.js";
+import { tagging, sending as toSend } from "./tags.js";
 import { modelButton, anyReady } from "./models.js";
+import { dictation } from "./dictate.js";
+import { flowPick } from "./flow-pick.js";
 
-export function composer({ onSend, onStop, getModel, setModel, getTeam }) {
-  let key = "", busy = false, sending = false, skills = [], skillsFor = "", at = 0, hidden = false;
-  const box = el("textarea", { rows: 1, "aria-label": t("chat.box"), placeholder: t("chat.box"), "aria-autocomplete": "list", "aria-controls": "slash", autocomplete: "off" });
-  const list = el("div", { class: "pop menu slash", id: "slash", role: "listbox", "aria-label": t("chat.commands"), hidden: true });
+export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam, place }) {
+  const said = new Set();   // the messages that were at least partly spoken
+  let key = "", busy = false, sending = false, skills = [], skillsFor = "", looked = "";
+  const box = el("textarea", { rows: 1, "aria-label": t("chat.box"), placeholder: t("chat.box"), autocomplete: "off" });
+  const tags = tagging({ field: box, place, whose: () => key, get: (id = key) => tagsOf(id), set: (next, id = key) => setTags(id, next), redraw: () => list.draw() });
+  const list = suggest({ field: box, id: "slash", label: t("tag.suggest"), onUse: changed, sources: [{
+    sign: "/",
+    find: /(?:^|\s)\/([^\s/]*)$/,
+    items: (query) => skills.filter((skill) => skill.name.toLowerCase().includes(query.toLowerCase())).map((skill) => ({ text: "/" + skill.name, title: skill.description, parts: () => [el("b", {}, "/" + skill.name), el("span", { class: "mute el" }, skill.description || "")] })),
+  }, tags.source] });
+  const mic = dictation({ field: box, whose: () => key, late: (id, words) => { const text = draftOf(id); setDraft(id, text + (/\S$/.test(text) ? " " : "") + words); }, spoken: (id) => said.add(id) });
+  const flow = flowPick({ field: box, whose: () => key, place, changed: () => { names(); grow(); ready(); }, onAll: onFlows });
   const send = el("button", { type: "submit", class: "ib go", "aria-label": `${t("chat.send")} (Enter)`, title: `${t("chat.send")} (Enter)` }, icon("arrow-up"));
   const stop = iconButton("circle-stop", `${t("chat.stop")} (${keys(".", true)})`, () => { onStop(); box.focus(); }, { class: "ib box", hidden: true });
-  const slash = iconButton("square-slash", t("chat.commands"), () => {
-    if (!list.hidden) { hidden = true; drawList(); return box.focus(); }
-    hidden = false;
-    if (!word()) box.setRangeText(/(^|\s)$/.test(box.value.slice(0, box.selectionStart)) ? "/" : " /", box.selectionStart, box.selectionEnd, "end");
-    box.focus();
-    changed();
-  }, { class: "ib opt" });
+  const slash = iconButton("square-slash", t("chat.commands"), () => list.toggle("/"), { class: "ib opt" });
+  const tag = el("button", { type: "button", class: "ib opt at", "aria-label": t("tag.add"), title: `${t("tag.add")} (@)`, onclick: () => list.toggle("@") }, "@");
   const model = modelButton(getModel, async (who, choice) => { await setModel(who, choice); loadSkills(); }, getTeam);
-  const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, box, el("div", { class: "row tools" }, slash, model.button, el("span", { class: "grow" }), stop, send));
-  const node = el("div", { class: "comp" }, list, form);
+  const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, flow.node, tags.node, box, mic.line, el("div", { class: "row tools" }, tags.clip, tags.input, slash, tag, flow.button, model.button, el("span", { class: "grow" }), mic.button, stop, send));
+  const node = el("div", { class: "comp" }, list.list, form);
+  tags.dropOn(form);
 
-  function grow() { box.style.height = "auto"; box.style.height = Math.min(160, box.scrollHeight) + "px"; box.style.overflowY = box.scrollHeight > 160 ? "auto" : "hidden"; }
-  function ready() { send.disabled = sending || !box.value.trim() || box.disabled; }
+  let measured = true;
+  function grow() {
+    measured = !!box.offsetParent;   // hidden, it has no height yet
+    box.style.height = "auto";
+    if (!measured) return;
+    box.style.height = Math.min(160, box.scrollHeight) + "px";
+    box.style.overflowY = box.scrollHeight > 160 ? "auto" : "hidden";
+  }
+  function names() { box.placeholder = box.disabled ? t("chat.boxOff") : flow.asks() || t("chat.box"); }
+  function ready() { send.disabled = sending || box.disabled || !(box.value.trim() || flow.bare()); }
 
   /* the / list: skills the master's provider has */
   async function loadSkills() {
     const runtime = model.runtime();
-    if (runtime === skillsFor) return;
+    if (AWAY || runtime === skillsFor) return;   // the list at / is not there
     skillsFor = runtime;
-    try { const found = (await api(`skills?runtime=${runtime}`)).skills; if (runtime === skillsFor) { skills = found; drawList(); } } catch { skillsFor = ""; }
+    try { const found = (await api(`skills?runtime=${runtime}`)).skills; if (runtime === skillsFor) { skills = found; list.draw(); } } catch { skillsFor = ""; }
   }
-  const word = () => box.value.slice(0, box.selectionStart).match(/(^|\s)\/([^\s/]*)$/);
-  const matches = () => { const found = word(); return found && !hidden ? skills.filter((skill) => skill.name.toLowerCase().includes(found[2].toLowerCase())) : []; };
-  function drawList() {
-    const found = document.activeElement === box ? matches() : [];
-    at = found.length ? (at + found.length) % found.length : 0;
-    list.hidden = !found.length;
-    list.replaceChildren(...found.map((skill, i) => el("div", { role: "option", id: `slash-${i}`, "aria-selected": String(i === at), title: skill.description, onpointerdown: (e) => { e.preventDefault(); use(skill.name); } },
-      el("b", {}, "/" + skill.name), el("span", { class: "mute el" }, skill.description || ""))));
-    if (found.length) { setAttr(box, "aria-activedescendant", `slash-${at}`); list.children[at].scrollIntoView({ block: "nearest" }); } else box.removeAttribute("aria-activedescendant");
-  }
-  function use(name) {
-    const found = word(), end = box.selectionStart;
-    box.setRangeText(`/${name} `, end - found[2].length - 1, end, "end");
-    changed();
-  }
-  function changed() { setDraft(key, box.value); grow(); ready(); drawList(); }
+  function changed() { if (!box.value.trim()) said.delete(key); setDraft(key, box.value); grow(); ready(); }
 
   async function submit() {
+    if (mic.on()) { mic.finish(); return; }   // the last words are still coming, and nothing is sent unseen
     const text = box.value.trim(), from = key;
-    if (!text || sending || box.disabled) return;
+    if (!(text || flow.bare()) || sending || box.disabled || !flow.ready()) return;
     sending = true;
     ready();
-    const sent = await onSend(text);
+    let files = [], sent = false;
+    if (await tags.ready() && from === key) { files = tagsOf(from); sent = await onSend(text, toSend(files), said.has(from), files, flow.sending()); }
     sending = false;
     if (sent) {
+      said.delete(from);
+      setFlow(from, null);
+      flow.draw();
+      names();
       // Keep anything typed while it was being sent.
       const now = from === key ? box.value : draftOf(from), rest = now.trim() === text ? "" : now;
       setDraft(from, rest);
+      setTags(from, tagsOf(from).filter((file) => !files.includes(file)));
+      tags.draw();
       if (from === key) { box.value = rest; grow(); }
     }
     ready();
   }
-  box.addEventListener("input", () => { hidden = false; at = 0; changed(); });
-  box.addEventListener("blur", drawList);
-  box.addEventListener("click", drawList);
+  box.addEventListener("input", changed);
   box.addEventListener("keydown", (e) => {
     if (e.isComposing) return;
-    if (!list.hidden) {
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); at += e.key === "ArrowDown" ? 1 : -1; return drawList(); }
-      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return use(matches()[at].name); }
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); hidden = true; return drawList(); }
-    }
+    if (list.key(e) || mic.key(e)) return;
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
   });
 
   return {
     node,
-    // On a phone this opens the keyboard, so there only when the user asked for it.
-    focus(asked) { if (asked || matchMedia("(hover: hover)").matches) box.focus(); },
+    // On a phone this opens the keyboard, so there only when the user asked for it. Away from the computer, they tap it.
+    focus(asked) { if ((asked && !AWAY) || matchMedia("(hover: hover)").matches) box.focus(); },
     // A new chat keeps its draft under "new".
     open(name) {
       if (name === key) return;
+      mic.finish();   // what is still coming goes to the message it was meant for
       key = name;
       box.value = draftOf(name);
-      hidden = true;
-      grow(); ready(); drawList(); model.draw();
+      grow(); ready(); list.hide(); tags.draw(); model.draw(); flow.draw(); names();
     },
+    // Another window went on with the same message.
+    follow() {
+      if (box.value !== draftOf(key)) { box.value = draftOf(key); grow(); ready(); }
+      tags.draw();
+      flow.draw();
+      names();
+    },
+    tag(item) { tags.add(item); },
+    // {id, name} to start this flow with the message, or {make, name} to write or change one.
+    flow(choice) { flow.pick(choice.make ? choice : { ...choice, instead: {} }); },
+    dictate() { if (box.offsetParent) mic.toggle(); },
     seed(text) { box.value = text; box.focus(); changed(); },
     draw(working) {
+      if (!measured && box.offsetParent) grow();
       const none = anyReady() === false;
       if (busy !== working) { busy = working; stop.hidden = !working; }
-      if (box.disabled !== none) { box.disabled = none; box.placeholder = t(none ? "chat.boxOff" : "chat.box"); ready(); }
+      if (box.disabled !== none) { box.disabled = none; names(); ready(); }
+      flow.button.disabled = none || working;   // one at a time
+      flow.draw();
+      mic.draw();
       model.draw();
       loadSkills();
+      const { root, group } = place(), where = JSON.stringify([key, root, group]);
+      tag.hidden = !root;
+      // A file can be gone since the draft was written, or the chat was moved to another project.
+      if (where !== looked) { looked = where; tags.look(); }
     },
   };
 }

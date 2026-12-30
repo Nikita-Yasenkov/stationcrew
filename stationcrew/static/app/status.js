@@ -4,7 +4,7 @@ import { t, icon, setAttr, agentName, plain } from "./util.js";
 
 const ICONS = {
   run: "loader-circle", ask: "message-circle-question-mark", fail: "triangle-alert",
-  stop: "circle-stop", ok: "circle-check", idle: "moon", sign: "log-in",
+  stop: "circle-stop", ok: "circle-check", idle: "moon", sign: "log-in", todo: "circle", redo: "refresh-cw",
 };
 export function showStatus(node, kind) {
   if (node.kind === kind) return;

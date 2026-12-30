@@ -143,5 +143,31 @@
     changed(el);
     return { name: label(el, "select") };
   }
-  globalThis.crew = { snapshot, point, ready, choose, has: (text) => !!document.body?.innerText.includes(text) };
+  // File fields are often hidden behind a button. Without a ref, the page's only one is meant.
+  const isFile = (el) => el && tag(el) === "INPUT" && el.type === "file";
+  function allFileInputs(root = document, out = []) {
+    for (const el of root.querySelectorAll("*")) {
+      if (isFile(el)) out.push(el);
+      if (el.shadowRoot) allFileInputs(el.shadowRoot, out);
+      if (tag(el) === "IFRAME") { let inner = null; try { inner = el.contentDocument; } catch { /* another site */ } if (inner) allFileInputs(inner, out); }
+    }
+    return out;
+  }
+  function fileInput(id) {
+    if (!id) {
+      const found = allFileInputs();
+      if (found.length === 1) return found[0];
+      throw new Error(found.length ? `This page has ${found.length} file fields. Give the ref of the one to use, or of the button that opens it.` : "This page has no file field. Give the ref of the button that opens the file picker.");
+    }
+    const el = find(id);
+    if (isFile(el)) return el;
+    return tag(el) === "LABEL" && isFile(el.control) ? el.control : null;
+  }
+  function fileField(id) {
+    const el = fileInput(id);
+    if (el?.disabled) throw new Error(`${id || "The file field"} is disabled.`);
+    const named = el || find(id);
+    return { input: !!el, multiple: el ? el.multiple : true, name: label(id ? find(id) : named, kind(named) || "file") };
+  }
+  globalThis.crew = { snapshot, point, ready, choose, fileInput, fileField, has: (text) => !!document.body?.innerText.includes(text) };
 })()

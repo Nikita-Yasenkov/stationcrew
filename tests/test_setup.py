@@ -20,7 +20,7 @@ from prompt_toolkit.data_structures import Size  # noqa: E402
 from prompt_toolkit.input import create_pipe_input  # noqa: E402
 from prompt_toolkit.output.vt100 import Vt100_Output  # noqa: E402
 
-from stationcrew import agents, chats, cli, commands, paths, security, server, setup_flow, team, upgrade  # noqa: E402
+from stationcrew import agents, chats, cli, commands, paths, security, server, setup_flow, team, upgrade, voice  # noqa: E402
 
 TEAM = ["orchestrator", "researcher", "planner", "implementer", "tester"]
 DOWN = "\x1b[B"
@@ -50,6 +50,8 @@ class SetupTests(unittest.TestCase):
             (upgrade, "port_in_use", lambda port: False),
             (cli, "first_project", lambda: self.work),
             (setup_flow, "interactive", lambda: True),
+            (voice, "VOICE", self.home / "voice"),
+            (voice, "unsupported", lambda: "system"),
         ):
             self.patch(target, name, value)
         patch = mock.patch("uvicorn.run", lambda *args, **kwargs: self.started.append("server"))
@@ -124,6 +126,32 @@ class SetupTests(unittest.TestCase):
         self.assertIn("  > ", self.screen)
         self.assertIn(setup_flow.HINT, self.screen)
         self.assertNotIn("?1 of 2", self.screen)
+
+    def test_talking_is_asked_last_and_not_preselected(self) -> None:
+        self.patch(voice, "unsupported", lambda: "")
+        self.patch(voice, "missing", lambda: {"model": (self.home, [{"size": 204_000_000}])})
+        code, out = self.run_cli(keys="\r\r\r")
+        self.assertEqual((code, "voice" in self.settings()), (0, False))
+        self.assertIn("Three quick choices", out)
+        self.assertIn("3 of 3  Do you want to talk to your agents instead of typing?\n  Not now", out)
+        self.assertNotIn("Voice  ", out)
+        self.config.unlink()
+        self.installed = ["codex"]
+        code, out = self.run_cli(keys="\r2\r")
+        self.assertIn("Two quick choices", out)
+        self.assertIn("2 of 2  Do you want to talk", out)
+        self.assertIn("Downloads 204 MB", out)
+        self.assertIn("  Voice             Downloads while you work.", out)
+        self.assertEqual(self.settings()["voice"], voice.WANTED)
+        # The download starts with stationcrew, and only once.
+        with mock.patch.object(voice, "install") as install:
+            voice.begin()
+            voice.begin()
+        self.assertEqual((install.call_count, self.settings()["voice"]), (1, True))
+        # Cancelling the last question saves nothing either.
+        self.config.unlink()
+        self.assertIn("Nothing was saved", self.run_cli(keys="\r\x03")[1])
+        self.assertFalse(self.config.exists())
 
     def test_arrows_and_number_keys_move_and_only_enter_chooses(self) -> None:
         self.run_cli(keys=f"{DOWN}\r2\r")

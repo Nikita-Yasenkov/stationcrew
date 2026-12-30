@@ -10,12 +10,19 @@ from pathlib import Path
 from typing import Any
 
 from . import agents
+from . import voice
 
 MASTER = "orchestrator"
 HINT = "Up/Down to move, Enter to choose, Ctrl+C to cancel"
 LOOKING = "Looking for providers..."
 WHICH = "Which provider should be your default? Your master agent uses it."
 HOW = "How do you want to start?"
+TALK = "Do you want to talk to your agents instead of typing?"
+CHOICES = [
+    "One quick choice, and you can change it later.",
+    "Two quick choices, and you can change both later.",
+    "Three quick choices, and you can change them all later.",
+]
 STARTS = {"team": "Default team", "master": "Master only"}
 # Replaces the default team's instructions, which name agents that don't exist here.
 MASTER_ONLY = (
@@ -230,7 +237,7 @@ def _has_session(name: str) -> bool:
     )
 
 
-def _save_first(provider: str, start: str, folder: Path | None, chosen: bool = True) -> str | None:
+def _save_first(provider: str, start: str, folder: Path | None, chosen: bool = True, talk: bool = False) -> str | None:
     """Save every choice at once. Returns the folder the agents work in.
 
     If the user chose nothing, agents they removed or moved to another provider stay that way.
@@ -240,6 +247,8 @@ def _save_first(provider: str, start: str, folder: Path | None, chosen: bool = T
         before = _runtimes(cfg)
         cfg.pop("setup", None)
         cfg["default_provider"] = provider
+        if talk:
+            cfg["voice"] = voice.WANTED
         if folder and not cfg.get("project"):
             cfg["project"] = str(folder)
             cfg.setdefault("new_chat_folder", str(folder))
@@ -302,21 +311,34 @@ def _add_team() -> None:
 # --- flows -------------------------------------------------------------------
 
 
-def _summary(provider: str, start: str, folder: str | None) -> None:
+def _summary(provider: str, start: str, folder: str | None, talk: bool = False) -> None:
     print(
         "Ready\n"
         f"  Default provider  {_name(provider)}\n"
         f"  Start             {STARTS[start]}\n"
         f"  Folder            {folder or 'Not chosen yet. Choose one in the browser.'}\n"
-        "  To change this later: stationcrew setup"
+        + ("  Voice             Downloads while you work. Then press the microphone in the browser.\n" if talk else "")
+        + "  To change this later: stationcrew setup"
     )
+
+
+def _voice_size() -> int:
+    """What dictation would download, in MB. 0 when it can't work here or is there already."""
+    # Without voice.status(), which reads the settings: until the last answer, nothing is saved.
+    return 0 if voice.unsupported() else round(voice.size() / 1e6)
 
 
 def _ask_first(folder: Path | None) -> None:
     found = _find_or_stop()
     one = len(found) == 1
-    choices = "One quick choice, and you can change it later." if one else "Two quick choices, and you can change both later."
-    print(f"Welcome to stationcrew. {choices}\n\nProviders found on this computer")
+    size = _voice_size()
+    total = 1 + (not one) + bool(size)
+    step = iter(range(1, total + 1))
+
+    def ask(question: str, options: list[tuple[str, str]], default: str) -> str:
+        return choose(f"{next(step)} of {total}  {question}" if total > 1 else question, options, default)
+
+    print(f"Welcome to stationcrew. {CHOICES[total - 1]}\n\nProviders found on this computer")
     for item in agents.PROVIDERS:
         print(f"  {item.name:<13}  {'found' if item.id in found else 'not found'}")
     print()
@@ -324,16 +346,24 @@ def _ask_first(folder: Path | None) -> None:
     if one:
         _only_one(provider)
     else:
-        provider = choose(f"1 of 2  {WHICH}", [(item, _name(item)) for item in found], provider)
-    start = choose(
-        HOW if one else f"2 of 2  {HOW}",
+        provider = ask(WHICH, [(item, _name(item)) for item in found], provider)
+    start = ask(
+        HOW,
         [
             ("team", "Default team    Master, researcher, planner, implementer and tester."),
             ("master", "Master only     One agent. It creates others when a job needs them."),
         ],
         "team",
     )
-    _summary(provider, start, _save_first(provider, start, folder))
+    talk = bool(size) and ask(
+        TALK,
+        [
+            ("no", "Not now    You can still switch it on in the browser."),
+            ("yes", f"Yes        Downloads {size} MB. It understands English, and your voice stays on this computer."),
+        ],
+        "no",
+    ) == "yes"
+    _summary(provider, start, _save_first(provider, start, folder, talk=talk), talk)
 
 
 def _use_defaults(provider: str, folder: Path | None) -> None:

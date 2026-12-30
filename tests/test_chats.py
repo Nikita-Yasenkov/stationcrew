@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +21,8 @@ from stationcrew import commands  # noqa: E402
 from stationcrew import import_goals  # noqa: E402
 from stationcrew import team  # noqa: E402
 import test_loops  # noqa: E402
+
+RUN_TURN = agents.run_turn  # The real one: most tests replace it.
 
 
 class ChatTests(unittest.TestCase):
@@ -433,13 +437,31 @@ class ChatTests(unittest.TestCase):
         prompt = agents.role_prompt(agents.require_agent(f"master-c{chat['id']}"), "Which version?")
         self.assertIn("read its history", prompt)
 
+    def test_resuming_from_the_command_line_waits_for_the_agents(self) -> None:
+        """The command is a program of its own. When it ends, the turns it started would end with it."""
+        chat = agents.send_chat(None, "Build login")["id"]
+        agents.main(["pause"])
+        self.reply(f"master-c{chat}", "HANDOFF researcher: Look at login")
+        self.assertEqual(agents.active_loops()[0]["status"], "paused")
+        done: list[str] = []
+
+        def turn(name: str, prompt: str) -> None:
+            time.sleep(0.2)
+            done.append(name)
+            if name.startswith("researcher"):
+                agents.send_message(f"master-c{chat}", "Findings", source="loop", run=agents.new_run())  # the next one starts from the first
+
+        with mock.patch.object(agents, "guarded_turn", side_effect=lambda name, prompt, *_: turn(name, prompt)):
+            agents.main(["resume"])
+        self.assertEqual(done, [f"researcher-c{chat}", f"master-c{chat}"])
+
     def test_new_chats_start_in_the_folder_chosen_last(self) -> None:
         one, two, three = (self.root / name for name in ("one", "two", "three"))
         for folder in (one, two, three):
             folder.mkdir()
         chat = agents.send_chat(None, "Hi", str(one))["id"]
         self.reply(f"master-c{chat}", "DONE: Hello")
-        agents.set_project(two)  # the classic page and the command line
+        agents.set_project(two)  # the command line
         self.assertEqual(agents.default_folder(), str(two.resolve()))
         agents.set_default_folder(str(three))  # the new chat screen
         self.assertEqual(agents.default_folder(), str(three.resolve()))
@@ -576,6 +598,9 @@ class ChatTests(unittest.TestCase):
         self.assertIn("Your task is there.", second)
         self.assertIn("Svelte", second)
         self.assertNotIn("your task is", third.lower())
+        # Memory is binding, and nothing is said about it when there is none.
+        self.assertIn("Follow every rule in them", first)
+        self.assertLess(first.index("The server uses Go."), first.index("Follow every rule in them"))
         for text in (first, second, third):
             self.assertIn("Prices are in euros.", text)
         # Whoever takes the task over keeps its folder, also when it is started again.
@@ -607,6 +632,7 @@ class ChatTests(unittest.TestCase):
         self.assertIn("For the shop", self.turns[-1][1])
         # In a plain folder nothing changes.
         plain = agents.send_chat(None, "Remember", api["path"])["id"]
+        self.assertNotIn("Follow every rule", agents.role_prompt(agents.require_agent(f"master-c{plain}"), "x"))
         self.assertNotIn("FOLDER:", agents.role_prompt(agents.require_agent(f"master-c{plain}"), "x"))
         self.reply(f"master-c{plain}", "MEMORY\nTEXT: Only here")
         self.assertIn("Team memory is saved.", self.turns[-1][1])
@@ -656,6 +682,32 @@ class ChatTests(unittest.TestCase):
                     if runtime == "codex" and session:
                         self.assertLess(at, cmd.index("resume"))
                 self.assertNotIn("--add-dir", agents.build_command({**agent, "further": []}, "the prompt", None))
+
+    def test_a_master_with_everything_in_a_file_still_knows_its_job(self) -> None:
+        web, api = self.folders("web", "api")
+        made = agents.save_project("", "Shop", [web, api], web["path"])
+        chat = agents.send_chat(None, "Change both", None, None, made["id"])["id"]
+        name = f"master-c{chat}"
+        self.assertNotIn("Folders with a memory", agents.role_prompt(agents.require_agent(name), "x"))
+        team.write_memory("Prices without a currency.", api["path"])
+        self.assertIn("Folders with a memory: api.", agents.role_prompt(agents.require_agent(name), "x"))
+        # Even its instructions alone don't fit in a command.
+        team.write_memory("Long. " * 2000, group=made["id"])
+        cfg = agents.load_config()
+        next(item for item in cfg["agents"] if item["name"] == name)["runtime"] = "cursor"
+        agents.save_config(cfg)
+        started = []
+
+        def popen(cmd: list[str], **_: Any) -> Any:
+            started.append(" ".join(cmd))
+            raise OSError("not started")
+
+        with mock.patch.object(agents, "which_runtime", side_effect=lambda runtime: runtime), mock.patch.object(agents.subprocess, "Popen", side_effect=popen), self.assertRaisesRegex(OSError, "not started"):
+            RUN_TURN(name, "Change both")
+        self.assertEqual(len(started), 1)
+        self.assertLess(len(started[0]), agents.COMMAND_LIMIT)
+        for part in ("TASK.md", "HANDOFF", "DONE:", "never start subagents"):
+            self.assertIn(part, started[0])
 
     def test_parse_chat_reply(self) -> None:
         parse = commands.parse_chat_reply

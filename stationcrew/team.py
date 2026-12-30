@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .blanks import blank
 from .paths import CONFIG_PATH, ROOT, STATE_DIR, read_file
 
 TIMELINE_PATH = STATE_DIR / "timeline.jsonl"
@@ -152,7 +153,7 @@ def append_timeline(kind: str, agent: str | None, text: str, at: str | None = No
     }
     with TEAM_LOCK:
         with TIMELINE_PATH.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+            fh.write(blank(json.dumps(event, ensure_ascii=False)) + "\n")
 
 
 def forget_agents(names: set[str]) -> None:

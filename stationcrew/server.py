@@ -4,35 +4,53 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
+from starlette.requests import ClientDisconnect
 
 from . import agent_files
 from . import agents
+from . import attachments
+from . import awake
 from . import browser
 from . import chats
 from . import edits
+from . import envfile
+from . import explorer
 from . import files
+from . import flow_book
 from . import launch
 from . import security
 from . import mcps
+from . import notices
+from . import once
+from . import outside
+from . import programs
 from . import providers
+from . import push
 from . import runs
 from . import skills
+from . import tags
 from . import terminals
+from . import variables
 from . import views
+from . import voice
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 # Windows lets other programs change this type, and browsers refuse scripts with a wrong one.
 mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")
+mimetypes.add_type("application/wasm", ".wasm")
 
 
 def page_version() -> str:
@@ -54,7 +72,17 @@ async def lifespan(app: FastAPI):
     app.state.terminals = terminals.Terminals()
     agents.backfill_timeline()
     agents.resume_loop()
+    views.tidy()
+    voice.begin()
+    variables.begin()
+    await outside.door.start(app)
+    notices.notices.begin()
+    awake.awake.begin()
     yield
+    await asyncio.to_thread(awake.awake.end)
+    await notices.notices.end()
+    await outside.door.stop()
+    await asyncio.to_thread(voice.close)
     await app.state.terminals.stop()
     await app.state.browser.stop()
 
@@ -86,8 +114,24 @@ class CreateAgentBody(BaseModel):
     parallel: bool | None = None
 
 
+class TaggedLines(BaseModel):
+    path: str
+    lines: tuple[int, int]
+    text: str
+
+
+class AttachedFile(BaseModel):
+    attached: str
+
+
 class SendBody(BaseModel):
-    message: str = Field(min_length=1)
+    message: str = ""  # Only a flow that asks for nothing starts without one.
+    files: list[str | TaggedLines | AttachedFile] = []  # Full paths the user tagged, lines of a file, or a file that was attached.
+    again: bool = False  # Go on with the last request, with what was tagged for it.
+    key: str = Field("", max_length=64, pattern=r"^[\w-]*$")  # See once.py.
+    flow: str = ""  # Start this flow with the message, see flows.py.
+    instead: dict[str, str] = {}  # Who does the steps of agents that are no longer on the team.
+    make: str = ""  # The message describes a flow: "new", or the id of the one to change.
 
 
 class MemoryBody(BaseModel):
@@ -114,6 +158,8 @@ class AgentBody(BaseModel):
     to: str = Field("", max_length=80)
     text: str = Field("", max_length=100_000)
     asked: int = 0
+    files: list[str | TaggedLines | AttachedFile] = []
+    key: str = Field("", max_length=64, pattern=r"^[\w-]*$")  # See once.py.
 
 
 class NameBody(BaseModel):
@@ -154,11 +200,24 @@ class PaneBody(BaseModel):
 class LayoutBody(BaseModel):
     wide: bool = False
     panes: list[PaneBody] = Field([], max_length=2)
+    root: str | None = None  # The folder that the paths in the tabs start from.
+    others: dict[str, Annotated[list[PaneBody], Field(max_length=2)]] | None = None  # In a new chat: the panes of the projects it was in before, by folder.
+
+
+class TagItem(BaseModel):
+    path: str
+    name: str
+    dir: bool = False
+    lines: tuple[int, int] | None = None
+    text: str = ""
+    attached: str | None = None
+    size: int | None = None
 
 
 class ViewBody(BaseModel):
     layout: LayoutBody | None = None
     draft: str | None = None
+    tags: list[TagItem] | None = None
 
 
 class CommandsBody(BaseModel):
@@ -214,49 +273,60 @@ def api_error(exc: agents.AgentError) -> HTTPException:
 
 
 @app.get("/")
-def index() -> FileResponse:
+def index(request: Request) -> Response:
     policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
-    return FileResponse(STATIC / "app" / "index.html", headers={"Content-Security-Policy": policy, "Cache-Control": "no-cache"})
+    page = (STATIC / "app" / "index.html").read_text(encoding="utf-8")
+    if request.scope.get("outside"):
+        page = page.replace("<html ", '<html data-away="yes" ', 1)  # The page leaves out what is refused there.
+    return HTMLResponse(page, headers={"Content-Security-Policy": policy, "Cache-Control": "no-cache"})
+
+
+# What the page needs to start. The editor and the viewers load later, and need stationcrew anyway.
+STARTS_WITH = {"lib/marked.js", "lib/dompurify.js", "lib/xterm.css"}
+
+
+def kept_files() -> list[str]:
+    folder = STATIC / "app"
+    names = sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file())
+    return ["/", *(f"/static/app/{name}" for name in names if name != "sw.js" and (not name.startswith("lib/") or name in STARTS_WITH))]
+
+
+@app.get("/sw.js")
+def service_worker() -> Response:
+    """Opens the page while the server is stopped. It is served here, because it can only cover its own folder."""
+    code = (STATIC / "app" / "sw.js").read_text(encoding="utf-8")
+    said = json.loads((STATIC / "app" / "strings-extra.json").read_text(encoding="utf-8"))
+    texts = {name: said[f"push.{name}"] for name in ("nothing", "away")}
+    return Response(f"const VERSION = {json.dumps(VERSION)}, FILES = {json.dumps(kept_files())}, TEXTS = {json.dumps(texts)};\n{code}", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/workspace")
-def workspace() -> RedirectResponse:
-    """Where the page was while it was being built."""
+@app.get("/old")
+@app.get("/classic")
+def earlier_pages() -> RedirectResponse:
+    """For bookmarks: where this page was while it was being built, and the two it replaced."""
     return RedirectResponse("/")
 
 
-@app.get("/old")
-def old_page() -> FileResponse:
-    """The page before the workspace. It stays until the user no longer needs it."""
-    return FileResponse(STATIC / "next.html")
-
-
-@app.get("/classic")
-def classic() -> FileResponse:
-    return FileResponse(STATIC / "index.html")
-
-
-@app.get("/api/agents")
-def get_agents() -> dict:
-    project = agents.current_project()
-    return {
-        "agents": agents.list_snapshots(),
-        "killed": agents.list_killed(),
-        "project": str(project) if project else None,
-        "loop": agents.loop_snapshot(),
-        "memory": agents.team.read_memory(),
-        "team_root": str(agents.team.team_root()),
-    }
-
-
 @app.exception_handler(agents.AgentError)
+@app.exception_handler(attachments.AttachError)
 @app.exception_handler(chats.ChatError)
 @app.exception_handler(skills.SkillError)
 @app.exception_handler(mcps.McpError)
 @app.exception_handler(files.FileError)
+@app.exception_handler(programs.ProgramError)
 @app.exception_handler(terminals.TerminalError)
+@app.exception_handler(variables.VariableError)
+@app.exception_handler(outside.OutsideError)
+@app.exception_handler(push.PushError)
 def user_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(RequestValidationError)
+def wrong_input(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """FastAPI's own answer repeats what was sent, which can be a key."""
+    return JSONResponse(status_code=422, content={"detail": [{"loc": item["loc"], "msg": item["msg"], "type": item["type"]} for item in exc.errors()]})
 
 
 @app.get("/api/chats")
@@ -264,7 +334,7 @@ def get_chats() -> dict:
     project = agents.current_project()
     shared = getattr(app.state, "browser", None)
     browsing = sorted({space.chat for space in list(shared.spaces.values()) if space.pages}) if shared else []
-    return {"version": VERSION, "chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
+    return {"version": VERSION, "outside": outside.door.open, "chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
 
 
 @app.get("/api/settings")
@@ -278,19 +348,229 @@ def post_restart_silent(body: FlagBody) -> dict:
     return get_settings()
 
 
+class AwakeBody(BaseModel):
+    mode: Literal["never", "work", "devices"]
+
+
+@app.get("/api/awake")
+def get_awake() -> dict:
+    return awake.awake.status()
+
+
+@app.post("/api/awake")
+def post_awake(body: AwakeBody) -> dict:
+    awake.set_mode(body.mode)
+    return awake.awake.status()
+
+
+# The user's other devices. None of this is on the list in outside.py, so it only works on this computer.
+@app.get("/api/outside")
+def get_outside() -> dict:
+    return outside.status()
+
+
+@app.post("/api/outside")
+async def post_outside(body: FlagBody) -> dict:
+    await outside.door.turn(app, body.value)
+    return outside.status()
+
+
+class ConnectBody(BaseModel):
+    name: str = Field(max_length=100)
+    token: str = Field(max_length=200)
+
+
+@app.post("/api/outside/name")
+async def post_outside_name(body: ConnectBody) -> dict:
+    await outside.door.connect(app, body.name, body.token)
+    return outside.status()
+
+
+@app.delete("/api/outside/name")
+async def delete_outside_name() -> dict:
+    await outside.door.forget(app)
+    return outside.status()
+
+
+@app.get("/api/outside/firewall")
+def get_outside_firewall() -> dict:
+    return outside.firewall()
+
+
+@app.post("/api/outside/firewall")
+def post_outside_firewall() -> dict:
+    return outside.open_firewall()
+
+
+@app.delete("/api/outside/firewall")
+def delete_outside_firewall() -> dict:
+    return outside.close_firewall()
+
+
+@app.post("/api/outside/code")
+def post_outside_code() -> dict:
+    return outside.new_code()
+
+
+@app.post("/api/outside/code/drop")
+def post_outside_code_drop() -> dict:
+    outside.drop_code()
+    return outside.status()
+
+
+@app.delete("/api/outside/devices/{device_id}")
+def delete_outside_device(device_id: str) -> dict:
+    outside.sign_out(device_id)
+    return outside.status()
+
+
+# Notifications, which only the user's other devices get. Who asks is known from the door it came through.
+class PushBody(BaseModel):
+    endpoint: str = Field(max_length=2000)
+
+
+def device(request: Request) -> str:
+    id = request.scope.get("outside")
+    if not id:
+        raise HTTPException(400, "This is for your other devices.")
+    return id
+
+
+@app.get("/api/push")
+def get_push(request: Request) -> dict:
+    return {"key": push.public_key(), "on": device(request) in outside.wanted()}
+
+
+@app.post("/api/push")
+def post_push(request: Request, body: PushBody) -> dict:
+    outside.want(device(request), push.check(body.endpoint))
+    return get_push(request)
+
+
+@app.post("/api/push/off")
+def post_push_off(request: Request) -> dict:
+    outside.want(device(request), "")
+    return get_push(request)
+
+
+@app.post("/api/push/test")
+def post_push_test(request: Request) -> dict:
+    notices.notices.test(device(request))
+    return {"ok": True}
+
+
+@app.get("/api/news")
+def get_news(request: Request) -> dict:
+    return notices.notices.news(device(request))
+
+
+# Dictation. An error's text is a code here, and the page has the words for it.
+@app.get("/api/voice")
+def get_voice() -> dict:
+    return voice.status()
+
+
+@app.post("/api/voice")
+def post_voice(body: FlagBody) -> dict:
+    voice.set_on(body.value)
+    return voice.status()
+
+
+@app.post("/api/voice/{action}")
+def post_voice_action(action: Literal["install", "cancel", "remove"]) -> dict:
+    try:
+        {"install": voice.install, "cancel": voice.cancel, "remove": voice.remove}[action]()
+    except voice.VoiceError as exc:
+        return {**voice.status(), "error": str(exc)}
+    return voice.status()
+
+
+@app.websocket("/api/voice/listen")
+async def listen(socket: WebSocket) -> None:
+    """The user's voice one way, as 16-bit numbers at 16 kHz, and what was said the other. Closing it throws the rest away."""
+    if not security.socket_allowed(socket):
+        await socket.close(1008)
+        return
+    await socket.accept()
+    ear = voice.Ear()
+
+    async def show() -> None:
+        while True:
+            message = await ear.heard.get()
+            await socket.send_json(message)
+            if message.get("done") or message.get("error"):
+                return
+
+    async def take() -> None:
+        while (message := await socket.receive())["type"] != "websocket.disconnect":
+            if data := message.get("bytes"):
+                await asyncio.to_thread(ear.sound, data)
+            elif message.get("text") == "finish":
+                await asyncio.to_thread(ear.finish)
+
+    jobs: list[asyncio.Task] = []
+    try:
+        await asyncio.to_thread(ear.start)
+        jobs = [asyncio.create_task(job()) for job in (show, take)]
+        await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+    except voice.VoiceError as exc:
+        await socket.send_json({"error": str(exc)})
+    finally:
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        await asyncio.to_thread(ear.close)
+    try:
+        await socket.close()
+    except (RuntimeError, WebSocketDisconnect):
+        pass  # the page closed it first
+
+
+@app.get("/api/flows")
+def get_flows() -> dict:
+    return {"flows": agents.offered_flows(), "removed": flow_book.removed(agents.flows_book())}
+
+
+class FlowBody(BaseModel):
+    name: str = ""
+    version: int | None = None  # Undo only if this is still the last change.
+
+
+@app.post("/api/flows/{flow_id}/{what}")
+def post_flow(flow_id: str, what: Literal["rename", "copy", "undo", "remove", "restore"], body: FlowBody) -> dict:
+    change = {"rename": flow_book.rename, "copy": flow_book.copied, "undo": flow_book.undo, "remove": flow_book.remove, "restore": flow_book.restore}[what]
+    flow = agents.change_flows(change, flow_id, *({"rename": [body.name], "undo": [body.version]}.get(what) or []))
+    return {**get_flows(), "id": flow["id"] if flow else None}
+
+
 @app.get("/api/start")
 def get_start() -> dict:
     return {"command": launch.command()}
 
 
 @app.post("/api/chats")
-def post_chat(body: NewChatBody) -> dict:
-    return {"chat": agents.send_chat(None, body.message, body.project, body.models, body.group)}
+async def post_chat(body: NewChatBody, request: Request) -> dict:
+    if request.scope.get("outside") and body.project and not body.group:
+        # On this computer the user can pick any folder. From outside only those that are known already.
+        if body.project not in {item["path"] for item in (await asyncio.to_thread(agents.list_folders))["folders"]}:
+            raise HTTPException(403, "This folder isn't one of your projects.")
+    given = tagged(body.files, request)
+    chat = chats.get_chat(await asyncio.to_thread(once.once, body.key, lambda: agents.send_chat(None, body.message, body.project, body.models, body.group, files=given, flow=body.flow, instead=body.instead, make=body.make)["id"]))
+    shared = getattr(app.state, "browser", None)
+    # Pages the user opened before the first message belong to the chat now, and its agents can go on in them.
+    # They were opened on this computer, so a chat that another device starts doesn't get them.
+    space = shared and not request.scope.get("outside") and shared.spaces.pop((views.NEW_CHAT, browser.USER), None)
+    if space:
+        space.chat = chat["id"]
+        shared.spaces[(space.chat, space.who)] = space
+    return {"chat": chat}
 
 
 @app.get("/api/folders")
-def get_folders() -> dict:
-    return agents.list_folders()
+def get_folders(request: Request) -> dict:
+    found = agents.list_folders()
+    # Folders next to the user's projects are only offered on this computer. The others needn't know their names.
+    return {**found, "nearby": []} if request.scope.get("outside") else found
 
 
 @app.post("/api/folders/pin")
@@ -310,7 +590,10 @@ def post_project(body: ProjectBody) -> dict:
 
 
 @app.delete("/api/projects/{project_id}")
-def delete_project(project_id: str) -> dict:
+def delete_project(project_id: str, variables_too: bool = False) -> dict:
+    if variables_too:
+        for one in variables.only_for(f"project:{project_id}"):
+            variables.remove(one)
     return {"folder": agents.remove_project(project_id)}
 
 
@@ -360,9 +643,16 @@ def post_view(chat_id: str, body: ViewBody) -> dict:
     return {"ok": True}
 
 
+def tagged(items: list[str | TaggedLines | AttachedFile], request: Request) -> list[str | dict[str, Any]]:
+    if request.scope.get("outside") and not all(isinstance(item, AttachedFile) for item in items):
+        raise HTTPException(403, "Files of a project can only be tagged on the computer that runs stationcrew.")
+    return [item if isinstance(item, str) else item.model_dump() for item in items]
+
+
 @app.post("/api/chats/{chat_id}/send")
-def post_chat_message(chat_id: str, body: SendBody) -> dict:
-    return {"chat": agents.send_chat(chat_id, body.message)}
+def post_chat_message(chat_id: str, body: SendBody, request: Request) -> dict:
+    given = tagged(body.files, request)
+    return {"chat": chats.get_chat(once.once(body.key, lambda: agents.send_chat(chat_id, body.message, files=given, again=body.again, flow=body.flow, instead=body.instead, make=body.make)["id"]))}
 
 
 @app.post("/api/chats/{chat_id}/stop")
@@ -372,7 +662,7 @@ def post_chat_stop(chat_id: str) -> dict:
 
 
 @app.post("/api/chats/{chat_id}/agents/{alias}/{action}")
-def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip", "restart", "wait", "answer", "swap"], body: AgentBody) -> dict:
+def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip", "restart", "wait", "answer", "swap"], body: AgentBody, request: Request) -> dict:
     """Decide about one agent of the running request."""
     chats.get_chat(chat_id)
     if action == "give":
@@ -381,7 +671,8 @@ def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", 
         agents.swap_provider(chat_id, alias, body.to)
         return {"ok": True}
     if action == "answer":
-        agents.answer_job(chat_id, alias, body.text, body.asked)
+        given = tagged(body.files, request)
+        once.once(body.key, lambda: agents.answer_job(chat_id, alias, body.text, body.asked, given) or "")
         return {"ok": True}
     {"stop": agents.stop_job, "resume": agents.resume_job, "skip": agents.skip_job, "restart": agents.restart_agent, "wait": agents.keep_waiting}[action](chat_id, alias)
     return {"ok": True}
@@ -419,8 +710,8 @@ def get_files(root: str, path: str = "") -> dict:
 
 
 @app.get("/api/files/open")
-def get_file(root: str, path: str, seen: float = 0, exact: bool = False) -> dict:
-    return files.open_path(root, path, seen, exact)
+def get_file(root: str, path: str, seen: float = 0, exact: bool = False, group: str | None = None) -> dict:
+    return files.open_path(root, path, seen, exact, group)
 
 
 class SaveBody(BaseModel):
@@ -469,12 +760,206 @@ def get_file_search(root: str, q: str) -> dict:
     return files.search(root, q)
 
 
+# An SVG can carry scripts; the sandbox stops them if it is opened on its own.
+SANDBOX = {"Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"}
+
+
+@app.get("/api/tags")
+def get_tags(root: str, q: str = "", group: str = "") -> dict:
+    return {"items": tags.search(files.folders_of(root, group), q)}
+
+
+class TagsBody(BaseModel):
+    root: str = ""  # A chat without a project can still have attached files.
+    group: str = ""
+    paths: list[str]
+
+
+@app.post("/api/tags/missing")
+def post_missing_tags(body: TagsBody) -> dict:
+    return {"missing": tags.missing(files.folders_of(body.root, body.group) if body.root else [], body.paths)}
+
+
+@app.post("/api/attachments")
+async def post_attachment(request: Request, name: str) -> dict:
+    """The body is the file itself, written to the disk as it arrives."""
+    try:
+        with attachments.receive(name) as upload:
+            async for part in request.stream():
+                await asyncio.to_thread(upload.write, part)
+    except ClientDisconnect as exc:
+        raise attachments.AttachError("The page was closed before the file arrived.") from exc
+    return {"file": upload.tag}
+
+
+@app.post("/api/attachments/{key}/discard")
+def post_attachment_discard(key: str) -> dict:
+    attachments.discard(key)
+    return {"ok": True}
+
+
+def attached_file(path: str | Path | None) -> FileResponse:
+    if not path:
+        raise attachments.AttachError("This file no longer exists.")
+    kind = files.IMAGES.get(Path(path).suffix.lower())
+    # Anything but a picture is only downloaded: an attached page must not run as a part of this one.
+    return FileResponse(path, media_type=kind or "application/octet-stream", filename=Path(path).name, content_disposition_type="inline" if kind else "attachment", headers=SANDBOX)
+
+
+@app.get("/api/attachments/{key}")
+def get_attachment(key: str) -> FileResponse:
+    return attached_file((attachments.waiting(key) or {}).get("path"))
+
+
+@app.get("/api/chats/{chat_id}/attachments")
+def get_chat_attachment(chat_id: str, name: str) -> FileResponse:
+    return attached_file(attachments.find(chat_id, name))
+
+
 @app.get("/api/files/image")
 def get_file_image(root: str, path: str) -> FileResponse:
     full, kind = files.image(root, path)
-    # An SVG can carry scripts; the sandbox stops them if it is opened on its own.
-    headers = {"Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"}
-    return FileResponse(full, media_type=kind, headers=headers)
+    return FileResponse(full, media_type=kind, headers=SANDBOX)
+
+
+@app.get("/api/files/document")
+def get_document(root: str, path: str, v: float) -> FileResponse:
+    try:
+        full, kind = files.document(root, path, v)
+    except files.TooLarge as exc:
+        raise HTTPException(413, str(exc)) from exc
+    return FileResponse(full, media_type=kind, headers=SANDBOX)
+
+
+FORM_BYTES = 200_000_000
+
+
+class DocumentBody(BaseModel):
+    root: str
+    path: str = Field(min_length=1)
+    v: float  # the version the user was looking at
+
+
+class CellBody(DocumentBody):
+    sheet: str
+    cell: str = Field(max_length=10)
+    kind: Literal["number", "text", "bool", "formula", "empty"]
+    value: bool | float | str = ""
+
+
+class ParagraphBody(DocumentBody):
+    n: int = Field(ge=0)  # which paragraph
+    text: str
+    was: str
+
+
+class BackBody(DocumentBody):
+    which: Literal["first", "last"]
+
+
+@app.exception_handler(files.Changed)
+def handle_changed(_request: Request, exc: files.Changed) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.post("/api/files/cell")
+def post_cell(body: CellBody) -> dict:
+    return files.change_cell(body.root, body.path, body.v, body.sheet, body.cell, body.kind, body.value)
+
+
+@app.get("/api/files/paragraph")
+def get_paragraph(root: str, path: str, v: float, n: int) -> dict:
+    return files.paragraph(root, path, v, n)
+
+
+@app.post("/api/files/paragraph")
+def post_paragraph(body: ParagraphBody) -> dict:
+    return files.change_paragraph(body.root, body.path, body.v, body.n, body.text, body.was)
+
+
+@app.post("/api/files/form")
+async def post_form(root: str, path: str, v: float, request: Request) -> dict:
+    """The body is the PDF with the filled in form."""
+    data = bytearray()
+    async for part in request.stream():
+        data += part
+        if len(data) > FORM_BYTES:
+            raise HTTPException(413, "This PDF is too large to be filled in here.")
+    return await asyncio.to_thread(files.change_form, root, path, v, bytes(data))
+
+
+@app.post("/api/files/back")
+def post_back(body: BackBody) -> dict:
+    return files.go_back(body.root, body.path, body.v, body.which)
+
+
+class LaunchBody(BaseModel):
+    root: str
+    path: str = Field(min_length=1)
+
+
+@app.post("/api/files/launch")
+def post_launch(body: LaunchBody) -> dict:
+    files.launch(body.root, body.path)
+    return {"ok": True}
+
+
+class PlaceBody(BaseModel):
+    root: str
+    path: str = ""  # empty: the project's folder itself
+
+
+class NewFileBody(PlaceBody):
+    name: str
+    folder: bool = False
+
+
+class RenameBody(PlaceBody):
+    name: str
+
+
+class PasteBody(PlaceBody):
+    from_root: str
+    from_path: str = Field(min_length=1)
+    move: bool = False
+
+
+@app.get("/api/files/machine")
+def get_machine() -> dict:
+    return programs.about()
+
+
+@app.post("/api/files/new")
+def post_new_file(body: NewFileBody) -> dict:
+    return explorer.create(body.root, body.path, body.name, body.folder)
+
+
+@app.post("/api/files/rename")
+def post_rename(body: RenameBody) -> dict:
+    return explorer.rename(body.root, body.path, body.name)
+
+
+@app.post("/api/files/paste")
+def post_paste(body: PasteBody) -> dict:
+    return explorer.paste(body.root, body.path, body.from_root, body.from_path, body.move)
+
+
+@app.post("/api/files/delete")
+def post_delete_file(body: PlaceBody) -> dict:
+    explorer.delete(body.root, body.path)
+    return {"ok": True}
+
+
+@app.post("/api/files/reveal")
+def post_reveal(body: PlaceBody) -> dict:
+    explorer.reveal(body.root, body.path)
+    return {"ok": True}
+
+
+@app.post("/api/files/browse")
+def post_browse(body: PlaceBody) -> dict:
+    explorer.browse(body.root, body.path)
+    return {"ok": True}
 
 
 @app.get("/api/catalog")
@@ -539,6 +1024,82 @@ def post_mcp_sign_in(body: McpBody) -> dict:
     return {"ok": True}
 
 
+class PlacesBody(BaseModel):
+    everywhere: bool = False
+    places: list[Annotated[str, Field(max_length=4000)]] = Field(default=[], max_length=500)
+    uses: list[Literal["agents", "terminals"]] = []
+    hide: bool = True  # in chats and logs
+
+
+class ValueBody(BaseModel):
+    value: SecretStr  # shows as stars wherever it is printed
+
+
+class VariableBody(PlacesBody, ValueBody):
+    name: str = Field(max_length=200)
+
+
+@app.get("/api/variables")
+def get_variables() -> dict:
+    return variables.status()
+
+
+@app.post("/api/variables")
+def post_variable(body: VariableBody) -> dict:
+    return {"id": variables.add(body.name, body.value.get_secret_value(), body.everywhere, body.places, body.uses, body.hide)}
+
+
+@app.post("/api/variables/file")
+def post_variables_file() -> dict:
+    """The user accepts a plain file, because this computer has no password store."""
+    variables.accept_file()
+    return variables.status()
+
+
+class EnvFileBody(BaseModel):
+    place: str = Field(max_length=4000)
+    path: str = Field(max_length=4000)
+
+
+class EnvNamesBody(EnvFileBody):
+    names: list[Annotated[str, Field(max_length=200)]] = Field(max_length=2000)
+    uses: list[Literal["agents", "terminals"]] = []
+
+
+@app.get("/api/variables/env")
+def get_env_files(place: str) -> dict:
+    return {"files": envfile.listed(place)}
+
+
+@app.post("/api/variables/env")
+def post_env_file(body: EnvFileBody) -> dict:
+    """The user picked this file. Its names, without the values."""
+    return envfile.look(body.place, body.path)
+
+
+@app.post("/api/variables/env/save")
+def post_env_names(body: EnvNamesBody) -> dict:
+    return envfile.bring(body.place, body.path, body.names, body.uses)
+
+
+@app.post("/api/variables/{variable_id}")
+def post_variable_change(variable_id: str, body: PlacesBody) -> dict:
+    variables.change(variable_id, body.everywhere, body.places, body.uses, body.hide)
+    return {"ok": True}
+
+
+@app.post("/api/variables/{variable_id}/value")
+def post_variable_value(variable_id: str, body: ValueBody) -> dict:
+    variables.replace(variable_id, body.value.get_secret_value())
+    return {"ok": True}
+
+
+@app.delete("/api/variables/{variable_id}")
+def delete_variable(variable_id: str) -> dict:
+    variables.remove(variable_id)
+    return {"ok": True}
+
+
 @app.get("/api/providers")
 def get_providers() -> dict:
     return {"providers": providers.check_all()}
@@ -558,7 +1119,9 @@ def post_provider_sign_in(provider: str) -> dict:
 
 
 @app.get("/api/presets")
-def get_presets() -> dict:
+def get_presets(request: Request) -> dict:
+    if request.scope.get("outside"):  # Only what it takes to show the crew, and to give a task to another agent.
+        return {"presets": [{**agents.preset_view(item), "instructions": ""} for item in agents.presets()], "removed": []}
     return {
         "presets": [agents.preset_view(item) for item in agents.presets()],
         "removed": [agents.preset_view(item) for item in agents.team_agents().values() if item["killed"]],
@@ -574,74 +1137,6 @@ def post_preset(name: str, body: PresetBody) -> dict:
 def post_preset_remove(name: str, body: FlagBody) -> dict:
     agents.remove_preset(name, body.value)
     return {"ok": True}
-
-
-@app.post("/api/loop/stop")
-def stop_loop() -> dict:
-    agents.stop_loop("stopped from UI", outcome="stopped")
-    return {"loop": agents.loop_snapshot()}
-
-
-@app.post("/api/loop/pause")
-def pause_loop() -> dict:
-    try:
-        agents.pause_loop()
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-    return {"loop": agents.loop_snapshot()}
-
-
-@app.post("/api/loop/resume")
-def resume_loop() -> dict:
-    try:
-        agents.unpause_loop()
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-    return {"loop": agents.loop_snapshot()}
-
-
-@app.post("/api/loop/interrupt")
-def interrupt_loop(body: SendBody) -> dict:
-    try:
-        agents.interrupt_loop(body.message)
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-    return {"loop": agents.loop_snapshot()}
-
-
-@app.get("/api/timeline")
-def get_timeline() -> dict:
-    return {
-        "events": agents.team.read_timeline(),
-        "messages": agents.team.thread_messages(),
-    }
-
-
-@app.get("/api/master")
-def get_master() -> dict:
-    orchestrator = agents.find_orchestrator()
-    skills = []
-    if orchestrator:
-        skills = agents.list_skills(agents.require_agent(orchestrator)["runtime"])
-    return {
-        "orchestrator": orchestrator,
-        "messages": agents.team.thread_messages(),
-        "skills": skills,
-        "loop": agents.loop_snapshot(),
-    }
-
-
-@app.post("/api/master")
-def post_master(body: SendBody) -> dict:
-    try:
-        agents.send_master(body.message)
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-    return {
-        "orchestrator": agents.find_orchestrator(),
-        "messages": agents.team.thread_messages(),
-        "loop": agents.loop_snapshot(),
-    }
 
 
 @app.get("/api/commands")
@@ -686,14 +1181,6 @@ def post_memory(body: MemoryBody) -> dict:
     return {"text": agents.team.write_memory(body.text, *where), "path": str(agents.team.memory_path(*where))}
 
 
-@app.post("/api/project/pick")
-def pick_project() -> dict:
-    try:
-        return agents.pick_project_folder()
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
 @app.get("/api/skills")
 def get_skills(runtime: str | None = None) -> dict:
     return {"skills": agents.list_skills(runtime)}
@@ -716,71 +1203,13 @@ def post_agent(body: CreateAgentBody) -> dict:
     return {"agent": agent}
 
 
-@app.get("/api/agents/{name}")
-def get_agent(name: str) -> dict:
-    try:
-        agent = agents.snapshot_agent(name)
-        return {
-            "agent": agent,
-            "messages": agents.chat_messages(name),
-            "skills": agents.list_skills(agent["runtime"]),
-        }
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
-@app.post("/api/agents/{name}/start")
-def start_agent(name: str) -> dict:
-    try:
-        agents.start_agent(name, reopen_terminal=False)
-        return {"agent": agents.snapshot_agent(name)}
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
-@app.post("/api/agents/{name}/send")
-def send_agent(name: str, body: SendBody) -> dict:
-    try:
-        agents.send_message(name, body.message)
-        return {
-            "agent": agents.snapshot_agent(name),
-            "messages": agents.chat_messages(name),
-        }
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
-@app.post("/api/agents/{name}/kill")
-def kill_agent(name: str) -> dict:
-    try:
-        agents.kill_agent(name)
-        return {"ok": True, "name": name}
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
-@app.post("/api/agents/{name}/restore")
-def restore_agent(name: str) -> dict:
-    try:
-        return {"agent": agents.restore_agent(name)}
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
-@app.post("/api/agents/{name}/respawn")
-def respawn_agent(name: str) -> dict:
-    try:
-        agents.respawn_agent(name)
-        return {"agent": agents.snapshot_agent(name)}
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
 # --- terminals ---
 
 
 class TerminalBody(BaseModel):
     root: str = ""
+    path: str = ""  # a folder in it to start in
+    group: str = ""  # the project it is opened in, if that has several folders
 
 
 @app.get("/api/terminals")
@@ -790,7 +1219,7 @@ async def get_terminals() -> dict:
 
 @app.post("/api/terminals")
 async def post_terminal(body: TerminalBody) -> dict:
-    return {"id": app.state.terminals.create(body.root).id}
+    return {"id": app.state.terminals.create(body.root, body.path, body.group).id}
 
 
 @app.post("/api/terminals/{terminal_id}/{action}")
@@ -893,7 +1322,8 @@ async def live_browser(socket: WebSocket, chat_id: str) -> None:
         await socket.close(1008)
         return
     try:
-        chats.get_chat(chat_id)
+        if chat_id != views.NEW_CHAT:
+            chats.get_chat(chat_id)
     except chats.ChatError:
         await socket.close(1008)
         return

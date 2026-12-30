@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import hashlib
 import hmac
 import itertools
 import json
+import logging
 import os
 import shutil
 import subprocess
 import time
 from collections import deque
+from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -27,6 +30,7 @@ from urllib.parse import urlsplit
 from websockets.asyncio.client import connect
 
 from . import agents
+from . import chats
 from . import security
 
 NAME = "stationcrew-browser"
@@ -39,6 +43,8 @@ HOLD_SECONDS = 20.0  # How long an agent waits for a tab the user has, before it
 TYPING_SECONDS = 3.0  # An agent doesn't touch a page this shortly after the user typed in it.
 TEXT_LIMIT = 16_000
 PAGE_SCRIPT = (Path(__file__).resolve().parent / "browser_page.js").read_text(encoding="utf-8")
+UPLOADS, UPLOAD_BYTES = 5, 50 * 1024 * 1024  # At most this many files in one call, each at most this big.
+CHOOSER_SECONDS = 5.0  # How long a click has to open the file picker.
 USER = "You"  # No agent can have this name: theirs are lowercase. The tabs the user opened. The first agent to need one continues in them.
 
 
@@ -67,7 +73,7 @@ def _keep(path: Path, data: dict[str, Any]) -> None:
 
 def launch_args(agent: dict[str, Any]) -> list[str]:
     """Options that connect one agent turn to the browser. The CLIs' own settings are not changed."""
-    if not agent.get("chat"):
+    if not agent.get("chat") or agent.get("browser") is False:  # a step of a flow can go without it
         return []
     name = agent["name"]
     url = f"http://127.0.0.1:{PORT}/mcp/browser/{name}"
@@ -85,7 +91,7 @@ def launch_args(agent: dict[str, Any]) -> list[str]:
 
 
 def environment(agent: dict[str, Any]) -> dict[str, str] | None:
-    if agent.get("chat") and agent["runtime"] == "codex":
+    if agent.get("chat") and agent["runtime"] == "codex" and agent.get("browser") is not False:
         return {**os.environ, KEY_ENV: key_for(agent["name"])}
     return None
 
@@ -106,6 +112,143 @@ def find_browser() -> str:
     if found:
         return found
     raise BrowserError("The browser needs Google Chrome or Microsoft Edge installed.")
+
+
+def _chrome_temp(profile: Path) -> Path:
+    """Chrome's own temp folder, kept inside the profile so a test can delete it with the rest."""
+    folder = profile / "tmp"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _chrome_env(profile: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    folder = str(_chrome_temp(profile))
+    env["TMP"] = env["TEMP"] = env["TMPDIR"] = folder
+    return env
+
+
+def _end_tree(proc: subprocess.Popen[bytes]) -> None:
+    """End Chrome and every process it started. Killing only the parent leaves children holding the profile."""
+    if os.name == "nt":
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, check=False)
+    else:
+        try:
+            os.killpg(proc.pid, 9)
+        except ProcessLookupError:
+            if proc.poll() is None:
+                proc.kill()
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(5)
+
+
+def _holding(profile: Path) -> list[int]:
+    """PIDs of Chrome or Edge still using this profile."""
+    needle = str(profile)
+    found: list[int] = []
+    if os.name == "nt":
+        raw = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.CommandLine }"],
+            capture_output=True, text=True, check=False,
+        ).stdout
+        lines = raw.splitlines()
+        sep = "|"
+    else:
+        raw = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, check=False).stdout
+        lines = raw.splitlines()
+        sep = " "
+    for line in lines:
+        pid, _, command = line.strip().partition(sep)
+        if pid.isdigit() and needle in command:
+            found.append(int(pid))
+    return found
+
+
+def _end_holding(profile: Path) -> None:
+    """Chrome sometimes outlives the process we started, so stop whoever still holds the profile."""
+    for pid in _holding(profile):
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False)
+        else:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+
+class _KillOnCloseJob:
+    """A Windows job that ends every Chrome child when the browser stops, even if the parent already exited."""
+
+    def __init__(self) -> None:
+        self.handle = None
+        if os.name != "nt":
+            return
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            return
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(handle)
+            return
+        self.handle = handle
+        self._kernel32 = kernel32
+
+    def add(self, pid: int) -> None:
+        if not self.handle:
+            return
+        # AssignProcessToJobObject needs PROCESS_SET_QUOTA | PROCESS_TERMINATE.
+        process = self._kernel32.OpenProcess(0x0101, False, pid)
+        if process:
+            self._kernel32.AssignProcessToJobObject(self.handle, process)
+            self._kernel32.CloseHandle(process)
+
+    def close(self) -> None:
+        if self.handle:
+            self._kernel32.TerminateJobObject(self.handle, 1)
+            self._kernel32.CloseHandle(self.handle)
+            self.handle = None
+
+
+if os.name == "nt":
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
 
 
 class Cdp:
@@ -181,6 +324,7 @@ class Page:
         self.free = asyncio.Event()  # Not set while the user has taken the page over.
         self.free.set()
         self.wanted = False  # The agent needs it while the user has it.
+        self.chooser: asyncio.Future[dict[str, Any]] | None = None  # Waits for a file picker the agent opened.
 
     @property
     def held(self) -> bool:
@@ -269,6 +413,8 @@ class Browser:
     def __init__(self) -> None:
         self.cdp: Cdp | None = None
         self.proc: subprocess.Popen[bytes] | None = None
+        self.profile: Path | None = None
+        self.job = _KillOnCloseJob()
         self.spaces: dict[tuple[str, str], Space] = {}
         self.viewers: set[Viewer] = set()
         self.starting = asyncio.Lock()
@@ -284,6 +430,7 @@ class Browser:
                 return self.cdp
             profile = agents.STATE_DIR / "browser-profile"
             profile.mkdir(parents=True, exist_ok=True)
+            self.profile = profile
             port_file = profile / "DevToolsActivePort"
             # If the controller was killed, its Chrome still holds this profile. Close that one first.
             left = await self._attach(port_file)
@@ -309,6 +456,12 @@ class Browser:
 
     async def _launch(self, profile: Path, port_file: Path) -> Cdp:
         port_file.unlink(missing_ok=True)
+        self.profile = profile
+        if self.proc:
+            _end_tree(self.proc)
+            self.proc = None
+        self.job.close()
+        self.job = _KillOnCloseJob()
         self.proc = subprocess.Popen(
             [
                 find_browser(),
@@ -328,21 +481,29 @@ class Browser:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=_chrome_env(profile),
+            **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}),
         )
+        self.job.add(self.proc.pid)
         for _ in range(100):
             cdp = await self._attach(port_file)
             if cdp:
                 return cdp
             await asyncio.sleep(0.15)
-        self.proc.kill()
+        _end_tree(self.proc)
+        self.job.close()
         raise BrowserError("The browser did not start. Try again; if it keeps failing, restart the controller.")
 
     def _wait_for_exit(self) -> None:
+        if not self.proc:
+            return
         try:
             self.proc.wait(10)
         except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait(5)
+            _end_tree(self.proc)
+        self.job.close()
+        if self.profile:
+            _end_holding(self.profile)
 
     async def _attach(self, port_file: Path) -> Cdp | None:
         try:
@@ -363,7 +524,7 @@ class Browser:
         if self.reaper:
             self.reaper.cancel()
             self.reaper = None
-        cdp, proc, self.cdp, self.proc = self.cdp, self.proc, None, None
+        cdp, proc, profile, self.cdp, self.proc = self.cdp, self.proc, self.profile, None, None
         self._forget()
         if cdp and cdp.open:
             await self._quit(cdp)
@@ -371,7 +532,18 @@ class Browser:
             try:
                 await asyncio.to_thread(proc.wait, 5)
             except subprocess.TimeoutExpired:
+                pass
+            await asyncio.to_thread(_end_tree, proc)
+        self.job.close()
+        self.job = _KillOnCloseJob()
+        if proc:
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
                 proc.kill()
+        if profile:
+            _end_holding(profile)
+            shutil.rmtree(profile / "tmp", ignore_errors=True)
 
     def _forget(self) -> None:
         """The browser closed, and every tab with it."""
@@ -614,6 +786,8 @@ class Browser:
             page.console.append(f"{entry['level']}: {entry['text']} {entry.get('url', '')}"[:600])
         elif method == "Page.javascriptDialogOpening":
             self._dialog(page, params)
+        elif method == "Page.fileChooserOpened" and page.chooser and not page.chooser.done():
+            page.chooser.set_result(params)
 
     def _dialog(self, page: Page, params: dict[str, Any]) -> None:
         kind, text = params["type"], params["message"][:500]
@@ -647,7 +821,7 @@ class Browser:
 
     # working with a page
 
-    async def _evaluate(self, page: Page, code: str) -> Any:
+    async def _evaluate(self, page: Page, code: str, by_value: bool = True) -> Any:
         cdp = self.cdp
         for attempt in (1, 2):
             try:
@@ -657,7 +831,7 @@ class Browser:
                     script = PAGE_SCRIPT.replace("__DOC__", page.doc)
                     await cdp.send("Runtime.evaluate", {"expression": script, "contextId": world["executionContextId"]}, page.session)
                     page.world = world["executionContextId"]
-                got = await cdp.send("Runtime.evaluate", {"expression": code, "contextId": page.world, "returnByValue": True}, page.session)
+                got = await cdp.send("Runtime.evaluate", {"expression": code, "contextId": page.world, "returnByValue": by_value}, page.session)
                 break
             except BrowserError as exc:
                 # The page moved on between two steps.
@@ -667,7 +841,7 @@ class Browser:
         if "exceptionDetails" in got:
             text = (got["exceptionDetails"].get("exception") or {}).get("description") or got["exceptionDetails"]["text"]
             raise BrowserError(text.split("\n")[0].removeprefix("Error: "))
-        return got["result"].get("value")
+        return got["result"].get("value") if by_value else got["result"]
 
     async def _call(self, page: Page, function: str, *args: Any) -> Any:
         return await self._evaluate(page, f"crew.{function}({', '.join(json.dumps(arg) for arg in args)})")
@@ -738,6 +912,40 @@ class Browser:
         await self.cdp.send("Input.dispatchKeyEvent", down, page.session)
         if page.open:  # Enter can close a window.
             await self.cdp.send("Input.dispatchKeyEvent", {**event, "type": "keyUp"}, page.session)
+
+    async def upload(self, page: Page, ref: str, files: list[str]) -> str:
+        """Put files into a file input, or into the one a button opens. Returns what was used, for the user to follow."""
+        info = await self._call(page, "fileField", ref)
+        if not info["multiple"] and len(files) > 1:
+            raise BrowserError(f"{json.dumps(info['name'], ensure_ascii=False)} takes one file only, and {len(files)} were given.")
+        if info["input"]:
+            found = await self._evaluate(page, f"crew.fileInput({json.dumps(ref)})", by_value=False)
+            await self.cdp.send("DOM.setFileInputFiles", {"files": files, "objectId": found["objectId"]}, page.session)
+            return info["name"]
+        # A button or label that opens the picker, as on Workday and Greenhouse. Only while it opens is the
+        # picker caught, so the user's own clicks in the panel still open it.
+        spot = await self._call(page, "point", ref)
+        if spot["covered"]:
+            raise BrowserError(f"{ref} is covered by another element ({spot['covered']}). Close or use that first.")
+        await self.point_at(page, spot["x"], spot["y"], True)
+        page.chooser = asyncio.get_running_loop().create_future()
+        await self.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": True}, page.session)
+        try:
+            await self.click(page, spot["x"], spot["y"])
+            try:
+                chosen = await asyncio.wait_for(asyncio.shield(page.chooser), CHOOSER_SECONDS)
+            except asyncio.TimeoutError:
+                raise BrowserError(f"Clicking {ref} did not open a file picker. Give the ref of the button that opens it, or of the file input; browser_snapshot shows them.") from None
+        finally:
+            page.chooser = None
+            if page.open and self.cdp and self.cdp.open:
+                await asyncio.shield(self.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": False}, page.session))
+        if chosen.get("mode") == "selectSingle" and len(files) > 1:
+            raise BrowserError(f"{json.dumps(spot['name'], ensure_ascii=False)} takes one file only, and {len(files)} were given.")
+        if "backendNodeId" not in chosen:
+            raise BrowserError("The file picker opened, but the browser did not say for which field. Give the ref of the file input instead.")
+        await self.cdp.send("DOM.setFileInputFiles", {"files": files, "backendNodeId": chosen["backendNodeId"]}, page.session)
+        return spot["name"]
 
     async def screenshot(self, page: Page) -> str:
         got = await self.cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": 75}, page.session, timeout=20)
@@ -890,7 +1098,7 @@ class Browser:
 
 
 def _tool(name: str, text: str, needs: tuple[str, ...] = (), /, **fields: tuple[str, str]) -> dict[str, Any]:
-    properties = {field: {"type": kind, "description": about} for field, (kind, about) in fields.items()}
+    properties = {field: {"type": kind, "description": about, **({"items": {"type": "string"}} if kind == "array" else {})} for field, (kind, about) in fields.items()}
     schema = {"type": "object", "properties": properties, "required": list(needs), "additionalProperties": False}
     return {"name": f"browser_{name}", "description": text, "inputSchema": schema}
 
@@ -912,13 +1120,14 @@ TOOLS = [
     _tool("wait", "Wait until text appears, or for a number of seconds. Returns the page afterwards.", text=("string", "Text to wait for"), seconds=("number", "At most 30. Default 10 when waiting for text")),
     _tool("screenshot", "See the visible part of the page as an image, 1280 by 800. Use it to check looks and layout; snapshots are better for reading."),
     _tool("console", "Read the page's console messages and errors since the last call."),
+    _tool("upload", "Attach files to a file field, such as a resume PDF on a job application. Use this instead of asking the user to pick a file. Give the ref of the file input, or of the button or label that opens the file picker, such as \"Select file\"; leave ref out when the page has just one file input. The files must be in your project folders. Returns the page afterwards.", ("paths",), ref=REF, paths=("array", f"Absolute paths of the files, at most {UPLOADS}, each up to {UPLOAD_BYTES // 1024 // 1024} MB")),
     _tool("dialog", "Decide how the next confirm or prompt dialog is answered. Call it before the action that opens the dialog; dialogs are dismissed otherwise.", ("accept",), accept=("boolean", "Accept or dismiss"), text=("string", "Text for a prompt")),
 ]
 POINTER_SECONDS = 0.35
 WAIT_FOR_USER = "Until they hand it back, none of your browser tools work there, reading and screenshots included. Do other work or use another tab meanwhile. If you can't go on without it, say so and ask for it."
-TRIED = {"open": "Opening the page", "click": "The click", "hover": "Moving the pointer", "type": "Typing", "select": "Choosing an option", "press": "Pressing the key", "scroll": "Scrolling", "back": "Going back", "wait": "Waiting", "screenshot": "The screenshot", "snapshot": "Reading the page", "switch": "Switching tabs", "close": "Closing the tab"}
+TRIED = {"open": "Opening the page", "click": "The click", "hover": "Moving the pointer", "type": "Typing", "select": "Choosing an option", "press": "Pressing the key", "scroll": "Scrolling", "back": "Going back", "wait": "Waiting", "screenshot": "The screenshot", "snapshot": "Reading the page", "switch": "Switching tabs", "close": "Closing the tab", "upload": "Attaching the file"}
 DONE = {"Opening": "Opened", "Reading": "Read", "Taking": "Took", "Waiting": "Waited"}
-CHECKS = {"string": str, "integer": int, "number": (int, float), "boolean": bool}
+CHECKS = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "array": list}
 
 
 def check_arguments(tool: dict[str, Any], given: Any) -> dict[str, Any]:
@@ -934,7 +1143,59 @@ def check_arguments(tool: dict[str, Any], given: Any) -> dict[str, Any]:
             raise BrowserError(f"Unknown argument: {name}.")
         if not isinstance(value, CHECKS[wanted["type"]]) or (isinstance(value, bool) and wanted["type"] != "boolean"):
             raise BrowserError(f"{name} must be of type {wanted['type']}.")
+        if wanted["type"] == "array" and not all(isinstance(item, str) for item in value):
+            raise BrowserError(f"{name} must be a list of strings.")
     return given
+
+
+def working_folders(chat: str) -> list[Path]:
+    """The folders the agents of this chat work in: its project's, the main one first."""
+    try:
+        found = agents.chat_folders(chats.get_chat(chat))
+    except chats.ChatError:
+        found = []
+    return [Path(item["path"]) for item in found if item.get("exists")]
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    path_text, folder_text = os.path.normcase(str(path)), os.path.normcase(str(folder))
+    try:
+        return os.path.commonpath([path_text, folder_text]) == folder_text
+    except ValueError:  # Another drive.
+        return False
+
+
+def check_files(paths: list[str], folders: list[Path]) -> list[str]:
+    """Only files from the agent's own folders go to a website. Without any, from the user's home folder."""
+    if not paths:
+        raise BrowserError("paths is empty. Give the absolute path of at least one file.")
+    if len(paths) > UPLOADS:
+        raise BrowserError(f"At most {UPLOADS} files can be attached at once.")
+    roots = [folder.resolve() for folder in folders]
+    if not roots:
+        logging.getLogger(__name__).warning("The browser found no project folders for this agent, so it allows uploads from the home folder.")
+        roots = [Path.home().resolve()]
+    private = agents.STATE_DIR.resolve()  # The browser profile and the keys.
+    checked = []
+    for given in paths:
+        path = Path(given).expanduser()
+        if not path.is_absolute():
+            raise BrowserError(f"{given} is not an absolute path.")
+        try:
+            real = path.resolve(strict=True)  # A link can not lead out of the folders.
+        except (OSError, RuntimeError):
+            raise BrowserError(f"{given} does not exist.") from None
+        if real.is_dir():
+            raise BrowserError(f"{given} is a folder. Give the path of a file.")
+        if not real.is_file():
+            raise BrowserError(f"{given} is not a regular file.")
+        if _inside(real, private) or not any(_inside(real, root) for root in roots):
+            where = ", ".join(str(root) for root in roots)
+            raise BrowserError(f"{given} is outside the folders you work in, so it can't be uploaded. Allowed: {where}. Copy the file into one of them first.")
+        if real.stat().st_size > UPLOAD_BYTES:
+            raise BrowserError(f"{given} is larger than {UPLOAD_BYTES // 1024 // 1024} MB.")
+        checked.append(str(real))
+    return checked
 
 
 def list_tabs(space: Space) -> str:
@@ -988,7 +1249,7 @@ def check_place(space: Space, page: Page, name: str, args: dict[str, Any]) -> No
         other = next((item for item in space.pages if item is not page and item.doc == doc), None)
         if other:
             raise BrowserError(f"{args['ref']} is in tab {other.number}, but your current tab is {page.number}. Call browser_switch first.")
-    elif name in {"click", "press", "scroll", "back"} and space.told is not page:
+    elif name in {"click", "press", "scroll", "back", "upload"} and space.told is not page:
         raise BrowserError(f"Your current tab is tab {page.number}, and you have not read it since it changed. Call browser_snapshot or browser_screenshot first.")
 
 
@@ -1066,6 +1327,10 @@ async def use_tool(browser: Browser, space: Space, page: Page | None, name: str,
         await browser.point_at(page, spot["x"], spot["y"])
         field = await browser._call(page, "choose", args["ref"], args["option"])
         said = f"Chose {json.dumps(args['option'], ensure_ascii=False)} in {json.dumps(field['name'], ensure_ascii=False)}"
+    elif name == "upload":
+        field = await browser.upload(page, args.get("ref", ""), args["paths"])
+        names = ", ".join(json.dumps(Path(path).name, ensure_ascii=False) for path in args["paths"])
+        said = f"Attached {names}" + (f" to {json.dumps(field, ensure_ascii=False)}" if field else "")
     elif name == "press":
         await browser.press(page, args["key"])
         said = f"Pressed {args['key']}"
@@ -1129,6 +1394,8 @@ async def run_tool(browser: Browser, chat: str, who: str, name: str, given: Any)
         if not tool:
             raise BrowserError(f"There is no tool called {name}.")
         args, name = check_arguments(tool, given), name.removeprefix("browser_")
+        if name == "upload":
+            args = {**args, "paths": check_files(args["paths"], working_folders(chat))}
         space = await browser.space(chat, who)
         end = time.monotonic() + HOLD_SECONDS
         while True:

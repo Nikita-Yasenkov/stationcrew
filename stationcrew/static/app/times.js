@@ -23,6 +23,7 @@ export function turnsOf(events, working) {
     if (e.kind === "user") { if (!parts) { parts = []; who = "master"; at = e.at; group = null; } else go(e); }
     else if (!parts || e.kind === "answer") continue;
     else if (e.kind === "note") { if (e.left) go(e); }
+    else if (e.going) continue;   // the master answered in between, and the flow goes on
     else if (e.kind === "handoff" && e.again && group) { group.size++; group.lanes.push({ who: e.who, from: e.at, to: null }); }
     else if (e.kind === "handoff" && e.batch) {
       if (!group) { close(e.at); parts.push(group = { lanes: [], size: e.batch, from: e.at, to: null }); }

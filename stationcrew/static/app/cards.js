@@ -1,40 +1,62 @@
 // The cards for things that wait for the user: an agent's question, and work that failed.
 import { t, el, icon, iconButton, setText, agentName } from "./util.js";
+import { suggest } from "./suggest.js";
+import { tagging, sending as toSend } from "./tags.js";
+import { dictation, choosing } from "./dictate.js";
 import { markdown } from "./markdown.js";
 import { silentText, signText, pageText } from "./status.js";
 import { NAMES, offerOf } from "./models.js";
 import { signInTo, waits } from "./providers.js";
 
 // onAnswer(text, question) returns true once the answer is sent.
-export function questionCard({ who, text, options = [], asked, chat, onAnswer }) {
+export function questionCard({ who, text, options = [], asked, chat, onAnswer, place }) {
   const agent = agentName(who), row = el("div", { class: "row wrap" });
   const card = el("section", { class: "card", "data-who": who, "aria-label": t("ask.title", { agent }) + (chat ? `: ${chat.title}` : "") },
     el("h3", {}, icon("message-circle-question-mark"), el("span", { class: "grow" }, t("ask.title", { agent }))),
     chat ? el("a", { class: "where", href: `#/chat/${encodeURIComponent(chat.id)}` }, chat.title) : null, markdown(text), row);
-  let sending = false;
-  async function answer(value) {
+  let sending = false, spoken = false;
+  async function answer(value, files = []) {
     if (sending || !value.trim()) return;
     sending = true;
-    for (const part of row.querySelectorAll("button, input")) part.disabled = true;
-    if (await onAnswer(value.trim(), { who, asked })) return;
+    const lock = (off) => { for (const part of row.querySelectorAll("button, input")) part.disabled = off; };
+    lock(true);
+    if (await onAnswer(value.trim(), { who, asked, spoken }, files)) return;
     sending = false;
-    for (const part of row.querySelectorAll("button, input")) part.disabled = false;
+    lock(false);
   }
   function choices(focus) {
     const write = iconButton("pencil", t("ask.write"), writing, { class: "ib box" });
+    const buttons = options.map((option, i) => el("button", { type: "button", class: `tb long ${i ? "" : "pri"}`, onclick: () => answer(option) }, option.replace(/`|\*\*/g, "")));
+    let picked = -1;
+    const mic = options.length ? choosing({ options, node: row, send: () => answer(options[picked]), pick(i) {
+      picked = i;
+      spoken = i >= 0;
+      buttons.forEach((button, at) => { button.classList.toggle("pri", i < 0 ? !at : at === i); if (at === i) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current"); });
+    } }) : null;
+    row.onkeydown = (e) => { mic?.key(e); };   // without the braces, its false would cancel every key
     row.replaceChildren(...(options.length
-      ? [...options.map((option, i) => el("button", { type: "button", class: `tb long ${i ? "" : "pri"}`, onclick: () => answer(option) }, option.replace(/`|\*\*/g, ""))), write]
+      ? [...buttons, mic.button, write, mic.line]
       : [el("button", { type: "button", class: "tb pri", onclick: writing }, icon("pencil"), t("ask.write"))]));
-    if (focus) row.lastElementChild.focus();
+    if (focus) row.querySelector("button:last-of-type").focus();
   }
   function writing() {
+    let files = [];
+    spoken = false;
+    row.onkeydown = null;
     const field = el("input", { class: "in", type: "text", "aria-label": t("ask.box"), placeholder: t("ask.box"), autocomplete: "off" });
-    const form = el("form", { class: "row grow", onsubmit: (e) => { e.preventDefault(); answer(field.value); }, onkeydown: (e) => {
+    const tags = tagging({ field, place, get: () => files, set: (next) => { files = next; }, redraw: () => list.draw() });
+    const list = suggest({ field, label: t("tag.suggest"), sources: [tags.source], onUse() {} });
+    const mic = dictation({ field, spoken: () => { spoken = true; } });
+    field.addEventListener("keydown", (e) => { if (!e.isComposing && !list.key(e)) mic.key(e); });
+    const form = el("form", { class: "reply", onsubmit: async (e) => { e.preventDefault(); if (mic.on()) mic.finish(); else if (field.value.trim() && !sending && await tags.ready()) answer(field.value, toSend(files)); }, onkeydown: (e) => {
+      if (e.defaultPrevented) return;
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
       e.stopPropagation();   // closes only the answer, not the list around it
-      choices(true);
-    } }, field, el("button", { type: "submit", class: "ib go", "aria-label": t("ask.send"), title: t("ask.send") }, icon("arrow-up")), iconButton("x", t("app.cancel"), () => choices(true)));
+      close();
+    } }, tags.node, el("div", { class: "row" }, tags.clip, field, mic.button, el("button", { type: "submit", class: "ib go", "aria-label": t("ask.send"), title: t("ask.send") }, icon("arrow-up")), iconButton("x", t("app.cancel"), () => close()), tags.input), mic.line, list.list);
+    const close = () => { mic.drop(); spoken = false; tags.drop(); choices(true); };
+    tags.dropOn(form);
     row.replaceChildren(form);
     field.focus();
   }
@@ -95,14 +117,14 @@ export function pageCard({ who, chat, onHand, onShow }) {
 }
 
 // An agent that stopped or failed while its request is still open. The user decides what happens with its task.
-export function jobCard({ who, state, restarted, text, files, task, chat, onAct, onGive, onOpen }) {
+export function jobCard({ who, state, restarted, flow, text, files, task, chat, onAct, onGive, onOpen }) {
   const agent = agentName(who), failed = state === "failed";
   const title = t(failed ? "fail.title" : restarted ? "job.restarted" : "job.stopped", { agent });
   const act = (action) => () => press(row, () => onAct(who, action));
   const give = el("button", { type: "button", class: "tb", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => onGive(who, give) }, t("fail.give"));
   const row = el("div", { class: "row wrap" },
     el("button", { type: "button", class: "tb pri", onclick: act("resume") }, t(failed ? "fail.retry" : "toast.resume")), give,
-    failed ? null : el("button", { type: "button", class: "tb", onclick: act("skip") }, t("job.skip")),
+    failed && !flow ? null : el("button", { type: "button", class: "tb", onclick: act("skip") }, t("job.skip")),
     onOpen ? iconButton("scroll-text", t("fail.open"), onOpen, { class: "ib box" }) : null);
   return el("section", { class: `card ${failed ? "fail" : "halt"}`, "aria-label": title + (chat ? `: ${chat.title}` : "") },
     el("h3", {}, icon(failed ? "triangle-alert" : "circle-stop"), title),

@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Copies SheetJS into stationcrew/static/app/lib/. Only needed to update it: npm ci && npm run build. npm itself only has an old version, so it comes from its makers; package-lock.json keeps the checksum.",
+  "type": "module",
+  "scripts": { "build": "node build.js" },
+  "devDependencies": { "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz" }
+}
