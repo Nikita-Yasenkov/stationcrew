@@ -193,7 +193,7 @@ export function webView() {
   }
   view.addEventListener("pointerdown", (e) => {
     e.preventDefault();
-    view.focus();
+    view.focus({ preventScroll: true });   // on the canvas a part of it can be off the screen, and it must stay under the pointer
     if (driven) { control.classList.remove("hint"); void control.offsetWidth; control.classList.add("hint"); say(t("web.first", { agent: nameOf(state.who) })); return; }
     if (!mine()) return;
     down = true;
