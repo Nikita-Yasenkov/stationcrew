@@ -150,6 +150,48 @@ class DictationTests(PageTests):
         await self.wait_for(lambda: self.sent)
         self.assertEqual(self.sent, [("2", "600 hertz. The end.")])
 
+    async def test_choosing_an_answer(self) -> None:
+        self.ask("1", "Which one?", "Keep `both`", "Delete the old one", "Ask me later")
+        await self.open("1")
+        chosen = "[...document.querySelectorAll('.card .long')].findIndex(e => e.ariaCurrent === 'true')"
+        said, mic = "document.querySelector('.card .hearing .grow').innerText", "document.querySelector('.card .mic')"
+        await self.tap(mic)
+        await self.until(f"{said}.startsWith('Listening. Say an answer')")
+
+        def say(words: str) -> None:
+            voice._worker.ear.hear({"text": words})
+
+        await self.wait_for(lambda: voice._worker and voice._worker.ear)
+        # "Send" alone does nothing, and what isn't an answer is shown.
+        say("Send it.")
+        await self.until(f"{said}.includes('I heard “Send it”')")
+        self.assertEqual(await self.js(chosen), -1)
+        say("Option two.")
+        await self.until(f"{chosen} === 1 && {said}.includes('Chosen: Delete the old one')")
+        say("Keep both!")
+        await self.until(f"{chosen} === 0")
+        self.assertEqual(self.sent, [])
+        # Thrown away: nothing is chosen any more.
+        await self.browser.press(self.tab, "Escape")
+        await self.until(f"{chosen} === -1 && document.querySelector('.card .hearing').hidden")
+        await self.browser.press(self.tab, "Control+Shift+Space")   # the microphone has the focus, so it is this one
+        await self.until(f"!document.querySelector('.card .hearing').hidden")
+        await self.wait_for(lambda: voice._worker.ear)
+        say("The third one, please")
+        await self.until(f"{chosen} === 2")
+        say("Yes, send it.")
+        await self.wait_for(lambda: self.sent)
+        self.assertEqual(self.sent, [("1", "Ask me later")])
+
+    async def test_which_answer_was_meant(self) -> None:
+        options = ["Yes, delete them", "No", "Yes, but keep a copy", "Use port 8080"]
+        for words, wanted in (
+            ("One.", 0), ("2", 1), ("to", 1), ("Number three.", 2), ("the last", -1), ("I choose the fourth option", 3), ("Five", -1), ("0", -1), ("no", 1), ("No.", 1), ("yes", -1), ("Yes, delete them!", 0),
+            ("keep a copy", 2), ("port 8080", 3), ("", -1), ("know", -1), ("I don't know", -1),
+        ):
+            got = await self.page(f"import('/static/app/dictate.js').then((all) => all.optionOf({json.dumps(words)}, {json.dumps(options)}))")
+            self.assertEqual(got, wanted, words)
+
     async def test_when_it_can_not_listen(self) -> None:
         await self.open("3")
         for trouble, words in (("NotAllowedError", "isn’t allowed"), ("NotFoundError", "No microphone"), ("NotReadableError", "Another program")):

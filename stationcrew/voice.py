@@ -40,6 +40,7 @@ MODEL_FILES = {"encoder.int4.onnx", "encoder.int4.weights", "decoder.int8.onnx",
 # What a part takes on the disk while it is unpacked, together with its download.
 ROOM = {"engine": 120_000_000, "model": 620_000_000, "pauses": 2_000_000}
 IDLE_SECONDS = 300  # the program with the model needs about 1 GB of memory, so it ends when nobody dictates
+WANTED = "download"  # in the settings, from setup until the next start
 LOCK = threading.Lock()
 
 
@@ -94,6 +95,11 @@ def missing() -> dict[str, tuple[Path, list[dict[str, Any]]]]:
     return {name: part for name, part in parts().items() if not part[0].is_dir()}
 
 
+def size() -> int:
+    """What is still to be downloaded."""
+    return sum(pin["size"] for _, pins in missing().values() for pin in pins)
+
+
 # ---------- downloading ----------
 
 
@@ -103,7 +109,7 @@ class Install:
     def __init__(self) -> None:
         self.stop = threading.Event()
         self.got = 0
-        self.size = sum(pin["size"] for _, pins in missing().values() for pin in pins)
+        self.size = size()
         self.step = "download"
         self.thread = threading.Thread(target=self.run, daemon=True, name="voice-download")
 
@@ -250,9 +256,8 @@ def status() -> dict[str, Any]:
         job, error = _install, _error
     if job:
         return {"state": "loading", "on": on, "size": job.size, "got": job.got, "step": job.step}
-    lacking = missing()
-    size = sum(pin["size"] for _, pins in lacking.values() for pin in pins)
-    return {"state": "off" if lacking else "ready", "on": on, "size": size, "error": error if lacking else "", "used": _used()}
+    lacking = bool(missing())
+    return {"state": "off" if lacking else "ready", "on": on, "size": size(), "error": error if lacking else "", "used": _used()}
 
 
 def install() -> None:
@@ -265,6 +270,16 @@ def install() -> None:
         _error = ""
         _install = Install()
         _install.thread.start()
+
+
+def begin() -> None:
+    """When stationcrew starts: get what the user asked for in the terminal's setup."""
+    with agents.CONFIG_LOCK:
+        if agents.load_config().get("voice") != WANTED:
+            return
+        agents.save_config({**agents.load_config(), "voice": True})
+    if not unsupported():
+        install()
 
 
 def cancel(wait: float = 10) -> None:

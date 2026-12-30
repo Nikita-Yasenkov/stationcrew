@@ -2,7 +2,7 @@
 import { t, el, icon, iconButton, setText, agentName } from "./util.js";
 import { suggest } from "./suggest.js";
 import { tagging, sending as toSend } from "./tags.js";
-import { dictation } from "./dictate.js";
+import { dictation, choosing } from "./dictate.js";
 import { markdown } from "./markdown.js";
 import { silentText, signText, pageText } from "./status.js";
 import { NAMES, offerOf } from "./models.js";
@@ -14,29 +14,39 @@ export function questionCard({ who, text, options = [], asked, chat, onAnswer, p
   const card = el("section", { class: "card", "data-who": who, "aria-label": t("ask.title", { agent }) + (chat ? `: ${chat.title}` : "") },
     el("h3", {}, icon("message-circle-question-mark"), el("span", { class: "grow" }, t("ask.title", { agent }))),
     chat ? el("a", { class: "where", href: `#/chat/${encodeURIComponent(chat.id)}` }, chat.title) : null, markdown(text), row);
-  let sending = false;
+  let sending = false, spoken = false;
   async function answer(value, files = []) {
     if (sending || !value.trim()) return;
     sending = true;
     const lock = (off) => { for (const part of row.querySelectorAll("button, input")) part.disabled = off; };
     lock(true);
-    if (await onAnswer(value.trim(), { who, asked }, files)) return;
+    if (await onAnswer(value.trim(), { who, asked, spoken }, files)) return;
     sending = false;
     lock(false);
   }
   function choices(focus) {
     const write = iconButton("pencil", t("ask.write"), writing, { class: "ib box" });
+    const buttons = options.map((option, i) => el("button", { type: "button", class: `tb long ${i ? "" : "pri"}`, onclick: () => answer(option) }, option.replace(/`|\*\*/g, "")));
+    let picked = -1;
+    const mic = options.length ? choosing({ options, node: row, send: () => answer(options[picked]), pick(i) {
+      picked = i;
+      spoken = i >= 0;
+      buttons.forEach((button, at) => { button.classList.toggle("pri", i < 0 ? !at : at === i); if (at === i) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current"); });
+    } }) : null;
+    row.onkeydown = (e) => mic?.key(e);
     row.replaceChildren(...(options.length
-      ? [...options.map((option, i) => el("button", { type: "button", class: `tb long ${i ? "" : "pri"}`, onclick: () => answer(option) }, option.replace(/`|\*\*/g, ""))), write]
+      ? [...buttons, mic.button, write, mic.line]
       : [el("button", { type: "button", class: "tb pri", onclick: writing }, icon("pencil"), t("ask.write"))]));
-    if (focus) row.lastElementChild.focus();
+    if (focus) row.querySelector("button:last-of-type").focus();
   }
   function writing() {
     let files = [];
+    spoken = false;
+    row.onkeydown = null;
     const field = el("input", { class: "in", type: "text", "aria-label": t("ask.box"), placeholder: t("ask.box"), autocomplete: "off" });
     const tags = tagging({ field, place, get: () => files, set: (next) => { files = next; }, redraw: () => list.draw() });
     const list = suggest({ field, label: t("tag.suggest"), sources: [tags.source], onUse() {} });
-    const mic = dictation({ field });
+    const mic = dictation({ field, spoken: () => { spoken = true; } });
     field.addEventListener("keydown", (e) => { if (!e.isComposing && !list.key(e)) mic.key(e); });
     const form = el("form", { class: "reply", onsubmit: async (e) => { e.preventDefault(); if (mic.on()) mic.finish(); else if (field.value.trim() && !sending && await tags.ready()) answer(field.value, toSend(files)); }, onkeydown: (e) => {
       if (e.defaultPrevented) return;
@@ -45,7 +55,7 @@ export function questionCard({ who, text, options = [], asked, chat, onAnswer, p
       e.stopPropagation();   // closes only the answer, not the list around it
       close();
     } }, tags.node, el("div", { class: "row" }, tags.clip, field, mic.button, el("button", { type: "submit", class: "ib go", "aria-label": t("ask.send"), title: t("ask.send") }, icon("arrow-up")), iconButton("x", t("app.cancel"), () => close()), tags.input), mic.line, list.list);
-    const close = () => { mic.drop(); tags.drop(); choices(true); };
+    const close = () => { mic.drop(); spoken = false; tags.drop(); choices(true); };
     tags.dropOn(form);
     row.replaceChildren(form);
     field.focus();

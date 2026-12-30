@@ -64,6 +64,7 @@ async def lifespan(app: FastAPI):
     agents.backfill_timeline()
     agents.resume_loop()
     views.tidy()
+    voice.begin()
     yield
     await asyncio.to_thread(voice.close)
     await app.state.terminals.stop()

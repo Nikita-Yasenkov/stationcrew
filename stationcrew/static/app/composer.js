@@ -7,6 +7,7 @@ import { modelButton, anyReady } from "./models.js";
 import { dictation } from "./dictate.js";
 
 export function composer({ onSend, onStop, getModel, setModel, getTeam, place }) {
+  const said = new Set();   // the messages that were at least partly spoken
   let key = "", busy = false, sending = false, skills = [], skillsFor = "", looked = "";
   const box = el("textarea", { rows: 1, "aria-label": t("chat.box"), placeholder: t("chat.box"), autocomplete: "off" });
   const tags = tagging({ field: box, place, whose: () => key, get: (id = key) => tagsOf(id), set: (next, id = key) => setTags(id, next), redraw: () => list.draw() });
@@ -15,7 +16,7 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
     find: /(?:^|\s)\/([^\s/]*)$/,
     items: (query) => skills.filter((skill) => skill.name.toLowerCase().includes(query.toLowerCase())).map((skill) => ({ text: "/" + skill.name, title: skill.description, parts: () => [el("b", {}, "/" + skill.name), el("span", { class: "mute el" }, skill.description || "")] })),
   }, tags.source] });
-  const mic = dictation({ field: box, whose: () => key, late: (id, words) => { const text = draftOf(id); setDraft(id, text + (/\S$/.test(text) ? " " : "") + words); } });
+  const mic = dictation({ field: box, whose: () => key, late: (id, words) => { const text = draftOf(id); setDraft(id, text + (/\S$/.test(text) ? " " : "") + words); }, spoken: (id) => said.add(id) });
   const send = el("button", { type: "submit", class: "ib go", "aria-label": `${t("chat.send")} (Enter)`, title: `${t("chat.send")} (Enter)` }, icon("arrow-up"));
   const stop = iconButton("circle-stop", `${t("chat.stop")} (${keys(".", true)})`, () => { onStop(); box.focus(); }, { class: "ib box", hidden: true });
   const slash = iconButton("square-slash", t("chat.commands"), () => list.toggle("/"), { class: "ib opt" });
@@ -42,7 +43,7 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
     skillsFor = runtime;
     try { const found = (await api(`skills?runtime=${runtime}`)).skills; if (runtime === skillsFor) { skills = found; list.draw(); } } catch { skillsFor = ""; }
   }
-  function changed() { setDraft(key, box.value); grow(); ready(); }
+  function changed() { if (!box.value.trim()) said.delete(key); setDraft(key, box.value); grow(); ready(); }
 
   async function submit() {
     if (mic.on()) { mic.finish(); return; }   // the last words are still coming, and nothing is sent unseen
@@ -51,9 +52,10 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
     sending = true;
     ready();
     let files = [], sent = false;
-    if (await tags.ready() && from === key) { files = tagsOf(from); sent = await onSend(text, toSend(files)); }
+    if (await tags.ready() && from === key) { files = tagsOf(from); sent = await onSend(text, toSend(files), said.has(from)); }
     sending = false;
     if (sent) {
+      said.delete(from);
       // Keep anything typed while it was being sent.
       const now = from === key ? box.value : draftOf(from), rest = now.trim() === text ? "" : now;
       setDraft(from, rest);

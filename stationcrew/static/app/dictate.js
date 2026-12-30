@@ -1,13 +1,15 @@
 // Dictation: a microphone button for a text field. What the user says appears at the cursor, after each pause. It is never sent by itself.
-import { t, el, icon, iconButton, keys, setText } from "./util.js";
+import { t, el, iconButton, keys, setText, setAttr } from "./util.js";
 import { toast } from "./toast.js";
 import { say } from "./say.js";
 import { voice, onVoice, prepared, look } from "./voice.js";
+import { hush, whileListening } from "./aloud.js";
 
 const RATE = 16000;
 let now = null;                    // the one that listens; there is never a second
-const fields = new WeakMap();      // field → its dictation, for the shortcut
-export const dictationOf = (field) => fields.get(field);
+const mics = new WeakMap();        // a field, or the answers of a question → its microphone, for the shortcut
+export const micAt = (node) => { for (; node; node = node.parentElement) if (mics.has(node)) return mics.get(node); };
+whileListening(() => !!now);
 
 const TROUBLE = { NotAllowedError: "voice.notAllowed", NotFoundError: "voice.noMic", NotReadableError: "voice.micBusy" };
 
@@ -80,28 +82,75 @@ function recording({ onText, onLevel, onReady, onEnd }) {
   return { finish, drop: () => end() };
 }
 
-// whose(): the message being written. late(id, text): words that came after the user went to another one.
-export function dictation({ field, whose = () => "", late = () => {} }) {
-  let rec = null, owner = "", ending = false, starting = false, pieces = [], before = null, mine = "";
+// A microphone button, and the line that shows it is on. ready(): whether it can be used here. alive(): whether its place on the page is still there.
+function listening({ talk = "voice.talk", ready = () => true, alive = () => true, onBegin = () => {}, onWords, onDrop = () => {}, focus = () => {} }) {
+  let rec = null, ending = false, starting = false, loading = false, note = "";
   const button = iconButton("mic", "", () => toggle(), { class: "ib mic", hidden: true, "aria-pressed": "false" });
   const bars = el("span", { class: "level", "aria-hidden": "true" }, el("i"), el("i"), el("i"), el("i"));
   const text = el("span", { class: "grow", role: "status" });
-  const line = el("div", { class: "row hearing", hidden: true }, bars, text, el("button", { type: "button", class: "tb small", title: `${t("voice.drop")} (Esc)`, onclick: () => { drop(); field.focus(); } }, t("voice.discard")));
+  const line = el("div", { class: "row hearing", hidden: true }, bars, text, el("button", { type: "button", class: "tb small", title: `${t("voice.drop")} (Esc)`, onclick: () => { drop(); focus(); } }, t("voice.discard")));
 
-  function draw(ready = true) {
-    const on = !!rec, label = t(on ? "voice.finish" : "voice.talk");
-    button.hidden = !on && (!voice()?.on || field.disabled);
-    button.setAttribute("aria-pressed", String(on && !ending));
-    button.setAttribute("aria-label", label);
-    button.title = `${label} (${keys("Space", true)})`;
+  function draw() {
+    const on = !!rec, label = t(on ? "voice.finish" : talk);
+    button.hidden = !on && (!voice()?.on || !ready());
+    setAttr(button, "aria-pressed", String(on && !ending));
+    setAttr(button, "aria-label", label);
+    setAttr(button, "title", `${label} (${keys("Space", true)})`);
     line.hidden = !on;
-    setText(text, !on ? "" : t(ending ? "voice.writing" : ready ? "voice.listening" : "voice.loading"));
+    setText(text, !on ? "" : ending ? t("voice.writing") : note || t(loading ? "voice.loading" : "voice.listening"));
     if (!on || ending) level(0);
   }
   function level(value) {
     const high = Math.min(1, Math.sqrt(value) * 2.2);
     [...bars.children].forEach((bar, i) => { bar.style.transform = `scaleY(${Math.max(0.15, Math.min(1, high * [0.7, 1, 0.85, 0.55][i]))})`; });
   }
+  async function begin() {
+    if (rec || starting || !ready()) return;
+    now?.finish();
+    starting = true;
+    const can = await prepared();
+    starting = false;
+    if (!can || rec || !alive()) return;
+    [ending, loading, note] = [false, true, ""];
+    now = self;
+    hush();
+    onBegin();
+    rec = recording({
+      onReady: () => { loading = false; draw(); },
+      onLevel: (value) => { if (!alive()) drop(); else level(value); },
+      onText: (words) => { if (alive()) onWords(words); },
+      onEnd(problem) {
+        rec = null;
+        if (now === self) now = null;
+        draw();
+        if (problem) toast(t(problem));
+      },
+    });
+    draw();
+    focus();
+  }
+  function finish() { if (rec && !ending) { ending = true; draw(); rec.finish(); } }
+  function drop() { if (rec) { rec.drop(); onDrop(); } }
+  function toggle() { if (rec) { finish(); focus(); } else begin(); }
+  // Esc throws the recording away and Enter only ends it, so nothing is sent that the user hasn't seen.
+  function key(e) {
+    if (!rec || e.isComposing || !(e.key === "Escape" || (e.key === "Enter" && !e.shiftKey))) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") drop(); else finish();
+    return true;
+  }
+  const self = { button, line, on: () => !!rec, finish, drop, toggle, key, draw, tell(words) { note = words; draw(); } };
+  let seen = false;   // an answer's button is gone once the answer is sent
+  const off = onVoice(() => { seen ||= alive(); if (seen && !alive()) off(); else draw(); });
+  draw();
+  if (!voice()) look();
+  return self;
+}
+
+// Dictation into a field. whose(): the message being written. late(id, text): words that came after the user went to another one. spoken(id): some of it was spoken.
+export function dictation({ field, whose = () => "", late = () => {}, spoken = () => {} }) {
+  let owner = "", pieces = [], before = null, mine = "";
   function insert(words) {
     const { selectionStart: from, selectionEnd: to, value } = field;
     const piece = (/[^\s([{"'“‘]$/.test(value.slice(0, from)) ? " " : "") + words + (/^[\p{L}\p{N}]/u.test(value.slice(to)) ? " " : "");
@@ -112,61 +161,58 @@ export function dictation({ field, whose = () => "", late = () => {} }) {
     field.scrollTop = field.scrollHeight;
     say(words);
   }
-  async function begin() {
-    if (rec || starting || field.disabled) return;
-    now?.finish();
-    starting = true;
-    const can = await prepared();
-    starting = false;
-    if (!can || rec || !field.isConnected) return;
-    owner = whose();
-    before = { value: field.value, from: field.selectionStart, to: field.selectionEnd };
-    mine = field.value;
-    pieces = [];
-    ending = false;
-    now = self;
-    rec = recording({
-      onReady: () => { if (rec && !ending) draw(); },
-      onLevel: (value) => { if (!field.isConnected) drop(); else level(value); },
-      onText(words) { if (!field.isConnected) return; if (whose() === owner) insert(words); else late(owner, words); },
-      onEnd(problem) {
-        rec = null;
-        ending = false;
-        if (now === self) now = null;
-        draw();
-        if (problem) toast(t(problem));
-      },
-    });
-    draw(false);
-    field.focus();
-  }
-  function finish() { if (rec && !ending) { ending = true; draw(); rec.finish(); } }
-  // Takes back what was said, but nothing the user typed in the meantime.
-  function drop() {
-    if (!rec) return;
-    rec.drop();
-    if (whose() !== owner || !pieces.length) return;
-    if (field.value === mine) { field.value = before.value; field.setSelectionRange(before.from, before.to); } else for (const piece of pieces.reverse()) {
-      const at = field.value.lastIndexOf(piece);
-      if (at >= 0) field.setRangeText("", at, at + piece.length, "preserve");
-    }
-    field.dispatchEvent(new Event("input", { bubbles: true }));
-  }
-  function toggle() { if (rec) { finish(); field.focus(); } else begin(); }
-  // Esc throws the recording away and Enter only ends it, so nothing is sent that the user hasn't seen.
-  function key(e) {
-    if (!rec || e.isComposing || !(e.key === "Escape" || (e.key === "Enter" && !e.shiftKey))) return false;
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.key === "Escape") drop(); else finish();
-    return true;
-  }
-  const self = { button, line, on: () => !!rec, finish, drop, toggle, key, draw: () => { if (!rec) draw(); } };
-  fields.set(field, self);
-  let seen = false;   // an answer's field is gone once the answer is sent
-  const off = onVoice(() => { seen ||= field.isConnected; if (seen && !field.isConnected) off(); else self.draw(); });
-  draw();
-  if (!voice()) look();
-  return self;
+  const mic = listening({
+    ready: () => !field.disabled, alive: () => field.isConnected, focus: () => field.focus(),
+    onBegin() {
+      owner = whose();
+      before = { value: field.value, from: field.selectionStart, to: field.selectionEnd };
+      mine = field.value;
+      pieces = [];
+    },
+    onWords(words) { spoken(owner); if (whose() === owner) insert(words); else late(owner, words); },
+    // Takes back what was said, but nothing the user typed in the meantime.
+    onDrop() {
+      if (whose() !== owner || !pieces.length) return;
+      if (field.value === mine) { field.value = before.value; field.setSelectionRange(before.from, before.to); } else for (const piece of pieces.reverse()) {
+        const at = field.value.lastIndexOf(piece);
+        if (at >= 0) field.setRangeText("", at, at + piece.length, "preserve");
+      }
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    },
+  });
+  mics.set(field, mic);
+  return mic;
+}
+
+const NUMBERS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"], ORDER = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
+const simple = (text) => text.toLowerCase().replace(/[`*]/g, "").replace(/['’]/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+// Which of the options was said: its number, or its words. -1 when it isn't clear.
+export function optionOf(words, options) {
+  const said = simple(words), all = options.map(simple), same = all.indexOf(said);
+  if (same >= 0) return same;
+  const short = said.replace(/^(?:(?:i )?(?:choose|pick|select|take|want)|(?:lets|please) (?:choose|pick|select|take)) /, "").replace(/^the /, "").replace(/(?: (?:please|one|option|answer))+$/, "").replace(/^(?:option|number|answer) (?:number )?/, "");
+  const at = /^\d+$/.test(short) ? short - 1 : Math.max(NUMBERS.indexOf(short), ORDER.indexOf(short), short === "to" || short === "too" ? 1 : -1);
+  if (at >= 0) return at < options.length ? at : -1;
+  // Part of one option is enough, but only when no other has it too.
+  const found = short.length > 1 ? all.flatMap((option, i) => ` ${option} `.includes(` ${short} `) || ` ${said} `.includes(` ${option} `) ? [i] : []) : [];
+  return found.length === 1 ? found[0] : -1;
+}
+// Choosing an answer by voice. pick(i) shows the choice; send() is only called for the word "send", said after that.
+export function choosing({ options, node, pick, send }) {
+  let chosen = -1;
+  const mic = listening({
+    talk: "ask.speak", alive: () => node.isConnected,
+    onBegin: () => { chosen = -1; pick(-1); mic.tell(t("ask.sayOne")); },
+    onWords(words) {
+      if (chosen >= 0 && /^(?:yes )?(?:please )?send(?: it)?(?: please)?$/.test(simple(words))) { mic.finish(); send(); return; }
+      const next = optionOf(words, options);
+      if (next >= 0) { chosen = next; pick(next); }
+      const line = next >= 0 ? t("ask.chosen", { answer: options[next].replace(/`|\*\*/g, "") }) : t(chosen >= 0 ? "ask.unclearSend" : "ask.unclear", { words: words.replace(/[.!?]+$/, "") });
+      mic.tell(line);
+    },
+    onDrop: () => pick(-1),
+  });
+  mics.set(node, mic);
+  return mic;
 }
 addEventListener("pagehide", () => now?.drop());

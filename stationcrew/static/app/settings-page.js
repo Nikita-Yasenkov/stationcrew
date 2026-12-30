@@ -1,10 +1,11 @@
 // Settings: the theme, how agents run, dictation, and the list of shortcuts.
 import { t, el, api, setAttr, setText, keys } from "./util.js";
-import { choice, flipField } from "./form.js";
+import { choice, flipField, field, select } from "./form.js";
 import { toast } from "./toast.js";
 import { installField } from "./install.js";
 import { ask } from "./dialog.js";
 import { voice, onVoice, look, install, cancel, remove, turn, problemText, share, mb } from "./voice.js";
+import { way, setWay, voices, voiceNow, setVoice, onVoices, read, hush } from "./aloud.js";
 
 const still = (node) => () => ({ node, title: () => "", actions: () => [], dirty: () => false, back() {}, failed() {}, async load() {} });
 export function lookPage({ themes }) {
@@ -52,8 +53,19 @@ export function voicePage() {
     buttons.replaceChildren(...{ unsupported: now.used ? [drop] : [], off: [button("voice.get", install, true), ...(now.used ? [drop] : [])], loading: [button("app.cancel", cancel)], ready: [drop] }[state]);
     if (inside) buttons.firstElementChild?.focus();
   }
+  // Reading aloud, which needs no download.
+  const reading = el("div", { class: "f" });
+  function drawReading() {
+    const all = voices(), pick = select(all.map((one) => [one.name, one.name]), voiceNow()?.name, { onchange: () => { setVoice(pick.value); hush(); read(t("aloud.sample")); } });
+    reading.replaceChildren(el("b", { "aria-hidden": "true" }, t("aloud.title")), el("p", { class: "mute" }, t(all.length ? "aloud.note" : "aloud.none")), ...(all.length ? [
+      choice(t("aloud.title"), [["never", "volume-x", t("aloud.never")], ["spoken", "mic", t("aloud.spoken")], ["always", "volume-2", t("aloud.always")]], way(), setWay),
+      field(t("aloud.voice"), pick), el("div", {}, el("button", { type: "button", class: "tb", onclick: () => read(t("aloud.sample")) }, t("aloud.try")))] : []));
+  }
+  let count = voices().length;
+  onVoices(() => { if (voices().length !== count) { count = voices().length; drawReading(); } });
+  drawReading();
   const off = onVoice(() => { if (box.isConnected || !shown) draw(); else off(); });
-  box.append(sw, part, el("p", { class: "mute" }, t("voice.private")), el("p", { class: "mute" }, t("voice.credit")));
+  box.append(sw, part, el("p", { class: "mute" }, t("voice.private")), reading, el("p", { class: "mute" }, t("voice.credit")));
   return { ...still(box)(), async load() { await look(); draw(); } };
 }
 export const keysPage = ({ keyRows }) => still(el("ul", { class: "page" }, ...keyRows().map(([label, combo]) => el("li", { class: "li slim ink" }, el("span", { class: "grow" }, label), el("kbd", {}, combo)))))();

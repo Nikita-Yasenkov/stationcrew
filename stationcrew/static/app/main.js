@@ -4,7 +4,8 @@ import { openMenu, closeMenu, menuOpen } from "./menu.js";
 import { chatList } from "./chat-list.js";
 import { conversation } from "./conversation.js";
 import { composer } from "./composer.js";
-import { dictationOf } from "./dictate.js";
+import { micAt } from "./dictate.js";
+import { reads, read, sent as heardFrom } from "./aloud.js";
 import { startView } from "./start.js";
 import { downScreen } from "./down.js";
 import { keepPage, badge } from "./install.js";
@@ -439,13 +440,13 @@ function chatMenu(chat, button, at) {
 }
 
 /* ---------- sending ---------- */
-async function send(text, files) {
+async function send(text, files, spoken) {
   const chat = openChat();
   return run(async () => {
-    if (chat) await api(`chats/${chat.id}/send`, { message: text, files });
-    else {
+    if (chat) { await api(`chats/${chat.id}/send`, { message: text, files }); heardFrom(chat.id, spoken); } else {
       const from = foldersOf(chatHere())[0]?.path || "", made = (await api("chats", { message: text, files, project: folder, group: groupNow(), models: newModels })).chat;
       newModels = {};
+      heardFrom(made.id, spoken);
       await tick(true);
       const first = await api(`chats/${made.id}`).catch(() => null);
       work.adopt(made.id, from);   // what was open beside the new chat stays open
@@ -463,6 +464,7 @@ async function answer(chat, question, text, files = [], again = false) {
   const sent = await run(async () => {
     try { await (question.asked ? api(`chats/${chat.id}/agents/${encodeURIComponent(question.who)}/answer`, { text, files, asked: question.asked }) : api(`chats/${chat.id}/send`, { message: text, files, again })); } finally { await tick(true); }
   });
+  if (sent && "spoken" in question) heardFrom(chat.id, question.spoken);
   if (sent && here) { say(t("say.sent", { agent })); log.toEnd(); }
   else if (sent) toast(t("toast.answered", { agent, chat: chat.title }));
   return sent;
@@ -628,19 +630,25 @@ function draw() {
 
 /* ---------- saying what happened ---------- */
 let known = null;   // chat -> how far it was when last looked at
+const asked = (agent, text, options = []) => [`${t("ask.title", { agent })}:`, text, ...(options.length ? [t("ask.options"), ...options.map((option, i) => `${i + 1}: ${option}`)] : [])].join("\n\n");
 function announce() {
   const before = known;
   known = new Map(chats.map((chat) => [chat.id, { count: chat.count, updated: chat.updated, silent: silent(chat).map((agent) => agent.who), signs: signs(chat).map((sign) => sign.provider), pages: pagesOf(chat) }]));
-  if (!before || (windowId && !document.hasFocus())) return;   // the main window says it already
+  if (!before) return;
+  const quiet = windowId && !document.hasFocus();   // the main window says it already
   for (const chat of chats) {
-    const old = before.get(chat.id) || { count: 0, updated: "" }, here = talk?.chat.id === chat.id;
-    for (const agent of silent(chat)) if (!old.silent?.includes(agent.who)) sayNow(t("say.silent", { agent: agentName(agent.who), chat: chat.title }));
-    for (const sign of signs(chat)) if (!old.signs?.includes(sign.provider)) sayNow(`${signText(sign)}: ${chat.title}`);
-    for (const who of pagesOf(chat)) if (!old.pages?.includes(who)) sayNow(`${pageText(who)} ${chat.title}`);
+    const old = before.get(chat.id) || { count: 0, updated: "" }, here = talk?.chat.id === chat.id, aloud = reads(chat.id, !windowId);
+    if (quiet && !aloud) continue;
+    const from = here ? "" : `${t("aloud.from", { chat: plain(chat.title) })}\n\n`;
+    // For a screen reader, and aloud: the words of the message instead of the whole line where there are some.
+    const tellNow = (line, words = "") => { if (!quiet) sayNow(line); if (aloud) read(words ? from + words : line); };
+    for (const agent of silent(chat)) if (!old.silent?.includes(agent.who)) tellNow(t("say.silent", { agent: agentName(agent.who), chat: chat.title }));
+    for (const sign of signs(chat)) if (!old.signs?.includes(sign.provider)) tellNow(`${signText(sign)}: ${chat.title}`);
+    for (const who of pagesOf(chat)) if (!old.pages?.includes(who)) tellNow(`${pageText(who)} ${chat.title}`);
     if (chat.count <= old.count) continue;
     // The list has every open question, and only the latest message.
     const asks = here ? [] : questions(chat).filter((question) => question.asked > old.count);
-    for (const question of asks) sayNow(t("say.ask", { agent: agentName(question.who), chat: chat.title, question: plain(question.text) }));
+    for (const question of asks) tellNow(t("say.ask", { agent: agentName(question.who), chat: chat.title, question: plain(question.text) }), asked(agentName(question.who), question.text, question.options));
     // The open chat has every event. For the others, the list has the latest one.
     const news = here ? talk.events.filter((e) => e.n > old.count) : chat.updated === old.updated ? []
       : [{ kind: chat.last_kind, who: chat.last_who, text: chat.last_text, outcome: chat.last_outcome }];
@@ -648,10 +656,13 @@ function announce() {
       if (e.kind === "ask" && asks.some((question) => question.who === e.who)) continue;
       const agent = agentName(e.who), values = { agent, chat: chat.title };
       const failed = (e.kind === "result" || e.kind === "stopped") && endOf(e.kind, e.outcome, e.text) === "fail";
-      if (failed) sayNow(t("say.fail", { ...values, reason: plain(e.text) }));
-      else if (e.kind === "ask") sayNow(t("say.ask", { ...values, question: plain(e.question || e.text) }));
-      else if (e.kind === "result" && endOf(e.kind, e.outcome, e.text) === "ok") say(t("say.finished", values));
-      else if (e.kind === "reply") say(t("say.reply", values) + (here ? `: ${plain(e.text)}` : ""));
+      if (failed) tellNow(t("say.fail", { ...values, reason: plain(e.text) }), e.text);
+      else if (e.kind === "ask") tellNow(t("say.ask", { ...values, question: plain(e.question || e.text) }), asked(agent, e.question || e.text, e.options));
+      else if (e.kind === "result" && endOf(e.kind, e.outcome, e.text) === "ok") { if (!quiet) say(t("say.finished", values)); }
+      else if (e.kind === "reply") {
+        if (!quiet) say(t("say.reply", values) + (here ? `: ${plain(e.text)}` : ""));
+        if (aloud && e.who === "master") read(from + e.text);
+      }
     }
   }
 }
@@ -777,8 +788,8 @@ addEventListener("keydown", (e) => {
     e.preventDefault();
     if (e.repeat) return;
     closeMenu(false);
-    const field = dictationOf(document.activeElement);
-    if (field) field.toggle(); else box.dictate();
+    const mic = micAt(document.activeElement);
+    if (mic) mic.toggle(); else box.dictate();
   } else if (mod && e.shiftKey && !e.altKey && e.code === "KeyE") {
     e.preventDefault();
     closeMenu(false);
