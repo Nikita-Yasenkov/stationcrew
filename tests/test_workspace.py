@@ -753,6 +753,31 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("[...document.querySelectorAll('#model-agent option')].some(e => e.innerText === 'Researcher: Claude Code Haiku')")
         self.assertEqual(chats.get_chat("6")["models"]["researcher"]["model"], "haiku")
 
+    async def test_a_model_saved_while_the_chats_are_read_again(self) -> None:
+        await self.open("1")
+        await self.js("document.querySelector('.chip').click()")
+        # A list read before the choice was saved arrives before the answer does.
+        slow = """(async () => {
+            const real = window.fetch, before = await (await real('/api/chats')).text();
+            let saving = false;
+            window.fetch = async (url, ...more) => {
+                if (saving && url === '/api/chats') return new Response(before, { headers: { 'Content-Type': 'application/json' } });
+                if (!String(url).endsWith('/model')) return real(url, ...more);
+                saving = true;
+                const got = await real(url, ...more);
+                await new Promise((done) => setTimeout(done, 2500));
+                saving = false;
+                return got;
+            };
+            document.body.dataset.slow = 'yes';
+        })()"""
+        await self.browser.cdp.send("Runtime.evaluate", {"expression": slow}, self.tab.session)
+        await self.until("document.body.dataset.slow")
+        await self.js("(() => { const s = window.old = document.querySelector('#model-model'); s.value = 'haiku'; s.dispatchEvent(new Event('change')); })()")
+        await self.wait_for(lambda: (chats.get_chat("1").get("models") or {}).get("master"))
+        await self.until("!window.old.isConnected && document.querySelector('#model-model')")
+        self.assertEqual(await self.js("document.querySelector('#model-model').value"), "haiku")
+
     async def test_how_long_each_agent_worked(self) -> None:
         at = lambda second: {"at": (datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=600 - second)).isoformat()}  # noqa: E731
         self.write("3", [

@@ -537,7 +537,10 @@ const getTeam = () => [...new Set([...presets().filter((agent) => !agent.master)
 const setModel = (who, choice) => {
   const chat = openChat();
   if (!chat) { newModels[who] = choice; return; }
-  return run(async () => { chat.models = (await api(`chats/${chat.id}/model`, { agent: who, ...choice })).models; });
+  return run(async () => {
+    const { models } = await api(`chats/${chat.id}/model`, { agent: who, ...choice }), now = chats.find((item) => item.id === chat.id);   // the list may have been read again meanwhile
+    if (now) now.models = models;
+  });
 };
 
 /* ---------- drawing ---------- */
