@@ -6,6 +6,7 @@ import { markdown } from "./markdown.js";
 import { toast } from "./toast.js";
 import { ask } from "./dialog.js";
 import { pdfView } from "./pdf-view.js";
+import { wordView } from "./word-view.js";
 import { sheetView } from "./sheet-view.js";
 import { say } from "./say.js";
 import { compareView, goLine, selectedLines } from "./editor.js";
@@ -247,9 +248,9 @@ export function fileView(path, { onOpen, onTag }) {
     try { await api("files/launch", at(got)); toast(t("toast.launched")); } catch (problem) { toast(problem instanceof TypeError ? t("app.error") : problem.message); }
   }
   const launchButton = (small) => el("button", { type: "button", class: `tb ${small || ""}`, onclick: launch }, t("file.launch"));
-  // A PDF or a table, in a viewer of its own. A table shows text that isn't saved yet too.
+  // A PDF, a Word file or a table, in a viewer of its own. A table shows text that isn't saved yet too.
   function showPaper(got) {
-    const kind = got.kind === "pdf" ? pdfView : sheetView;
+    const kind = { pdf: pdfView, word: wordView }[got.kind] || sheetView;
     if (paper?.kind !== kind) { dropPaper(); paper = { kind, ...kind({ label: path, extra: launchButton("small") }) }; main.append(paper.node); }
     paper.node.hidden = false;
     if (doc.dirty && doc.state.doc !== paper.typed) { paper.typed = doc.state.doc; texts += 1; }
@@ -261,7 +262,7 @@ export function fileView(path, { onOpen, onTag }) {
   /* ---------- the file ---------- */
   function show() {
     if (!doc) return;
-    const got = doc.info, text = !!doc.state, asDoc = text && formatted(), asPaper = !comparing && !error && !doc.gone && (text ? asDoc && isTable(path) : ["pdf", "sheet"].includes(got?.kind));
+    const got = doc.info, text = !!doc.state, asDoc = text && formatted(), asPaper = !comparing && !error && !doc.gone && (text ? asDoc && isTable(path) : ["pdf", "sheet", "word"].includes(got?.kind));
     if (wanted && !doc.theirs) wanted = false;
     if (comparing && (!wanted || comparing.theirs !== doc.theirs || comparing.mine !== doc.state.doc)) { comparing.view.destroy(); comparing = null; }
     if (wanted && !comparing) comparing = { theirs: doc.theirs, mine: doc.state.doc, view: compareView({ mine: textOf(doc), theirs: doc.theirs.text, name: doc.name, label: `${t("file.compare")}: ${path}`, parent: compared }) };

@@ -37,6 +37,7 @@ IMAGES = {
 }
 SHEETS = (".xlsx", ".xlsm", ".xls")
 TABLES = (".csv", ".tsv")
+WORDS = (".docx", ".docm")
 
 
 class FileError(Exception):
@@ -360,6 +361,8 @@ def open_path(root: str, path: str, seen: float = 0, exact: bool = False, group:
             return {**out, "kind": "pdf"}
         if full.suffix.lower() in SHEETS:
             return {**out, "kind": "sheet"}
+        if full.suffix.lower() in WORDS:
+            return {**out, "kind": "word"}
         with full.open("rb") as fh:
             raw = fh.read(TEXT_LIMIT)
     except OSError as exc:
@@ -379,7 +382,7 @@ def document(root: str, path: str, seen: float) -> tuple[Path, str]:
     """A document for its viewer. A PDF is read in parts, and parts of two versions don't fit together, so seen says which one is being read."""
     full = _inside(_root(root), path)
     suffix = full.suffix.lower()
-    if suffix not in (".pdf", *SHEETS, *TABLES) or not full.is_file():
+    if suffix not in (".pdf", *SHEETS, *TABLES, *WORDS) or not full.is_file():
         raise FileError("That is not a document that can be shown.")
     if (modified := full.stat().st_mtime) != seen:
         raise FileError("This file has changed.")

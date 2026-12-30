@@ -68,7 +68,7 @@
   "file.changedOne": "{agent} changed 1 line",
   "file.conflictSince": "This file changed since you started editing it",
   "file.cut": "Showing the first 1 MB of {size}.",
-  "file.document": "This document can’t be shown here yet ({size}). You can open it in the program you have for it.",
+  "file.document": "This document can’t be shown here ({size}). You can open it in the program you have for it.",
   "file.edit": "Edit",
   "file.find": "Find a file",
   "file.formatted": "Show formatted",
@@ -303,5 +303,14 @@
   "web.steps": "What the agent did",
   "web.tab": "New tab",
   "web.wait": "Connecting to the browser…",
-  "web.waits": "{agent} is waiting for tab {n}"
+  "web.waits": "{agent} is waiting for tab {n}",
+  "word.boxes": "text boxes",
+  "word.broken": "This file is damaged or isn’t a real Word file, so it can’t be shown.",
+  "word.changes": "Show changes",
+  "word.comment": "Comment",
+  "word.diagrams": "diagrams",
+  "word.objects": "embedded objects",
+  "word.pages": "embedded web pages or files",
+  "word.text": "some of the text",
+  "word.tools": "Word"
 }
