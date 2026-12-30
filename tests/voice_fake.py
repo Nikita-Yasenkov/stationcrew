@@ -12,8 +12,9 @@ def say(**message: object) -> None:
 
 
 def tone(sound: array.array) -> str:
-    ups = sum(1 for a, b in zip(sound, sound[1:]) if a < 0 <= b)
-    return f"{round(ups / (len(sound) / 16000), -2):.0f} hertz."
+    ups = [at for at, (a, b) in enumerate(zip(sound, sound[1:])) if a < 0 <= b]
+    waves = sorted(b - a for a, b in zip(ups, ups[1:]))  # The usual one counts: a slow computer adds silence.
+    return f"{round(16000 / waves[len(waves) // 2], -2) if waves else 0:.0f} hertz."
 
 
 time.sleep(0.2)

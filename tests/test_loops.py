@@ -21,7 +21,7 @@ from stationcrew import team  # noqa: E402
 class LoopTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.project = self.root / "project"
         self.project.mkdir()
         self.state = self.root / ".state"

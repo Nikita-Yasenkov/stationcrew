@@ -7,6 +7,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,7 @@ CLOSE_SECONDS = 20
 # How long each working agent has given no sign of life: agent -> {run, silent}.
 LIFE: dict[str, dict[str, Any]] = {}
 LOOK_SECONDS = 2.0
+LEFT_SECONDS = 10.0  # how long a command in the background may go on after its agent has finished
 # States of a task that wait for the user. A signed-out provider pauses its agents.
 HELD = {"stopped", "asking", "sign"}
 SIGN_SECONDS = 20.0
@@ -76,6 +78,7 @@ ALL_AT_ONCE = (
     "Then give out the tickets: in one reply, start an implementer for every ticket that does not depend on another "
     "and does not touch the same files. Send the rest once those are done."
 )
+FINISHED_RE = re.compile(r"(?im)^[\s*_`>#-]*STATUS[*_`]*[ \t]*:[*_`]*[ \t]*[*_`]*(passed|fix[_ ]requested|fix[_ ]done|blocked|done)\b")
 EDIT_RE = re.compile(r"(?m)^\[\d\d:\d\d:\d\d\] tool: (?:Edit|Write|MultiEdit|Delete): (.+)$")
 EFFORT_RE = re.compile(r"^[a-z]{1,20}$")
 PROMPT_LIMIT = 6000
@@ -920,6 +923,90 @@ def pictures_for(agent: dict[str, Any], prompt: str) -> list[str]:
     return found
 
 
+class Ending:
+    """Tells when an agent has finished, although a command it started in the background still runs.
+
+    Claude Code stays open for such a command, up to 10 minutes. After that it takes one more turn, whose short message
+    would replace the report. That's right for an agent that waits for its tests, but a forgotten server holds up the chat.
+    So the agent's own words decide: with a STATUS line, a question or a command of the master, it has finished.
+    """
+
+    def __init__(self, agent: dict[str, Any]) -> None:
+        self.agent, self.master = agent, is_orchestrator(agent)
+        try:
+            self.shift = bool(self.master and agent.get("chat") and chats.get_chat(str(agent["chat"])).get("worker"))  # of a scheduled worker
+        except chats.ChatError:
+            self.shift = False  # the chat was deleted
+        self.tasks: list[dict[str, Any]] = []
+        self.reply = ""  # the last one with which the agent had finished
+        self.due: float | None = None
+
+    def finished(self, text: str) -> str:
+        """How the agent finished with this reply: with a report, or with a question or command, to which nothing can be added.
+
+        "end" is an answer without DONE that ends a scheduled worker's shift.
+        """
+        if self.master:
+            if self.agent.get("chat") and flows.STEER_RE.search(text):
+                return "command"
+            said = commands.parse_chat_reply(text) if self.agent.get("chat") else parse_orchestrator_reply(text)
+            if said:
+                return "report" if said["kind"] == "done" else "command"
+            if self.shift:
+                from . import shifts  # it needs this module
+
+                return "end" if shifts.has_ended(text) else ""
+            return ""
+        if self.agent.get("chat") and commands.find_question(text):
+            return "command"
+        return "report" if FINISHED_RE.search(text) else ""
+
+    def see(self, event: dict[str, Any], state: dict[str, Any]) -> None:
+        """Follow the agent's output. The state already has what the event says."""
+        kind = (event.get("type"), event.get("subtype"))
+        if kind == ("system", "background_tasks_changed"):
+            self.tasks = [task for task in event.get("tasks") or [] if isinstance(task, dict)]
+            if not self.tasks:
+                self.due = None  # it exits by itself, or has something to add
+        elif kind == ("system", "init") or kind[0] in {"assistant", "user"}:
+            self.due = None  # a further turn, because a command has ended
+        elif kind[0] == "result" and not event.get("is_error"):
+            said = state.get("last_reply") or ""
+            again = self.finished(said)
+            if said != self.reply and self.finished(self.reply) in {"report", "end"} and not (self.master and again in {"report", "command"}):
+                self.reply = self.added(said)
+            elif again:
+                self.reply = said
+            if self.reply:
+                state["last_reply"] = self.reply
+            # Subagents and the like are the agent's own work, so they are always waited for.
+            if again and self.tasks and all(task.get("task_type") == "local_bash" for task in self.tasks):
+                self.due = time.monotonic() + LEFT_SECONDS
+
+    def added(self, said: str) -> str:
+        """The report with what the agent said later."""
+        if self.shift:
+            from . import shifts  # it needs this module
+
+            return shifts.add(self.reply, said)
+        return f"{self.reply}\n\n{said}"
+
+    def left(self) -> str:
+        return "; ".join(flatten_prompt(str(task.get("description") or "a command"))[:100].rstrip(".") for task in self.tasks)
+
+
+def end_finished(proc: subprocess.Popen[str]) -> None:
+    """End an agent that has finished, together with the commands it left running."""
+    if os.name != "nt":
+        # Its commands can have process groups of their own. Asked politely, Claude Code ends them itself.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    end_process(proc.pid)
+
+
 def run_turn(name: str, prompt: str) -> None:
     from . import browser  # these import this module
     from . import mcps
@@ -1051,10 +1138,15 @@ def run_turn(name: str, prompt: str) -> None:
         except OSError:
             pass  # The process already exited; its exit code is handled below.
     looked = time.monotonic()
+    ending, ended = Ending(agent), False
     with raw_path(name).open("a", encoding="utf-8") as raw:
         while True:
+            if ending.due and time.monotonic() >= ending.due and proc.poll() is None:
+                ended = True
+                end_finished(proc)
+                break
             try:
-                line = lines.get(timeout=LOOK_SECONDS)
+                line = lines.get(timeout=min(LOOK_SECONDS, max(0.01, ending.due - time.monotonic())) if ending.due else LOOK_SECONDS)
             except queue.Empty:
                 if proc.poll() is not None:
                     break
@@ -1078,6 +1170,7 @@ def run_turn(name: str, prompt: str) -> None:
                 state = read_state(name)
                 if is_run(state, run):
                     handle_event(name, agent["runtime"], event, state)
+                    ending.see(event, state)
                     write_state(name, state)
 
     while proc.poll() is None:  # it may close its output and still hang
@@ -1085,7 +1178,7 @@ def run_turn(name: str, prompt: str) -> None:
             proc.wait(LOOK_SECONDS)
         except subprocess.TimeoutExpired:
             looked = count_silence(name, life, looked)
-    code = proc.returncode
+    code = 0 if ended else proc.returncode
     # Asked before anything is locked, because the provider may take a while to answer.
     signed_out = agent["runtime"] if code and agent.get("chat") and is_current(name, run) and is_signed_out(agent["runtime"]) else ""
     if LIFE.get(name) is life:
@@ -1099,18 +1192,28 @@ def run_turn(name: str, prompt: str) -> None:
         state["pid"] = None
         state["busy_since"] = None
         state["signed_out"] = signed_out
-        stopped = state.get("status") == "stopped"
+        stopped, left = state.get("status") == "stopped", ""
+        if ending.reply:
+            state["last_reply"] = ending.reply  # not what it was saying when it was ended
         if stopped:
             pass
         elif code == 0:
             state["status"] = "idle"
             state["last_error"] = None
+            if ended:
+                left = f"{agent['alias']} had finished, so stationcrew stopped what it had left running in the background: {ending.left()}."
+                append_log(name, f"[{now_iso()}] {left}")
+                if not ending.master and ending.finished(ending.reply) == "report":
+                    # Its report may say that a server still runs, and the master must know better.
+                    state["last_reply"], left = f"{ending.reply}\n\n({left})", ""
             append_log(name, f"[{now_iso()}] DONE")
         else:
             state["status"] = "dead"
             state["last_error"] = state.get("last_error") or f"exit code {code}"
             append_log(name, f"[{now_iso()}] EXIT {code}")
         write_state(name, state)
+    if left and agent.get("chat"):
+        chats.append_event(agent["chat"], "note", "controller", left)
     if stopped:
         stop_loop_if_waiting(name, f"{name} was stopped", run)
     else:
@@ -1196,7 +1299,7 @@ def flatten_prompt(text: str) -> str:
     return re.sub(r"\s*[\r\n]\s*", " ", text).strip()
 
 
-def skill_roots() -> list[tuple[Path, set[str]]]:
+def skill_roots(project: Path | None = None) -> list[tuple[Path, set[str]]]:
     home = Path.home()
     roots: list[tuple[Path, set[str]]] = [
         (ROOT / "skills", {"claude", "codex", "cursor"}),
@@ -1210,7 +1313,7 @@ def skill_roots() -> list[tuple[Path, set[str]]]:
     ]
     for item in load_config().get("skill_dirs", []):
         roots.append((Path(item), {"claude", "codex", "cursor"}))
-    project = current_project()
+    project = project or current_project()
     if project is not None:
         roots.extend(
             [
@@ -1263,9 +1366,10 @@ def parse_skill(skill_md: Path) -> dict[str, str]:
     }
 
 
-def list_skills(runtime: str | None = None) -> list[dict[str, str]]:
+def list_skills(runtime: str | None = None, project: str | None = None) -> list[dict[str, str]]:
+    """The user's own skills, and those in the project's folder."""
     found: dict[str, dict[str, str]] = {}
-    for root, runtimes in skill_roots():
+    for root, runtimes in skill_roots(Path(project) if project else None):
         if runtime and runtime not in runtimes:
             continue
         if not root.exists():
@@ -1303,6 +1407,8 @@ def sync_skills(agent: dict[str, Any]) -> None:
         dest = dest_root / skill["name"]
         if dest.exists() or not src.exists():
             continue
+        if dest.is_symlink():
+            dest.unlink()  # the skill it led to was moved or removed
         try:
             os.symlink(src, dest, target_is_directory=True)
         except OSError:
@@ -1657,12 +1763,12 @@ def role_prompt(agent: dict[str, Any], prompt: str, in_file: bool = False) -> st
     """The agent's instructions and its message. in_file: they aren't part of a command, so the message keeps its lines."""
     instructions = flatten_prompt(agent.get("instructions") or "")
     extra = f" Role instructions: {instructions}" if instructions else ""
-    skills = list_skills(agent["runtime"])
+    chat = chats.get_chat(agent["chat"]) if agent.get("chat") else {}
+    skills = list_skills(agent["runtime"], chat.get("project"))
     skill_text = ""
     if skills:
         names = ", ".join(skill["name"] for skill in skills)
         skill_text = f" Available skills: {names}. Use a skill when the task matches it."
-    chat = chats.get_chat(agent["chat"]) if agent.get("chat") else {}
     folders = chat_folders(chat) if chat else []
     group = chat.get("group") if chat and find_project(load_config(), chat.get("group")) else ""
     # The folder of the agent's task. One taken out of the project meanwhile no longer counts.
@@ -1747,6 +1853,13 @@ def role_prompt(agent: dict[str, Any], prompt: str, in_file: bool = False) -> st
             "You can keep several tabs open; close those you no longer need. "
             "If a page needs the user, such as to sign in, ask them to do it in the Browser panel. "
             "When the user has taken over a tab, leave it to them until they hand it back."
+        )
+    if agent["runtime"] == "claude":
+        ending = "a controller command" if is_orchestrator(agent) else "a STATUS line or a question to the user"
+        protocol += (
+            " What you start in the background, such as a server, ends with your turn, and your turn can't end while it runs. "
+            "So stop what you no longer need before your last message. "
+            f"If you still wait for something in the background, say so without {ending}: you go on once it has finished."
         )
     role = str(agent.get("role") or "").lower()
     status_text = ""

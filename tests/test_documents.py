@@ -754,7 +754,7 @@ class WordPageTests(PdfPageTests):
     """Word files in a real browser."""
 
     FRAME = "[...document.querySelectorAll('iframe.word')].find(e => e.offsetParent)?.contentDocument"
-    TEXT = FRAME + "?.body.innerText.replace(/\\s+/g, ' ')"
+    TEXT = FRAME + "?.body?.innerText.replace(/\\s+/g, ' ')"
     COVER = "[...document.querySelectorAll('.doc-over')].find(e => e.offsetParent)?.innerText.trim()"
     SCALE = "parseInt(document.querySelector('.pdf-tools .scale').innerText)"
 

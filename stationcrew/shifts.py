@@ -153,6 +153,26 @@ def _split(reply: str) -> tuple[str, str]:
     return "\n".join(before).strip(), "\n".join(note).strip()
 
 
+def _cut_quiet(text: str) -> tuple[str, bool]:
+    """The text without NOTHING NEW as its last line, and whether it had it."""
+    *others, last = text.splitlines() or [""]
+    return ("\n".join(others).strip(), True) if QUIET_RE.match(last) else (text, False)
+
+
+def add(reply: str, said: str) -> str:
+    """A reply with what the master said later, see agents.Ending. That is for the user, so it goes before the note, and the shift isn't quiet any more."""
+    (text, note), (more, later) = _split(reply), _split(said)
+    if more:
+        text, note = _cut_quiet(text)[0], _cut_quiet(note)[0]
+    note = later or note
+    return "\n\n".join(part for part in (text, more, note and f"NEXT SHIFT: {note}") if part)
+
+
+def has_ended(reply: str) -> bool:
+    """Whether the master ended the shift with this reply, also without DONE."""
+    return read_reply(reply)[2] != Left()
+
+
 def read_reply(reply: str) -> tuple[dict[str, Any] | None, str, Left]:
     """The command in a reply of a shift's master, if there is one, the text for the user, and what it leaves.
 
@@ -162,14 +182,10 @@ def read_reply(reply: str) -> tuple[dict[str, Any] | None, str, Left]:
     parsed = commands.parse_chat_reply(rest)
     if parsed and parsed["kind"] not in {"done", "ask"}:
         return commands.parse_chat_reply(reply), reply, Left()  # It isn't the end yet, and what was cut off can belong to the command.
-    text, quiet = parsed["text"] if parsed else rest, False
     # Only as the last line, or an answer with news in one part and none in another would be put away.
-    *others, last = text.splitlines() or [""]
-    *noted, end = note.splitlines() or [""]
-    if QUIET_RE.match(last):
-        text, quiet = "\n".join(others).strip(), True
-    elif QUIET_RE.match(end):
-        note, quiet = "\n".join(noted).strip(), True
+    text, quiet = _cut_quiet(parsed["text"] if parsed else rest)
+    if not quiet:
+        note, quiet = _cut_quiet(note)
     text = text or ("Nothing new." if quiet else "Done." if note else "")
     return parsed and {**parsed, "text": text}, text, Left(note, quiet)
 

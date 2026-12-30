@@ -1132,6 +1132,35 @@ class QuietTests(ShiftCase):
         chat = self.chats_of()[-1]
         self.assertEqual((chat["archived"], chat.get("quiet"), chat["question"]["text"], self.past()[-1][1]), (False, None, "Really?", "waits"))
 
+    def test_what_the_master_says_after_the_end(self) -> None:
+        """Claude Code takes one more turn when a command in the background ends, see agents.Ending."""
+        self.make(tell="news")
+        self.go("2026-12-30 08:00")
+        master = agents.require_agent(self.last()[0])
+        for first, later, kept, left in (
+            ("DONE: Read all.\nNEXT SHIFT: up to 7", "The tests failed.", "Read all.\n\nThe tests failed.", ("up to 7", False)),
+            # It was quiet, but this is news.
+            ("DONE: Read all.\nNOTHING NEW\nNEXT SHIFT: up to 7", "The tests failed.", "Read all.\n\nThe tests failed.", ("up to 7", False)),
+            ("DONE: Read all.\nNEXT SHIFT: up to 7\nNOTHING NEW", "The tests failed.", "Read all.\n\nThe tests failed.", ("up to 7", False)),
+            ("DONE: Read all.\nNOTHING NEW", "The server has stopped.\nNOTHING NEW", "Read all.\n\nThe server has stopped.", ("", True)),
+            # Without DONE, these words end the shift too.
+            ("Read all.\nNEXT SHIFT: up to 7", "The server has stopped.", "Read all.\n\nThe server has stopped.", ("up to 7", False)),
+            ("DONE: Read all.\nNEXT SHIFT: up to 7", "NEXT SHIFT: up to 8", "Read all.", ("up to 8", False)),
+        ):
+            with self.subTest(first=first, later=later):
+                ending, state = agents.Ending(master), {}
+                for reply in (first, later):
+                    state["last_reply"] = reply
+                    ending.see({"type": "result"}, state)
+                self.assertEqual(shifts.read_reply(state["last_reply"])[1:], (kept, shifts.Left(*left)))
+        # A new answer replaces the first one, as in every chat.
+        ending, state = agents.Ending(master), {}
+        for reply in ("Read all.\nNEXT SHIFT: up to 7", "DONE: Read all again."):
+            state["last_reply"] = reply
+            ending.see({"type": "result"}, state)
+        self.assertEqual(state["last_reply"], "DONE: Read all again.")
+        self.assertEqual(agents.Ending(master).finished("I'm watching the run, and I'll report when it's done."), "")
+
     def test_who_wants_to_hear_of_every_shift(self) -> None:
         self.make()
         chat = self.ends("2026-12-30 08:00", "DONE: Read all.\nNOTHING NEW")

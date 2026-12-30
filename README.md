@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-282622?style=flat-square" alt="License: Apache-2.0"></a>
-  <img src="https://img.shields.io/badge/python-3.11%2B-282622?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/python-3.13%2B-282622?style=flat-square&logo=python&logoColor=white" alt="Python 3.13+">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-282622?style=flat-square" alt="Windows | macOS | Linux">
 </p>
 
@@ -90,7 +90,7 @@ Press Ctrl+J (⌘J on macOS) for a shell in the project's folder. Terminals keep
 
 ### Projects, skills and MCP servers
 
-Group chats into projects with one or more folders and a memory of their own. Your installed skills, Claude Code agents and MCP servers are listed and can be edited in place.
+Group chats into projects with one or more folders and a memory of their own. Your installed skills, Claude Code agents and MCP servers are listed and can be edited in place, and skills can be moved or copied between projects.
 
 All of it is described in [docs/workspace.md](docs/workspace.md).
 
@@ -106,7 +106,7 @@ Details, and how to give agents full permissions, are in [docs/security.md](docs
 ## Requirements
 
 - Windows, macOS or Linux
-- [uv](https://docs.astral.sh/uv/getting-started/installation/); it downloads Python 3.11 or newer if needed
+- [uv](https://docs.astral.sh/uv/getting-started/installation/); it downloads Python 3.13 or newer if needed
 - At least one provider: Claude Code, Codex or the Cursor CLI, signed in
 - Google Chrome or Microsoft Edge, for the Browser pane
 

@@ -553,8 +553,8 @@ class FlowTests(unittest.TestCase):
 
                 self.told = agents.role_prompt
                 name, run = self.turn(alias)
-                with mock.patch.object(agents, "role_prompt", side_effect=look), self.assertRaisesRegex(RuntimeError, "far enough"):
-                    agents.TURN.run = run
+                # The run is taken away again: later tests in this thread would count as stopped.
+                with mock.patch.object(agents.TURN, "run", run, create=True), mock.patch.object(agents, "role_prompt", side_effect=look), self.assertRaisesRegex(RuntimeError, "far enough"):
                     self._orig["run_turn"](name, "Go")
                 self.assertEqual((bool(given["args"]), "web browser that the user watches" in given["prompt"]), (has, has), alias)
                 self.assertNotIn("orchestrator can use", given["prompt"])

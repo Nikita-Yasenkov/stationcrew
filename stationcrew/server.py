@@ -197,16 +197,30 @@ class CommandItem(BaseModel):
     enabled: bool = True
 
 
+class BoxBody(BaseModel):
+    """Where a pane is on the canvas, in pixels. The highest z is in front."""
+
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    w: int = Field(gt=0)
+    h: int = Field(gt=0)
+    z: int = Field(0, ge=0)
+
+
 class PaneBody(BaseModel):
     tabs: list[Annotated[str, Field(min_length=1, max_length=2000)]]
     on: int = Field(0, ge=0)
+    box: BoxBody | None = None  # Without one, the panes fill the work side.
+
+
+PANES = 50  # Far more than anyone can use at once.
 
 
 class LayoutBody(BaseModel):
     wide: bool = False
-    panes: list[PaneBody] = Field([], max_length=2)
+    panes: list[PaneBody] = Field([], max_length=PANES)
     root: str | None = None  # The folder that the paths in the tabs start from.
-    others: dict[str, Annotated[list[PaneBody], Field(max_length=2)]] | None = None  # In a new chat: the panes of the projects it was in before, by folder.
+    others: dict[str, Annotated[list[PaneBody], Field(max_length=PANES)]] | None = None  # In a new chat: the panes of the projects it was in before, by folder.
 
 
 class TagItem(BaseModel):
@@ -249,6 +263,11 @@ class TitleBody(BaseModel):
 class SkillBody(BaseModel):
     text: str = Field(min_length=1, max_length=500_000)
     version: str
+
+
+class SkillPlaceBody(BaseModel):
+    to: str = Field(default="", max_length=4096)  # One of the user's folders, or nothing for all projects.
+    keep: bool = False  # Copy it, and keep the original.
 
 
 class ImportBody(BaseModel):
@@ -1075,6 +1094,21 @@ def post_catalog_skill(skill_id: str, body: SkillBody) -> dict:
     return skills.save(skill_id, body.text, body.version)
 
 
+@app.get("/api/catalog/{skill_id}/places")
+def get_catalog_places(skill_id: str) -> dict:
+    return {"places": skills.places(skill_id)}
+
+
+@app.post("/api/catalog/{skill_id}/place")
+def post_catalog_place(skill_id: str, body: SkillPlaceBody) -> dict:
+    return skills.place(skill_id, body.to, body.keep)
+
+
+@app.post("/api/catalog/{skill_id}/back")
+def post_catalog_back(skill_id: str) -> dict:
+    return skills.back(skill_id)
+
+
 @app.get("/api/agent-files")
 def get_agent_files() -> dict:
     return {"files": agent_files.catalog()}
@@ -1275,8 +1309,9 @@ def post_memory(body: MemoryBody) -> dict:
 
 
 @app.get("/api/skills")
-def get_skills(runtime: str | None = None) -> dict:
-    return {"skills": agents.list_skills(runtime)}
+def get_skills(runtime: str | None = None, project: str = "") -> dict:
+    known = project and any(item["path"] == project for item in agents.list_folders()["folders"])
+    return {"skills": agents.list_skills(runtime, project if known else None)}
 
 
 @app.post("/api/agents")

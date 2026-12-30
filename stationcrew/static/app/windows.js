@@ -51,12 +51,12 @@ export function newWindow(item) {
 
 /* ---------- putting back ---------- */
 function without(layout, tab) {
-  const panes = layout.panes.map((pane) => { const now = pane.tabs[pane.on], tabs = pane.tabs.filter((item) => item !== tab); return { tabs, on: Math.max(0, Math.min(tabs.includes(now) ? tabs.indexOf(now) : pane.on, tabs.length - 1)) }; }).filter((pane) => pane.tabs.length);
+  const panes = layout.panes.map((pane) => { const now = pane.tabs[pane.on], tabs = pane.tabs.filter((item) => item !== tab); return { ...pane, tabs, on: Math.max(0, Math.min(tabs.includes(now) ? tabs.indexOf(now) : pane.on, tabs.length - 1)) }; }).filter((pane) => pane.tabs.length);
   return { ...layout, panes, wide: layout.wide && panes.length > 0 };
 }
 export const placeIn = (layout, tab) => {
   const pane = layout.panes.findIndex((item) => item.tabs.includes(tab));
-  return pane < 0 ? null : { pane, at: layout.panes[pane].tabs.indexOf(tab), alone: layout.panes[pane].tabs.length === 1, of: layout.panes.length, wide: layout.wide };
+  return pane < 0 ? null : { pane, at: layout.panes[pane].tabs.indexOf(tab), alone: layout.panes[pane].tabs.length === 1, of: layout.panes.length, wide: layout.wide, box: layout.panes[pane].box };
 };
 // A window opened something the main window had: it moves over.
 export function takeOver(chat, tab) {
@@ -78,9 +78,12 @@ export function putBack(id) {
   for (const old of tabsOf(item)) {
     const tab = name(old), home = item.home?.[old] || {}, term = tab.startsWith("term:");
     if (panes.some((pane) => pane.tabs.includes(tab))) continue;
-    if (!panes.length) { panes.push({ tabs: [], on: 0 }); wide = !!home.wide; }
-    else if (panes.length === 1 && (home.alone ? home.of > 1 : home.pane === undefined && term && !panes[0].tabs.some((other) => other.startsWith("term:")))) panes.splice(home.pane === 0 ? 0 : 1, 0, { tabs: [], on: 0 });
-    const pane = panes[Math.min(home.pane ?? (term ? 1 : 0), panes.length - 1)], now = pane.tabs[pane.on];
+    const made = { tabs: [], on: 0 }, placed = panes.some((other) => other.box);
+    if (home.box && (placed || !panes.length)) made.box = home.box;   // a pane on the canvas gets its place back
+    if (!panes.length) { panes.push(made); wide = !!home.wide; }
+    else if (placed) { if (home.alone && made.box) panes.push(made); }
+    else if (panes.length === 1 && (home.alone ? home.of > 1 : home.pane === undefined && term && !panes[0].tabs.some((other) => other.startsWith("term:")))) panes.splice(home.pane === 0 ? 0 : 1, 0, made);
+    const pane = panes.includes(made) ? made : panes[Math.min(home.pane ?? (term ? 1 : 0), panes.length - 1)], now = pane.tabs[pane.on];
     pane.tabs.splice(home.at ?? pane.tabs.length, 0, tab);
     pane.on = shown.includes(old) ? pane.tabs.indexOf(tab) : Math.max(0, pane.tabs.indexOf(now));
   }

@@ -6,7 +6,6 @@ import asyncio
 import json
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -38,10 +37,12 @@ from stationcrew import paths  # noqa: E402
 from stationcrew import providers  # noqa: E402
 from stationcrew import security  # noqa: E402
 from stationcrew import server  # noqa: E402
+from stationcrew import skills  # noqa: E402
 from stationcrew import tags  # noqa: E402
 from stationcrew import team as crew  # noqa: E402
 from stationcrew import terminals  # noqa: E402
 from stationcrew import views  # noqa: E402
+from tests import shared_chrome  # noqa: E402
 from tests.test_browser import has_browser  # noqa: E402
 
 APP = ROOT / "stationcrew" / "static" / "app"
@@ -143,9 +144,9 @@ class FileTests(unittest.TestCase):
 @unittest.skipUnless(has_browser(), "needs Chrome or Edge")
 class PageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        use_home(self, Path(tmp.name) / "home")
+        asyncio.get_running_loop().set_debug(False)  # unittest turns it on. The door for devices runs in this loop too, and needs 12 seconds for a page with it.
+        self.home = shared_chrome.folder(self)
+        use_home(self, self.home / "home")
         self.sent: list[tuple[str | None, str]] = []
         self.started_with: dict[str, Any] = {}
         self.tagged: list[list[str]] = []
@@ -172,18 +173,20 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agents, "backfill_timeline"),
             mock.patch.object(agents, "resume_loop"),
             mock.patch.object(agents, "current_project", return_value=None),
-            # The page must never start a real provider from a test.
+            # The page must never start a real provider from a test, and none has to be installed for one.
+            mock.patch.object(agents, "which_runtime", side_effect=lambda runtime: runtime),
             mock.patch.object(agents, "send_chat", side_effect=self.send),
             mock.patch.object(agents, "stop_chat", side_effect=lambda number: self.working.pop(number, None)),
             mock.patch.object(agents, "chat_status", side_effect=lambda item, loops: {**item, "working": self.working.get(item["id"]), "jobs": self.jobs.get(item["id"], [])}),
             # Skills, servers and agent files are read from the user's folder, and servers are saved there.
-            mock.patch.object(Path, "home", return_value=Path(tmp.name).resolve() / "user"),
+            mock.patch.object(Path, "home", return_value=self.home / "user"),
+            mock.patch.object(skills, "BUNDLED", self.home / "bundled"),
             mock.patch.object(mcps, "_cli", side_effect=self.cli),
             mock.patch.object(mcps, "sign_in", side_effect=self.signed.append),
             mock.patch.object(providers, "check", side_effect=self.provider),
             mock.patch.object(providers, "sign_in", side_effect=self.sign_in),
             mock.patch.object(agents, "list_models", side_effect=self.models),
-            mock.patch.object(agents, "list_skills", return_value=[{"name": name, "description": f"About {name}"} for name in ("review", "release", "test")]),
+            mock.patch.object(agents, "list_skills", side_effect=self.skills),
             mock.patch.object(agents, "sync_skills"),
             mock.patch.object(agents, "default_folder", side_effect=lambda: self.default),
             mock.patch.object(agents, "list_folders", side_effect=lambda: {"folders": folders, "nearby": [], "default": None, "projects": agents.list_projects()}),
@@ -193,19 +196,15 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.folders = folders
-        self.home = Path(tmp.name).resolve()
-        self.browser = browser.Browser()
+        own = hasattr(getattr(self, self._testMethodName), "own_chrome")
+        self.browser = browser.Browser() if own else shared_chrome.PageBrowser()
         self.addAsyncCleanup(self.browser.stop)
-        # The server runs a Chrome too, for its Browser pane. Two can't share one profile.
-        with mock.patch.object(agents, "STATE_DIR", self.home / "test-chrome"):
-            try:
-                await self.browser._connect()
-            except (browser.BrowserError, subprocess.TimeoutExpired):  # A busy computer can need longer than a user would wait.
-                await self.browser._connect()
+        if own:  # The server runs a Chrome too, for its Browser pane. Two can't share one profile.
+            await shared_chrome.start(self.browser, self.home / "test-chrome")
         web = self.web = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="error"))
         thread = threading.Thread(target=web.run, daemon=True)
         thread.start()
-        self.addCleanup(thread.join, 10)
+        self.addCleanup(thread.join, 30)  # Its Chrome can take a while to close, and holds files in the folder until then.
         self.addCleanup(setattr, web, "should_exit", True)
         end = time.monotonic() + 15
         while not web.started and time.monotonic() < end:
@@ -213,9 +212,12 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(web.started, "the test server did not start")
         port = web.servers[0].sockets[0].getsockname()[1]
         self.tab = await self.browser.new_page(await self.browser.space("1", "tester"))
+        # Without it the Chrome of the Browser pane starts twice, to find it out. test_browser.py tests that.
+        server.app.state.browser.user_agent = self.browser.user_agent
         self.address = f"http://127.0.0.1:{port}/"
         await self.browser.navigate(self.tab, f"{self.address}?token={security.token()}")
         await self.until("document.querySelectorAll('.cr').length === 4")
+        await self.painted()  # Until then the rows of the list have no text.
 
     @property
     def chats(self) -> list[dict[str, Any]]:
@@ -262,6 +264,12 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             "models": [{"id": name, "label": name.capitalize(), "efforts": ["low", "high"] if name != "haiku" else []} for name in names],
             "default": names[0] if names else "", "efforts": ["low", "high"] if names else [], "available": self.available and runtime != "cursor",
         }
+
+    def skills(self, runtime: str | None = None, project: str | None = None) -> list[dict[str, str]]:
+        """Those that every chat has, and the ones that are really in the project's folder."""
+        here = Path(project, ".claude", "skills") if project else None
+        names = ["review", "release", "test", *(sorted(path.name for path in here.iterdir()) if here and here.is_dir() else [])]
+        return [{"name": name, "description": f"About {name}"} for name in names]
 
     def cli(self, runtime: str, args: list[str], *_: Any, **__: Any) -> str:
         return "docs: https://docs.dev - ! Needs authentication\n" if args == ["list"] else ""
@@ -315,7 +323,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
     async def size(self, width: int, height: int = 800) -> None:
         await self.browser.cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, self.tab.session)
         await self.until(f"innerWidth === {width}")
-        # The page reacts to the new size only when it draws. A click before that would be undone.
+        await self.painted()  # The page reacts to the new size only when it draws. A click before that would be undone.
+
+    async def painted(self) -> None:
         await self.js("(() => { const page = document.body; delete page.dataset.drawn; requestAnimationFrame(() => requestAnimationFrame(() => { page.dataset.drawn = 'yes'; })); })()")
         await self.until("document.body.dataset.drawn")
 
@@ -347,7 +357,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelectorAll('.ch')[2].click()")
         await self.until("document.querySelector('h1:not([hidden] *, [hidden])').textContent === 'Docs'")
         self.assertEqual(await self.js("document.querySelector('.pick').innerText.trim()"), "docs")
-        self.assertEqual(await self.js("document.querySelector('[aria-current]').innerText.includes('Docs')"), True)
+        await self.until("document.querySelector('[aria-current]')?.innerText.includes('Docs')")
         await self.browser.navigate(self.tab, "about:blank")
         await self.browser.navigate(self.tab, f"{self.address}#/chat/3")
         await self.until("document.querySelector('h1:not([hidden] *, [hidden])')?.textContent === 'Docs'")
@@ -380,7 +390,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelector('.pick').click()")
         await self.until("document.querySelector('[role=menu]')")
         self.assertEqual(await self.js("[...document.querySelectorAll('[role=menu] button')].map(e => e.innerText.trim())"), ["New project", "Add a folder to shop", "shop", "docs", "Open another folder", "Pin shop"])
-        self.assertEqual(await self.js("document.activeElement.innerText.trim()"), "shop")
+        self.assertEqual(await self.js("document.activeElement.textContent.trim()"), "shop")
         await self.browser.press(self.tab, "ArrowDown")
         self.assertEqual(await self.js("document.activeElement.innerText.trim()"), "docs")
         await self.browser.press(self.tab, "Escape")
@@ -576,6 +586,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("!document.querySelector('.down')", 12)
         self.assertEqual(await self.js("[location.hash, document.activeElement === kept, kept.value, document.querySelector('#notice').hidden]"), ["#/chat/3", True, "Half a sentence", True])
 
+    @shared_chrome.own_chrome  # Chrome installs nothing from an incognito window.
     async def test_it_opens_while_stationcrew_is_stopped(self) -> None:
         """As an installed app does. The browser itself says whether it could be installed."""
         await self.until("navigator.serviceWorker.controller && localStorage.getItem('stationcrew.command')", 15)
@@ -1321,6 +1332,18 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelector('.needs .card.halt .pri').click()")
         await self.until("document.querySelector('.att').innerText.trim() === '1'")
         self.assertEqual(self.acted, [("resume", "3", "tester")])
+
+    async def test_a_long_chat_never_moves_the_page(self) -> None:
+        """The top bar was gone and there was a gap at the bottom: names that only a screen reader reads made the page as tall as the chat."""
+        answer = "\n\n".join(f"Paragraph {n}." for n in range(12))
+        self.write("1", [event for n in range(12) for event in (("user", "you", f"Question {n}"), ("reply", "master", answer))])
+        for width in (1440, 390):
+            await self.size(width)
+            await self.open("1")
+            await self.until("document.querySelectorAll('.log .ai').length === 12")
+            self.assertEqual(await self.js("document.documentElement.scrollHeight - innerHeight"), 0, width)
+            await self.js("[...document.querySelectorAll('.log > *')].at(-1).scrollIntoView({ block: 'start' })")
+            self.assertEqual(await self.js("(e => [e.top, e.bottom - innerHeight])(document.body.getBoundingClientRect())"), [0, 0], width)
 
     async def test_the_crew_and_a_full_run(self) -> None:
         await self.three_agents()
@@ -2463,9 +2486,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await on_server(browser.run_tool(shared, "1", "tester", "browser_snapshot", {}))
         asyncio.run_coroutine_threadsafe(browser.run_tool(shared, "1", "tester", "browser_click", {"x": 640, "y": 600}), shared.cdp.reader.get_loop())
         await self.until("document.querySelector('.pointer .hit')")
-        await asyncio.sleep(0.5)
-        off = await self.js("(() => { const p = document.querySelector('.pointer').getBoundingClientRect(), c = document.querySelector('canvas').getBoundingClientRect(); return [p.x - c.x - c.width / 2, p.y - c.y - 600 * c.width / 1280]; })()")
-        self.assertTrue(all(abs(value) < 2 for value in off), off)
+        await self.until("(() => { const p = document.querySelector('.pointer').getBoundingClientRect(), c = document.querySelector('canvas').getBoundingClientRect(); return Math.abs(p.x - c.x - c.width / 2) < 2 && Math.abs(p.y - c.y - 600 * c.width / 1280) < 2; })()")
         await self.until("document.querySelector('.note.foot').innerText.includes('Clicked the page')")
         await self.js("document.querySelector('[aria-label=\"What the agent did\"].ib').click()")
         await self.until("document.querySelector('.steps-done').innerText.includes('Clicked the page')")
@@ -2821,6 +2842,71 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.querySelector('.manage .doc')?.textContent.includes('Read-only')")
         self.assertFalse(await self.js("[...document.querySelectorAll('.manage button')].some(e => e.offsetParent && e.innerText.trim() === 'Edit')"))
 
+    async def test_moving_and_copying_skills(self) -> None:
+        mine, shop, docs = self.home / "user/.claude/skills", self.home / "shop", self.home / "docs"
+        for name in ("tidy", "synced/far"):
+            (mine / name).mkdir(parents=True)
+            (mine / name / "SKILL.md").write_text(f"---\nname: {Path(name).name}\ndescription: Helps.\n---\n# Hello\n", encoding="utf-8")
+        for path in (shop, docs):
+            path.mkdir()
+        self.folders[:] = [{"path": str(path), "pinned": False, "exists": True} for path in (shop, docs)]
+        offered = "[...document.querySelectorAll('.slash [role=option] b')].map(e => e.textContent).join()"
+        places, title = "[...document.querySelectorAll('dialog .rows button')].map(e => [e.textContent.trim(), e.disabled])", "document.querySelector('.manage h1').innerText"
+        groups = "[...document.querySelectorAll('.manage .part')].map(e => e.innerText.replace(/\\s+/g, ' ').trim())"
+        self.chats = [chat(1, "CSV export", str(shop)), chat(3, "Docs", str(docs))]
+        await self.open("1")
+        await self.manage("Team", "Skills")
+        await self.until(f"{self.LINES}.join() === 'tidy,far'")
+        # From the list.
+        await self.press("More for tidy")
+        await self.menu("Move to…")
+        await self.until("document.querySelector('dialog .rows')")
+        self.assertEqual(await self.js(places), [["All projects on this computer (already there)", True], ["shop", False], ["docs", False]])
+        self.assertIn("Claude Code", await self.js("document.querySelector('dialog').innerText"))
+        self.assertEqual(await self.js("document.activeElement.textContent.trim()"), "shop")
+        await self.press("shop", "dialog")
+        await self.until(f"{groups}.some(e => e.startsWith('Project: shop'))")
+        await self.until("document.querySelector('.toast')?.innerText.includes('Moved tidy to shop')")
+        self.assertEqual([(path / ".claude/skills/tidy/SKILL.md").is_file() for path in (shop, self.home / "user")], [True, False])
+        self.assertEqual(await self.js("document.activeElement.querySelector('b')?.innerText"), "tidy")
+        # Chats in that project offer it at / right away, and others don't.
+        for number, names in (("1", "/tidy"), ("3", "")):
+            await self.open(number)
+            await self.js("document.querySelector('.comp textarea').focus()")
+            await self.type("/t")
+            await self.until(f"{offered} === {json.dumps(','.join(filter(None, ['/test', names])))}")
+            await self.js("(() => { const e = document.querySelector('.comp textarea'); e.value = ''; e.dispatchEvent(new Event('input', { bubbles: true })); })()")
+        await self.manage("Team", "Skills")
+        # From the skill's own page, which goes on showing it. Undo works there as well.
+        await self.item("tidy")
+        await self.until(f"{title} === 'tidy'")
+        await self.press("Move or copy")
+        await self.menu("Move to…")
+        await self.press("docs", "dialog")
+        await self.until("document.querySelector('.manage .doc').innerText.includes('Project: docs')")
+        self.assertFalse((shop / ".claude/skills/tidy").exists())
+        await self.js("[...document.querySelectorAll('.toast button')].filter(e => e.innerText.trim() === 'Undo').at(-1).click()")
+        await self.until("document.querySelector('.manage .doc').innerText.includes('Project: shop')")
+        self.assertTrue((shop / ".claude/skills/tidy/SKILL.md").is_file())
+        await self.press("Back")
+        # What the user can't change can only be copied.
+        await self.press("More for far")
+        await self.until("document.querySelector('[role=menu]')")
+        self.assertEqual(await self.js("[...document.querySelectorAll('[role=menu] button')].map(e => e.innerText.trim())"), ["Copy to…"])
+        await self.menu("Copy to…")
+        await self.press("docs", "dialog")
+        await self.until(f"{self.LINES}.filter(e => e === 'far').length === 2")
+        self.assertTrue((mine / "synced/far/SKILL.md").is_file() and (docs / ".claude/skills/far/SKILL.md").is_file())
+        # One that comes with stationcrew is for all providers once it is copied.
+        (skills.BUNDLED / "starter").mkdir(parents=True)
+        (skills.BUNDLED / "starter/SKILL.md").write_text("---\nname: starter\ndescription: Helps.\n---\n# Hello\n", encoding="utf-8")
+        await self.press("More for starter")
+        await self.menu("Copy to…")
+        await self.until("document.querySelector('dialog')?.innerText.includes('Claude Code, Codex, Cursor')")
+        await self.press("All projects on this computer", "dialog")
+        await self.until(f"{groups}.some(e => e.startsWith('Yours'))")
+        self.assertTrue((self.home / "user/.agents/skills/starter/SKILL.md").is_file() and (mine / "starter/SKILL.md").is_file())
+
     async def test_commands(self) -> None:
         saved = lambda: {item["name"]: item for item in json.loads(paths.CONFIG_PATH.read_text(encoding="utf-8")).get("commands", [])}  # noqa: E731
         await self.manage("Team", "Commands")
@@ -2853,8 +2939,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("4,000", await self.js("document.querySelector('.manage .asked').innerText"))
         await self.fill("Memory", long + " mine")
         await self.press("Save")
-        await self.until("document.querySelector('.manage .tb.pri').disabled")
-        self.assertEqual(crew.whole_memory(root), long + " mine")
+        # The button is also off while it saves.
+        await self.wait_for(lambda: crew.whole_memory(root) == long + " mine")
+        await self.until("document.querySelector('.manage .tb.pri').disabled && [...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Saved'))")
         # An agent writes while the user types: nobody's text is lost.
         await self.fill("Memory", "from the user")
         crew.write_memory("from an agent", root)
@@ -2885,8 +2972,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.querySelector('.manage textarea').value === '' && document.querySelector('.manage').innerText.includes('the same in every project')")
         await self.fill("Memory", "In Go")
         await self.press("Save")
-        await self.until("document.querySelector('.manage .tb.pri').disabled")
-        self.assertEqual(crew.whole_memory(api), "In Go")
+        await self.wait_for(lambda: crew.whole_memory(api) == "In Go")
         # The folder of a task is on the agent's line.
         self.write("1", [("user", "you", "Go")])
         chats.append_event("1", "handoff", "tester", "Look at the server", folder="api")

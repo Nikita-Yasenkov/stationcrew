@@ -39,12 +39,12 @@ export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam,
   function names() { box.placeholder = box.disabled ? t("chat.boxOff") : flow.asks() || t("chat.box"); }
   function ready() { send.disabled = sending || box.disabled || !(box.value.trim() || flow.bare()); }
 
-  /* the / list: skills the master's provider has */
+  /* the / list: skills the master's provider has, with those in the chat's project */
   async function loadSkills() {
-    const runtime = model.runtime();
-    if (AWAY || runtime === skillsFor) return;   // the list at / is not there
-    skillsFor = runtime;
-    try { const found = (await api(`skills?runtime=${runtime}`)).skills; if (runtime === skillsFor) { skills = found; list.draw(); } } catch { skillsFor = ""; }
+    const wanted = new URLSearchParams({ runtime: model.runtime(), project: place().root }).toString();
+    if (AWAY || wanted === skillsFor) return;   // the list at / is not there
+    skillsFor = wanted;
+    try { const found = (await api(`skills?${wanted}`)).skills; if (wanted === skillsFor) { skills = found; list.draw(); } } catch { skillsFor = ""; }
   }
   function changed() { if (!box.value.trim()) said.delete(key); setDraft(key, box.value); grow(); ready(); }
 
@@ -100,6 +100,8 @@ export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam,
     tag(item) { tags.add(item); },
     // {id, name} to start this flow with the message, or {make, name} to write or change one.
     flow(choice) { flow.pick(choice.make ? choice : { ...choice, instead: {} }); },
+    // A skill was moved or copied.
+    skills() { skillsFor = ""; loadSkills(); },
     dictate() { if (box.offsetParent) mic.toggle(); },
     seed(text) { box.value = text; box.focus(); changed(); },
     draw(working) {

@@ -141,13 +141,13 @@ class WindowTests(PageTests):
         await self.until(f"{self.SCREEN}?.trim()", 20)
         await self.type("echo he''llo")
         await self.browser.press(self.tab, "Enter")
-        await self.until(f"{self.SCREEN}.includes('hello')")
+        await self.until(f"{self.SCREEN}.includes('hello')", 20)
         await self.press_on("document.querySelector('.pane.two .acts > [aria-haspopup=menu]')")
         await self.until("document.querySelector('[role=menu]')")
         await self.press_on("[...document.querySelectorAll('[role=menu] button')].find(e => e.innerText.trim() === 'Open in its own window')")
         page = await self.other()
         await self.see(page, f"{self.SCREEN}?.includes('hello')", 20)
-        await self.until(f"{self.TABS}.length === 1 && !document.querySelector('.pane.two').offsetParent")
+        await self.until(f"{self.TABS}.length === 1 && !document.querySelector('.pane.two')")
         # One window at a time has it, and the shell is the same one.
         terminal = next(iter(server.app.state.terminals.all.values()))
         await self.wait_for(lambda: len(terminal.viewers) == 1)
@@ -220,10 +220,11 @@ class WindowTests(PageTests):
             for part in (0.3, 0.6, 1):
                 await self.browser.mouse(self.tab, "mouseMoved", x + (to[0] - x) * part, y + (to[1] - y) * part, button="left", buttons=1)
 
-        # Let go inside, or given up with Escape, nothing happens.
-        await drag(x + 60, y + 200)
-        self.assertIn("Let go outside this window", await self.js("document.querySelector('.ghost').innerText"))
-        await self.browser.mouse(self.tab, "mouseReleased", x + 60, y + 200, button="left", clickCount=1)
+        # Let go over the chat, or given up with Escape, nothing happens.
+        over = await self.js("(b => [b.left + 100, b.top + 200])(document.querySelector('.chat').getBoundingClientRect())")
+        await drag(*over)
+        self.assertIn("or outside this window", await self.js("document.querySelector('.ghost').innerText"))
+        await self.browser.mouse(self.tab, "mouseReleased", *over, button="left", clickCount=1)
         await drag(x, -30)
         await self.browser.press(self.tab, "Escape")
         await self.browser.mouse(self.tab, "mouseReleased", x, -30, button="left", clickCount=1)

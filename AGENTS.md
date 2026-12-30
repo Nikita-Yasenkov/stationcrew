@@ -20,8 +20,8 @@ Runs a team of coding agents (Claude Code, Codex, Cursor) on the user's own comp
 
 ## Running and verifying
 
-- Use `uv run ...`, never bare `python`, which may be older than the required 3.11.
-- Run one test file: `uv run python -m unittest discover -s tests -p "test_chats.py"`. Run the full suite before finishing.
+- Use `uv run ...`, never bare `python`, which may be older than the required 3.13.
+- Run one test file: `uv run python -m unittest discover -s tests -p "test_chats.py"`. Run the full suite before finishing: `uv run python tests/parallel.py`. On a busy computer tests run out of time: repeat those that failed before blaming a change.
 - Browser tests are skipped without Chrome or Edge; check for skips before calling them passed.
 - After changing dependencies, run `uv lock`; CI uses `--locked`.
 - To try the app, set `STATIONCREW_HOME` to an empty temporary folder and pass a free `--port`. The default home holds the user's real chats, and starting up resumes unfinished work.

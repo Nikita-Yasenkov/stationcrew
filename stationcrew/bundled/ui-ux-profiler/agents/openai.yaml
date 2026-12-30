@@ -1,0 +1,3 @@
+interface:
+  display_name: "UI/UX Profiler"
+  short_description: "Audit, score and declutter app UIs"
