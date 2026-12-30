@@ -3,6 +3,7 @@ import { t, el, icon, iconButton, setText, setAttr, arrange } from "./util.js";
 import { ask } from "./dialog.js";
 import { agentsPage } from "./agents-page.js";
 import { skillsPage } from "./skills-page.js";
+import { flowsPage } from "./flows-page.js";
 import { commandsPage } from "./commands-page.js";
 import { memoryPage } from "./memory-page.js";
 import { providersPage } from "./providers-page.js";
@@ -13,7 +14,7 @@ import { lookPage, workPage, voicePage, keysPage } from "./settings-page.js";
 
 // Integrations and alerts join when they work.
 export const PAGES = {
-  team: { icon: "users", label: "top.team", tabs: { agents: ["bot", "team.agents", agentsPage], skills: ["sparkles", "team.skills", skillsPage], commands: ["square-slash", "chat.commands", commandsPage], memory: ["brain", "team.memory", memoryPage] } },
+  team: { icon: "users", label: "top.team", tabs: { agents: ["bot", "team.agents", agentsPage], flows: ["split", "flow.tab", flowsPage], skills: ["sparkles", "team.skills", skillsPage], commands: ["square-slash", "chat.commands", commandsPage], memory: ["brain", "team.memory", memoryPage] } },
   conn: { icon: "plug", label: "top.connections", tabs: { prov: ["cpu", "prov.tab", providersPage], mcp: ["server", "mcp.tab", mcpPage], vars: ["key-round", "var.tab", variablesPage] } },
   set: { icon: "settings", label: "top.settings", tabs: { look: ["sun-moon", "set.look", lookPage], work: ["bot", "set.work", workPage], voice: ["mic", "set.voice", voicePage], devices: ["smartphone", "dev.tab", devicesPage], keys: ["keyboard", "set.keys", keysPage] } },
 };

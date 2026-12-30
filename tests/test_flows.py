@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import re
@@ -17,13 +18,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from stationcrew import agents, browser, chats, flows  # noqa: E402
+from stationcrew import agents, browser, chats, flow_book, flows  # noqa: E402
 import test_jobs  # noqa: E402
 
 STEPS = int(os.environ.get("FLOW_STEPS") or 260)
 SEED = int(os.environ.get("FLOW_SEED") or 5)
 TICKETS = "Here they are.\nITEM: Data for a month | tickets/1.md\n- ITEM: **The file** | tickets/2.md"
 PASSED, BACK = "Fine.\n\n**STATUS: passed**", "December lands in January.\nSTATUS: fix_requested"
+MAIL = {
+    "name": "Answer mail", "about": "Drafts for today's mail",
+    "agents": {"clerk": {"role": "mail clerk", "instructions": "You sort mail."}},
+    "steps": [
+        {"name": "Collect", "agent": "clerk", "does": "Find today's mail.", "list": "email"},
+        {"each": "email", "steps": [
+            {"name": "Sort", "agent": "clerk", "does": "Decide.", "choices": ["answer", "later"]},
+            {"name": "Draft", "agent": "researcher", "does": "Write it.", "when": ["answer"]},
+        ]},
+        {"name": "Digest", "agent": "clerk", "does": "List all drafts.", "wait": True},
+    ],
+}
+SAVE = "Here it is.\n\nSAVEFLOW\n```json\n" + json.dumps(MAIL, indent=1) + "\n```"
 
 
 class FlowTests(unittest.TestCase):
@@ -78,6 +92,9 @@ class FlowTests(unittest.TestCase):
         self.say("planner", TICKETS)
         return chat
 
+    def things(self, chat: str) -> list[dict]:
+        return next(step["items"] for step in agents.chat_detail(chat)["flows"][0]["steps"] if step.get("each"))
+
     def path(self, chat: str) -> list[str]:
         """The steps that were started, such as "code 2"."""
         return [" ".join(str(part) for part in (event["step"], event.get("item"), event.get("again") and "again", event.get("returned") and "back") if part)
@@ -118,7 +135,7 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(name.startswith("implementer"))
         self.assertIn("number 1 of 2:\nData for a month\ntickets/1.md", prompt)
         self.assertIn("# Spec", prompt)
-        self.assertEqual([(item["title"], item["state"]) for item in agents.chat_detail(chat)["flows"][0]["items"]], [("Data for a month", "open"), ("The file", "open")])
+        self.assertEqual([(item["title"], item["state"]) for item in self.things(chat)], [("Data for a month", "open"), ("The file", "open")])
         self.say("implementer", "Written.")
         self.say("reviewer", BACK)
         name, prompt = self.last()
@@ -192,7 +209,7 @@ class FlowTests(unittest.TestCase):
         self.answer(chat, "Skip this ticket")
         name, prompt = self.last()
         self.assertTrue(name.startswith("master"))
-        self.assertIn("1. Data for a month: done, but the user accepted it with open findings\n2. The file: left out", prompt)
+        self.assertIn("1. Data for a month: done, but the user accepted it with open findings from Review\n2. The file: left out", prompt)
 
     def test_a_planner_without_a_list(self) -> None:
         chat = self.start()
@@ -204,8 +221,8 @@ class FlowTests(unittest.TestCase):
         self.say("planner", "First the data, then the file.")
         self.assertIn("had no list", self.last()[1])
         self.say("planner", "ITEM: a short title | the file it is written in")
-        self.assertEqual(self.asked(chat)["options"], ["Try again", "Make it one ticket"])
-        self.answer(chat, "Make it one ticket")
+        self.assertEqual(self.asked(chat)["options"], ["Try again", "Treat it all as one", "There are none"])
+        self.answer(chat, "Treat it all as one")
         self.assertIn("number 1 of 1:\nAll of it", self.last()[1])
 
     def test_writing_while_it_runs(self) -> None:
@@ -254,7 +271,7 @@ class FlowTests(unittest.TestCase):
         self.assertIn('FLOW: skip (leaves out "Test" of ticket 1 of 2', self.last()[1])
         self.say("master", "FLOW: skip")
         self.assertIn("number 2 of 2", self.last()[1])
-        self.assertEqual([(item["state"], item["left"]) for item in agents.chat_detail(chat)["flows"][0]["items"]], [("done", ["Test"]), ("open", [])])
+        self.assertEqual([(item["state"], item["left"]) for item in self.things(chat)], [("done", ["Test"]), ("open", [])])
         self.say("implementer", "Written.")
         self.say("reviewer", PASSED)
         agents.send_chat(chat, "Is it done?")
@@ -370,7 +387,7 @@ class FlowTests(unittest.TestCase):
         name, prompt = self.last()
         self.assertTrue(name.startswith("implementer"))
         self.assertIn("number 2 of 2", prompt)
-        self.assertEqual([item["state"] for item in agents.chat_detail(chat)["flows"][0]["items"]], ["skipped", "open"])
+        self.assertEqual([item["state"] for item in self.things(chat)], ["skipped", "open"])
 
     def test_an_agent_asks_something_of_its_own(self) -> None:
         chat = self.to_tickets()
@@ -398,6 +415,131 @@ class FlowTests(unittest.TestCase):
         self.say("refiner", "Clear.")
         self.answer(chat, "Go on")
         self.assertTrue(self.last()[0].startswith("planner"))
+
+    def test_a_flow_that_an_agent_wrote(self) -> None:
+        chat = agents.send_chat(None, "Answer my mail every morning", str(self.project), make="new")["id"]
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("master"))
+        for part in ("Answer my mail every morning", "wants a new flow", '"steps": [', "researcher (", "implementer (", "- build: Build a feature"):
+            self.assertIn(part, prompt)
+        self.say("master", SAVE.replace('"clerk"', '"nobody"', 2).replace("Decide.", ""))
+        prompt = self.last()[1]
+        self.assertIn('The step "Sort": there is no agent "clerk"', prompt)
+        self.assertIn('The step "Sort": "does" is missing.', prompt)
+        self.assertIn("SAVEFLOW", prompt.splitlines()[-1])
+        self.assertEqual([flow["id"] for flow in agents.offered_flows()], ["build"])
+        self.say("master", SAVE)
+        self.assertIn("Its id is answer-mail", self.last()[1])
+        event = next(event for event in chats.read_events(chat) if event.get("plan"))
+        self.assertEqual((event["who"], event["text"], event["plan"]["id"], event["plan"]["version"]), ("master", "Saved the flow Answer mail.", "answer-mail", 1))
+        self.assertEqual([step.get("name") or step["each"] for step in event["plan"]["steps"]], ["Collect", "email", "Digest", "Sum up"])
+        self.say("master", "DONE: It drafts answers.")
+        self.assertEqual(chats.read_events(chat)[0]["makes"], "")
+        offer = agents.offered_flows()[0]
+        self.assertEqual((offer["id"], offer["new"], offer["runs"], offer["parts"], offer["example"], offer["undo"]), ("answer-mail", ["clerk"], 3, [{"each": "email", "n": 1}], False, False))  # a draft only for some
+        # It asks for nothing, so it can start without a word, in any folder.
+        chat = agents.send_chat(None, "", str(self.project), flow="answer-mail")["id"]
+        self.settle()
+        self.assertEqual(chats.get_chat(chat)["title"], "Answer mail")
+        self.assertIn("clerk", {agent["name"] for agent in agents.presets()})
+        self.assertIn("started this flow without adding anything", self.last()[1])
+        self.assertIn("If there are no emails, end it with ITEM: none.", self.last()[1])
+        self.say("clerk", "ITEM: Invoice | from Ann\nITEM: Party | from Bob\nITEM: Offer | from Cy")
+        self.assertIn("number 1 of 3:\nInvoice\nfrom Ann", self.last()[1])
+        self.assertIn("CHOICE: and exactly one of these: answer, later.", self.last()[1])
+        self.say("clerk", "CHOICE: Later.")
+        self.assertIn("number 2 of 3", self.last()[1])
+        self.assertNotIn("Later", self.last()[1])
+        self.say("clerk", "It is an invitation.")
+        self.assertIn("doesn't say what you chose", self.last()[1])
+        self.say("clerk", "CHOICE: maybe")
+        job = self.asked(chat)
+        self.assertEqual(job["options"], ["answer", "later", "Skip this email"])
+        self.answer(chat, "answer")
+        self.assertTrue(self.last()[0].startswith("researcher"))
+        self.say("researcher", "Dear Bob, I will come.")
+        agents.send_chat(chat, "Leave out the offer")
+        self.say("clerk", "CHOICE: answer")
+        self.assertIn('"Draft" of email 3 of 3, Offer comes next', self.last()[1])
+        self.say("master", "FLOW: skip item")
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("clerk"))
+        self.assertIn("What came out for each email:\n1. Invoice: done, Sort chose \"later\"\nCHOICE: Later.", prompt)
+        self.assertIn("2. Party: done, Sort chose \"answer\"\nDear Bob, I will come.", prompt)
+        self.assertIn("3. Offer: left out", prompt)
+        self.say("clerk", "One draft.")
+        self.answer(chat, "Go on")
+        self.assertIn("The emails:\n1. Invoice: done", self.last()[1])
+        self.say("master", "DONE: One draft is ready.")
+        run = agents.chat_detail(chat)["flows"][0]
+        self.assertEqual([(item["state"], item["off"]) for item in run["steps"][1]["items"]], [("done", ["draft"]), ("done", []), ("skipped", [])])
+        self.assertTrue(run["done"])
+
+    def test_the_master_starts_and_changes_a_flow(self) -> None:
+        agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
+        chat = agents.send_chat(None, "Do my mail. Only from Ann", str(self.project))["id"]
+        self.assertIn("STARTFLOW <id>", agents.role_prompt(agents.require_agent(self.last()[0]), "x"))
+        self.say("master", "STARTFLOW nothing\nTASK: Go")
+        self.assertIn("The flow was not started. This flow no longer exists.", self.last()[1])
+        self.say("master", "FLOWS")
+        self.assertIn("- answer-mail: Answer mail. Drafts for today's mail", self.last()[1])
+        self.say("master", "STARTFLOW answer-mail\nTASK: Only the mail from Ann")
+        name, prompt = self.last()
+        self.assertTrue(name.startswith("clerk"))
+        self.assertIn("in their own words:\nOnly the mail from Ann", prompt)
+        note = next(event for event in chats.read_events(chat) if event.get("flow"))
+        self.assertEqual((note["kind"], note["flow"], note["task"]), ("note", "Answer mail", "Only the mail from Ann"))
+        self.assertEqual([flow["n"] for flow in agents.chat_detail(chat)["flows"]], [note["n"]])
+        with self.assertRaisesRegex(agents.AgentError, "Change the flow when it is done"):
+            agents.send_chat(chat, "No digest", make="answer-mail")
+        # A change is for the next time. This one goes on as it began.
+        agents.change_flows(flow_book.save, flow_book.check({**MAIL, "steps": MAIL["steps"][:1]}, {"researcher"}), "answer-mail")
+        self.say("clerk", "ITEM: none")
+        self.assertIn("There were no emails", self.last()[1])
+        self.say("clerk", "Nothing.")
+        self.answer(chat, "Go on")
+        self.say("master", "DONE: No mail from Ann.")
+        self.assertIsNone(agents.chat_loop(chat))
+        agents.send_chat(chat, "No digest, please", make="answer-mail")
+        prompt = self.last()[1]
+        self.assertIn("wants to change the saved flow Answer mail", prompt)
+        self.assertIn('"id": "answer-mail"', prompt)
+        self.assertEqual(chats.read_events(chat)[-1]["makes"], "Answer mail")
+        self.say("master", "SAVEFLOW\n" + json.dumps({"id": "gone", **MAIL}))
+        self.assertIn("There is no flow with the id gone", self.last()[1])
+        self.say("master", "SAVEFLOW\n" + json.dumps({"id": "answer-mail", **MAIL, "name": "Mail"}))
+        self.assertIn("Changed the flow Mail.", self.last()[1])
+        self.assertEqual([(flow["name"], flow["version"], flow["undo"]) for flow in agents.offered_flows()][0], ("Mail", 3, True))
+        with self.assertRaisesRegex(agents.AgentError, "changed again"):
+            agents.change_flows(flow_book.undo, "answer-mail", 2)
+        self.assertEqual(agents.change_flows(flow_book.undo, "answer-mail", 3)["name"], "Answer mail")
+
+    def test_a_message_is_needed_if_the_flow_asks_for_one(self) -> None:
+        for more in ({"flow": "build"}, {"make": "new"}, {"make": "build"}, {}):
+            with self.assertRaisesRegex(agents.AgentError, "message is empty"):
+                agents.send_chat(None, " ", str(self.project), **more)
+        with self.assertRaisesRegex(agents.AgentError, "no longer exists"):
+            agents.send_chat(None, "x", str(self.project), make="nothing")
+        self.assertEqual(chats.list_chats(), [])
+
+    def test_what_is_checked_outside_of_a_list(self) -> None:
+        flow = flow_book.check({"name": "Write", "project": True, "steps": [
+            {"name": "Look", "agent": "researcher", "does": "x"}, {"name": "Write", "agent": "implementer", "does": "x"}, {"name": "Check", "agent": "researcher", "does": "x", "back": "Write", "rounds": 1},
+        ]}, {"researcher", "implementer"})
+        agents.change_flows(flow_book.save, flow)
+        subprocess.run(["git", "-C", str(self.project), "init", "-q"], check=True)
+        chat = agents.send_chat(None, "Go", str(self.project), flow="write")["id"]
+        self.settle()
+        (self.project / "looked.txt").write_text("x", encoding="utf-8")
+        self.say("researcher", "Found.")
+        for n in (1, 2):
+            (self.project / f"new{n}.txt").write_text("x", encoding="utf-8")
+            self.say("implementer", "Written.")
+            old, new = re.search(r'since "Write" began.*diff ([0-9a-f]{40,}) ([0-9a-f]{40,})', self.last()[1], re.S).groups()
+            files = subprocess.run(["git", "-C", str(self.project), "diff", "--name-only", old, new], capture_output=True, text=True, check=True).stdout.split()
+            self.assertEqual([file for file in files if not file.startswith(".stationcrew")], ["new1.txt", "new2.txt"][:n])
+            self.say("researcher", BACK)
+        self.assertIn("after 1 round.", self.asked(chat)["text"])
 
     def test_only_steps_with_a_browser_get_one(self) -> None:
         chat = self.start()
@@ -449,11 +591,11 @@ class FlowTests(unittest.TestCase):
         self.to_tickets()
         with mock.patch.object(agents, "edited_files", side_effect=[["a.py"], []]):
             self.say("implementer", "Written.")
-            self.assertIn("Files that were changed for this ticket: a.py.", self.last()[1])
+            self.assertIn('Files that were changed since "Code" of this ticket began: a.py.', self.last()[1])
             self.say("reviewer", BACK)
         with mock.patch.object(agents, "edited_files", return_value=["b.py", "a.py"]):
             self.say("implementer", "Fixed.")
-        self.assertIn("Files that were changed for this ticket: a.py, b.py.", self.last()[1])
+        self.assertIn('Files that were changed since "Code" of this ticket began: a.py, b.py.', self.last()[1])
 
     def test_random_steps_never_skip_one_and_never_hang(self) -> None:
         dice, count = random.Random(SEED), 0
@@ -531,8 +673,8 @@ class FlowTests(unittest.TestCase):
             steps = [event for event in mine if event["kind"] == "handoff" and event.get("step")]
             order = [(event.get("item", 0) if event["step"] in {"code", "review", "test"} else {"refine": -4, "research": -3, "spec": -2, "tickets": -1}[event["step"]]) for event in steps]
             self.assertEqual(order, sorted(order), "a step came too early or too late")
-            for number, item in enumerate(run["items"], 1):
-                if item["state"] != "done" or item.get("accepted"):
+            for number, item in enumerate(run["lists"].get("each-ticket") or [], 1):
+                if item["state"] != "done" or item["accepted"]:
                     continue
                 fine = set()
                 for event in mine:
@@ -554,7 +696,7 @@ class FlowTests(unittest.TestCase):
         dice = random.Random(SEED)
         for _ in range(6):
             many = dice.randint(1, 5)
-            run, path = flows.begin(flows.find("build"), 1, "Go"), []
+            run, path = flows.begin(flows.READY[0], 1, "Go"), []
             said = {"refine": "x", "research": "x", "spec": "x", "tickets": "\n".join(f"ITEM: {n}" for n in range(many))}
             while flows.running({"flow": run}):
                 step, item = run["at"], run["item"] + 1 if flows.this_item(run) else 0
@@ -571,7 +713,7 @@ class FlowTests(unittest.TestCase):
                 last = max(n for n, one in enumerate(mine) if one[0] == "code")
                 self.assertIn(("review", "passed"), mine[last:])
             self.assertEqual([item for item, *_ in path if item], sorted(item for item, *_ in path if item))
-            self.assertEqual([item["state"] for item in run["items"]], ["done"] * many)
+            self.assertEqual([item["state"] for item in run["lists"]["each-ticket"]], ["done"] * many)
 
 
 if __name__ == "__main__":

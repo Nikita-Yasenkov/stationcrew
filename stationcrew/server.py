@@ -27,6 +27,7 @@ from . import edits
 from . import envfile
 from . import explorer
 from . import files
+from . import flow_book
 from . import launch
 from . import security
 from . import mcps
@@ -124,12 +125,13 @@ class AttachedFile(BaseModel):
 
 
 class SendBody(BaseModel):
-    message: str = Field(min_length=1)
+    message: str = ""  # Only a flow that asks for nothing starts without one.
     files: list[str | TaggedLines | AttachedFile] = []  # Full paths the user tagged, lines of a file, or a file that was attached.
     again: bool = False  # Go on with the last request, with what was tagged for it.
     key: str = Field("", max_length=64, pattern=r"^[\w-]*$")  # See once.py.
     flow: str = ""  # Start this flow with the message, see flows.py.
     instead: dict[str, str] = {}  # Who does the steps of agents that are no longer on the team.
+    make: str = ""  # The message describes a flow: "new", or the id of the one to change.
 
 
 class MemoryBody(BaseModel):
@@ -526,7 +528,19 @@ async def listen(socket: WebSocket) -> None:
 
 @app.get("/api/flows")
 def get_flows() -> dict:
-    return {"flows": agents.offered_flows()}
+    return {"flows": agents.offered_flows(), "removed": flow_book.removed(agents.flows_book())}
+
+
+class FlowBody(BaseModel):
+    name: str = ""
+    version: int | None = None  # Undo only if this is still the last change.
+
+
+@app.post("/api/flows/{flow_id}/{what}")
+def post_flow(flow_id: str, what: Literal["rename", "copy", "undo", "remove", "restore"], body: FlowBody) -> dict:
+    change = {"rename": flow_book.rename, "copy": flow_book.copied, "undo": flow_book.undo, "remove": flow_book.remove, "restore": flow_book.restore}[what]
+    flow = agents.change_flows(change, flow_id, *({"rename": [body.name], "undo": [body.version]}.get(what) or []))
+    return {**get_flows(), "id": flow["id"] if flow else None}
 
 
 @app.get("/api/start")
@@ -541,7 +555,7 @@ async def post_chat(body: NewChatBody, request: Request) -> dict:
         if body.project not in {item["path"] for item in (await asyncio.to_thread(agents.list_folders))["folders"]}:
             raise HTTPException(403, "This folder isn't one of your projects.")
     given = tagged(body.files, request)
-    chat = chats.get_chat(await asyncio.to_thread(once.once, body.key, lambda: agents.send_chat(None, body.message, body.project, body.models, body.group, files=given, flow=body.flow, instead=body.instead)["id"]))
+    chat = chats.get_chat(await asyncio.to_thread(once.once, body.key, lambda: agents.send_chat(None, body.message, body.project, body.models, body.group, files=given, flow=body.flow, instead=body.instead, make=body.make)["id"]))
     shared = getattr(app.state, "browser", None)
     # Pages the user opened before the first message belong to the chat now, and its agents can go on in them.
     # They were opened on this computer, so a chat that another device starts doesn't get them.
@@ -638,7 +652,7 @@ def tagged(items: list[str | TaggedLines | AttachedFile], request: Request) -> l
 @app.post("/api/chats/{chat_id}/send")
 def post_chat_message(chat_id: str, body: SendBody, request: Request) -> dict:
     given = tagged(body.files, request)
-    return {"chat": chats.get_chat(once.once(body.key, lambda: agents.send_chat(chat_id, body.message, files=given, again=body.again, flow=body.flow, instead=body.instead)["id"]))}
+    return {"chat": chats.get_chat(once.once(body.key, lambda: agents.send_chat(chat_id, body.message, files=given, again=body.again, flow=body.flow, instead=body.instead, make=body.make)["id"]))}
 
 
 @app.post("/api/chats/{chat_id}/stop")

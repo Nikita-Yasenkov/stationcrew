@@ -21,6 +21,7 @@ from . import attachments
 from . import chats
 from . import views
 from . import commands
+from . import flow_book
 from . import flows
 from . import tags
 from . import team
@@ -1662,7 +1663,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
         roster = chat_roster(agent["chat"]) if agent.get("chat") else team_agents()
         protocol = (
             f" Live agents: {roster_text(agent.get('chat'))}. "
-            f"{commands.protocol_text(live_with_role(roster, 'tester'), live_with_role(roster, 'implementer'))} "
+            f"{commands.protocol_text(live_with_role(roster, 'tester'), live_with_role(roster, 'implementer'), bool(agent.get('chat')))} "
             "If a needed role is missing, CREATE that agent first. "
             "If a needed agent is busy, still hand off to that role; the controller will spawn another agent."
         )
@@ -2095,7 +2096,7 @@ def apply_pending_interrupt(loop_id: str | None = None) -> None:
     try:
         dispatch_loop_message(
             orchestrator,
-            message if steering else f"USER INTERRUPT: {message}\n\nAdjust the plan. Reply with one controller command: {commands.command_names()}.",
+            message if steering else f"USER INTERRUPT: {message}\n\nAdjust the plan. Reply with one controller command: {commands.command_names(bool(loop.get('chat')))}.",
             current_id,
         )
     except AgentError as exc:
@@ -2292,6 +2293,10 @@ def continue_loop(name: str, *, run: str | None = None, force: bool = False) -> 
         finish_loop_ask(loop_id, orchestrator, parsed["text"])
         return
 
+    if parsed["kind"] == "startflow":
+        begin_flow(loop_id, chat_id, orchestrator, parsed)
+        return
+
     if parsed["kind"] != "handoff":
         try:
             result = run_chat_command(chat_id, parsed) if chat_id else execute_command(parsed, source="loop")
@@ -2304,7 +2309,7 @@ def continue_loop(name: str, *, run: str | None = None, force: bool = False) -> 
         try:
             dispatch_loop_message(
                 orchestrator,
-                f"RESULT from controller:\n{result}\n\nChoose the next command: {commands.command_names()}.",
+                f"RESULT from controller:\n{result}\n\nChoose the next command: {commands.command_names(bool(chat_id))}.",
                 loop_id,
             )
         except AgentError as exc:
@@ -2578,7 +2583,7 @@ def advance(loop_id: str, name: str, *, force: bool = False) -> None:
         log_loop(orchestrator, f"RESULT from {', '.join(jobs)}")
         dispatch_loop_message(
             orchestrator,
-            f"{job_results(jobs)}\n\n{ending}Choose the next command: {commands.command_names()}.",
+            f"{job_results(jobs)}\n\n{ending}Choose the next command: {commands.command_names(True)}.",
             loop_id,
         )
     except Exception as exc:  # nobody else would move the request on
@@ -2603,9 +2608,10 @@ def shown_step(loop: dict[str, Any]) -> dict[str, Any]:
 def keep_step(loop: dict[str, Any], name: str, result: str) -> None:
     """Write down what a step gave. The caller holds LOOP_LOCK and saves the loop."""
     run, at = loop["flow"], shown_step(loop)
-    if (item := flows.this_item(run)) and not any((item.get("before") or {}).values()):
+    kept = flows.notes(run)
+    if any(not any(trees.values()) for trees in kept["before"].values()):
         try:
-            item["files"] = sorted({*(item.get("files") or []), *edited_files(name)})
+            kept["files"][run["at"]] = sorted({*(kept["files"].get(run["at"]) or []), *edited_files(name)})
         except (OSError, ValueError):
             pass  # a missing hint must not lose the result
     file = f"{len(run['results']) + 1:02d}-{'-'.join(str(part) for part in at.values())}.md"
@@ -2623,7 +2629,7 @@ def ask_about_step(loop: dict[str, Any], name: str, made: dict[str, Any], result
     event = chats.append_event(
         loop["chat"], "ask", require_agent(name)["alias"], question, question=question, options=made["options"], decide=made["kind"], **shown_step(loop)
     )
-    loop["jobs"][name].update(state="asking", question=question, options=made["options"], asked=event["n"], partial=result, result=result, decide=made["kind"], items=made.get("items"))
+    loop["jobs"][name].update(state="asking", question=question, options=made["options"], asked=event["n"], partial=result, result=result, decide=made["kind"], gives=made.get("gives"))
     save_loop(loop)
 
 
@@ -2646,14 +2652,12 @@ def go_step(loop_id: str, *moves: dict[str, Any]) -> None:
                 save_loop(current)
             dispatch_loop_message(loop["orchestrator"], flows.summary(run, str(folder)), loop_id)
             return
-        step, item = flows.step_of(run), flows.this_item(run)
-        changes = ""
-        if item:
+        step, changes = flows.step_of(run), ""
+        watch = flows.to_watch(run) if run.get("project") else []
+        if watch or (run.get("project") and step.get("back")):
             now = {place["path"]: flows.snapshot(place["path"]) for place in chat_folders(chats.get_chat(loop["chat"])) if place["exists"]}
-            if "before" not in item:
-                item["before"] = now
-            elif step.get("back"):
-                changes = flows.changes_text(item["before"], now) or flows.files_text(item.get("files"))
+            flows.notes(run)["before"].update(dict.fromkeys(watch, now))
+            changes = flows.changed(run, now)
         same = run["by"].get(step["id"])
         target = same if same in agent_configs() else resolve_chat_target(loop["chat"], step["agent"])
         if missing_keys_for_agent(target):
@@ -2718,15 +2722,108 @@ def pick_up_flow(loop: dict[str, Any], reply: str) -> bool:
     return True
 
 
+def begin_flow(loop_id: str, chat_id: str, orchestrator: str, parsed: dict[str, str]) -> None:
+    """The master starts a flow because the user asked for it. It belongs to this request."""
+    try:
+        plan = ready_flow(parsed["target"], chats.get_chat(chat_id).get("project"), {})
+    except AgentError as exc:
+        try:
+            dispatch_loop_message(orchestrator, f"RESULT from controller:\nThe flow was not started. {exc}\n\nChoose the next command: {commands.command_names(True)}.", loop_id)
+        except AgentError as failed:
+            stop_loop(str(failed), loop_id)
+        return
+    with LOOP_LOCK:
+        loop = find_loop(loop_id)
+        if not loop or not loop.get("active"):
+            return
+        goal = parsed["task"] or loop["goal"]
+        event = chats.append_event(chat_id, "note", "controller", f"The flow {plan['name']} starts.", flow=plan["name"], task=goal)
+        loop["flow"] = flows.begin(plan, event["n"], goal)
+        save_loop(loop)
+    go_step(loop_id, {"go": "begin"})
+
+
+def flows_book() -> dict[str, Any]:
+    return load_config().get("flows") or {}
+
+
+def change_flows(change: Any, *args: Any) -> Any:
+    """Change the book of flows with one of the functions in flow_book.py."""
+    with CONFIG_LOCK:
+        cfg = load_config()
+        book = cfg.setdefault("flows", {})
+        try:
+            out = change(book, *args)
+        except flow_book.FlowError as exc:
+            raise AgentError(str(exc)) from exc
+        save_config(cfg)
+    return out
+
+
+def flow_agents() -> tuple[dict[str, str], set[str]]:
+    """The agents a flow can use, with their roles, and the names of those the user removed. The default team joins when it is needed."""
+    live = {agent["name"]: agent["role"] for agent in presets() if not is_orchestrator(agent)}
+    gone = set(team_agents()) - {agent["name"] for agent in presets()}
+    return {**{agent["name"]: agent["role"] for agent in sample_config()["agents"] if agent["name"] not in gone and not is_orchestrator(agent)}, **live}, gone
+
+
+def write_flow(chat_id: str, text: str) -> str:
+    """The master's SAVEFLOW. The chat shows the flow as a picture, which can be started and undone there."""
+    try:
+        data = flow_book.read(text)
+        known, gone = flow_agents()
+        flow_id = data.get("id") or ""
+        if flow_id and not flow_book.find(flows_book(), str(flow_id)):
+            raise flow_book.FlowError(f"There is no flow with the id {flow_id}. Leave \"id\" out for a new one.")
+        flow = change_flows(flow_book.save, flow_book.check(data, set(known), gone), str(flow_id))
+    except (flow_book.FlowError, AgentError) as exc:
+        return f"The flow was not saved:\n{exc}\n\nPut that right, and send {next(item['name'] for item in commands.load_commands() if item['action'] == 'saveflow')} again with the whole flow."
+    result = f"{'Changed' if flow_id else 'Saved'} the flow {flow['name']}."
+    chats.append_event(chat_id, "note", "master", result, plan={"id": flow["id"], "version": flow["version"], "name": flow["name"], "about": flow.get("about") or "", "steps": flows.brief(flow)})
+    return f"{result} Its id is {flow['id']}. The user sees it as a picture below, with buttons to start it and to undo this, so don't repeat its steps. Tell them in a sentence or two what it does and what you assumed."
+
+
+def flow_help(flow_id: str = "") -> str:
+    """What the master needs to write or change a flow."""
+    from . import mcps  # it needs this module
+
+    book, known = flows_book(), flow_agents()[0]
+    out = [flow_book.GUIDE, "Agents you can use: " + "; ".join(f"{name} ({role})" for name, role in known.items()) + "."]
+    try:
+        tools = sorted({f"{item['name']} ({provider_name(item['runtime'])})" for item in mcps.catalog() if item["on"] and not item["off_in_cli"]})
+    except (OSError, ValueError):
+        tools = []
+    if tools:
+        out.append(f"Tools that are connected, each only for agents of the provider in brackets: {', '.join(tools)}. If a step needs one that isn't there, say so to the user.")
+    if flow_id:
+        flow = flow_book.find(book, flow_id)
+        out.append(f"The flow {flow['name']} is now:\n{flow_book.text(flow)}" if flow else f"There is no flow with the id {flow_id}.")
+    if not flow_id or not flow:
+        out.append("The flows so far:\n" + ("\n".join(f"- {one['id']}: {one['name']}. {one.get('about') or ''}".rstrip() for one in flow_book.all_flows(book)) or "none"))
+    return "\n\n".join(out)
+
+
+def make_text(flow_id: str) -> str:
+    """What the master is told when the user wants to make or change a flow: "new", or the id of the one to change."""
+    name = "" if flow_id == "new" else flow_book.find(flows_book(), flow_id)["name"]
+    what = f"wants to change the saved flow {name}. Do only that" if name else "wants a new flow, so that this can be done again and again. Don't do the work itself now"
+    return (
+        f"stationcrew adds: the user pressed a button to say that this {'change' if name else 'idea'} is for flows, and {what}. "
+        "If something is unclear that would change the steps, ask first, a few short questions at once. Otherwise write the flow and save it with SAVEFLOW. "
+        "It should do what the user described, with as few steps as that needs. If an agent with other skills would do a step clearly better than those on the team, bring it along.\n\n"
+        f"{flow_help('' if flow_id == 'new' else flow_id)}"
+    )
+
+
 def ready_flow(flow_id: str, project: str | None, instead: dict[str, str]) -> dict[str, Any]:
     """The flow with agents for all its steps. Those it brings along are added to the team when it is first used."""
-    flow = flows.find(flow_id)
+    flow = flow_book.find(flows_book(), flow_id)
     if not flow:
         raise AgentError("This flow no longer exists.")
     if flow.get("project") and not project:
         raise AgentError(f"{flow['name']} works on a project. Pick one first.")
     known, live = team_agents(), {agent["name"] for agent in presets()}
-    brought = {**{agent["name"]: agent for agent in sample_config()["agents"]}, **flows.AGENTS}
+    brought = {**{agent["name"]: agent for agent in sample_config()["agents"]}, **(flow.get("agents") or {})}
     wanted = {name: instead.get(name) or name for name in flows.agents_of(flow)}
     if gone := [name for name in wanted.values() if name not in live and (name in known or name not in brought)]:
         raise AgentError(f"{gone[0]} isn't on your team any more. Choose who does its steps.")
@@ -2740,8 +2837,10 @@ def ready_flow(flow_id: str, project: str | None, instead: dict[str, str]) -> di
 
 
 def offered_flows() -> list[dict[str, Any]]:
-    live = {agent["name"] for agent in presets()}
-    return flows.offered(live, set(team_agents()) - live)
+    live, book = {agent["name"] for agent in presets()}, flows_book()
+    found = flow_book.all_flows(book)
+    more = [{"version": flow["version"], "example": flow["id"] not in book, "undo": flow_book.can_undo(book, flow["id"])} for flow in found]
+    return [{**one, **extra} for one, extra in zip(flows.offered(found, live, set(team_agents()) - live), more)]
 
 
 # --- what the user can do with one agent of a request --------------------------
@@ -3248,6 +3347,10 @@ def run_chat_command(chat_id: str, parsed: dict[str, str]) -> str:
             return team.read_memory(*where) or f"{whose} is empty."
         team.write_memory(text, *where)
         result = f"{whose} is saved."
+    elif kind == "flows":
+        return flow_help(parsed["target"])
+    elif kind == "saveflow":
+        return write_flow(chat_id, parsed["text"])
     elif kind == "create":
         master = next((agent for agent in chat_members(chat_id).values() if is_orchestrator(agent)), None)
         runtime = (parsed.get("runtime") or default_provider(master)).lower()
@@ -3343,20 +3446,25 @@ def send_chat(
     again: bool = False,
     flow: str = "",
     instead: dict[str, str] | None = None,
+    make: str = "",
 ) -> dict[str, Any]:
     """Send to a chat, or start a new one when chat_id is None.
 
-    With flow, the message starts that flow. instead names other agents for those that are no longer on the team.
+    With flow, the message starts that flow, and can be empty if the flow asks for nothing. instead names other agents for those that are no longer on the team.
+    With make, it says what a flow should do: "new", or the id of the one to change.
 
     files are the paths the user tagged, parts of files, or attached files, see tags.check. With again, the message goes on with the last request, and so do its tags.
     """
     message = blank(message.strip())
-    if not message:
+    known = flow_book.find(flows_book(), flow or make) if flow or make else None
+    if (flow or (make and make != "new")) and not known:
+        raise AgentError("This flow no longer exists.")
+    if not message and (not flow or known.get("ask")):
         raise AgentError("message is empty")
     with CHAT_LOCK:
         loop = chat_loop(chat_id) if chat_id else None
-        if loop and flow:
-            raise AgentError("The team is still at work here. Start the flow when it is done, or in a new chat.")
+        if loop and (flow or make):
+            raise AgentError(f"The team is still at work here. {'Start' if flow else 'Change'} the flow when it is done, or in a new chat.")
         folders = chat_folders(chats.get_chat(chat_id)) if chat_id else []
         tagged = check_tags(folders, files) if chat_id else []
         if again and not loop:
@@ -3386,7 +3494,7 @@ def send_chat(
             plan = ready_flow(flow, folder, instead or {}) if flow else None
             chosen = set_chat_models(None, models or {})
             tagged = check_tags(chat_folders({"project": folder, "group": group}), files)
-            chat = chats.create_chat(message, folder, group)
+            chat = chats.create_chat(message or known["name"], folder, group)
             if chosen:
                 chats.update_chat(chat["id"], models=chosen)
         master = next((item["name"] for item in chat_members(chat["id"]).values() if is_orchestrator(item)), None)
@@ -3402,8 +3510,8 @@ def send_chat(
                     erase_chat(chat)  # The message stays in the box, so this chat would be an empty one.
                 raise
             # The last request goes on where it was, also in a flow: after a stop, or with an answer to the master.
-            before = open_flow(chat["id"]) if not flow and (again or chat.get("last_kind") == "ask") else None
-            event = chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged), **({"again": True} if again or before else {}), **({"flow": plan["name"]} if plan else {}))
+            before = open_flow(chat["id"]) if not flow and not make and (again or chat.get("last_kind") == "ask") else None
+            event = chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged), **({"again": True} if again or before else {}), **({"flow": plan["name"]} if plan else {}), **({"makes": known["name"] if known else ""} if make else {}))
             if plan or before:
                 full, files = message + tags.text(tagged), tags.merge(earlier, tagged)
                 loop_id = start_loop(master, full, new_run(), files, before or flows.begin(plan, event["n"], full))
@@ -3415,9 +3523,10 @@ def send_chat(
                 else:
                     go_step(loop_id, before.get("held") or {"go": "again"} if before else {"go": "begin"})
                 return chats.get_chat(chat["id"])
-        halted = open_flow(chat["id"])
+        halted = None if make else open_flow(chat["id"])
+        added = make_text(make) if make else flows.paused_text(halted) if halted else ""
         try:
-            send_message(master, message + tags.text(tagged) + (f"\n\n{flows.paused_text(halted)}" if halted else ""), source="master", files=tags.merge(earlier, tagged))
+            send_message(master, message + tags.text(tagged) + (f"\n\n{added}" if added else ""), source="master", files=tags.merge(earlier, tagged))
         except AgentError as exc:
             chats.append_event(chat["id"], "stopped", "controller", str(exc), outcome="failed")
         return chats.get_chat(chat["id"])

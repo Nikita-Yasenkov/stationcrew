@@ -2,16 +2,23 @@
 
 This module only decides. It starts no agents and saves nothing: agents.py does that, with the same jobs as for any
 other request, so that stopping, questions, restarts and signed-out providers work the same way in a flow.
+How flows are written, checked and kept is in flow_book.py.
 
-A flow is {id, name, steps}. A step is one of
-- {id, name, agent, does}, with wait: it needs the user's OK before the flow goes on, list: its result is a list of
-  such things, back: the earlier step it can send work back to, and browser: False to keep the browser from it.
-- {id, each, steps, rounds}: its steps are repeated for each thing of the list. After so many rounds back, the user decides.
+A flow is {id, name, steps}, with project: it works on a project's files. A step is one of
+- {id, name, agent, does}, with wait: it needs the user's OK before the flow goes on, when: it is only done if an earlier
+  step chose one of these, browser: False to keep the browser from it, and at most one of
+  list: its result is a list of such things,
+  back: the earlier step it can send work back to, with rounds: after so many times the user decides, 0 for never,
+  choices: it decides between these.
+- {id, each, steps}: its steps are repeated for each thing of the last list of that kind. It can have when too.
 The last step belongs to the master, which sums up.
 
 A run is a copy of the flow with where it is: at (a step's id, or nothing once it has ended), item (which thing of the
-list), items, by (who works on this item), goal, n (the number of the user's message), left (steps that were left out),
-done (it reached its end) and results, each with the file it is in. A flow that is changed meanwhile doesn't change its runs.
+list), lists (the things for each repeated part), by (who does which step), goal, n (the number of the event it began
+with), done (it reached its end) and results, each with the file it is in. What belongs to one thing of a list is kept
+there, and otherwise in the run: rounds (how often work went back to a step), choices, left (steps that were left out),
+accepted (steps whose findings the user accepted), before (the project's files when a step began that others check) and
+files (what each step changed, for a project without git). A flow that is changed meanwhile doesn't change its runs.
 """
 
 from __future__ import annotations
@@ -30,11 +37,12 @@ PASTED = 6000  # characters of an earlier result that are given to the next agen
 GIT_SECONDS = 30
 VERDICT_RE = re.compile(r"(?im)^[\s*_`>#-]*STATUS[*_`]*[ \t]*:[*_`]*[ \t]*[*_`]*(passed|fix[_ ]requested|blocked)\b")
 ITEM_RE = re.compile(r"(?m)^[\s*_`>-]*ITEM[*_`]*:[*_`]*[ \t]*(.+?)[ \t]*$")
+CHOICE_RE = re.compile(r"(?m)^[\s*_`>#-]*CHOICE[*_`]*[ \t]*:[*_`]*[ \t]*(.+?)[ \t]*$")
 STEER_RE = re.compile(r"(?m)^[\s*_`#>]*FLOW[*_`]*:?[*_`]*[ \t]*((?i:go on|again|skip item|skip|stop))\b[*_`]*[ \t]*[:.,-]?[ \t]*(.*)$")
 
-GO_ON, TRY_AGAIN, ACCEPT, PASSED, SEND_BACK, AS_ONE = "Go on", "Try again", "Accept it as it is", "It passed", "Send it back", "Make it one ticket"
+GO_ON, TRY_AGAIN, ACCEPT, PASSED, SEND_BACK, AS_ONE, NONE = "Go on", "Try again", "Accept it as it is", "It passed", "Send it back", "Treat it all as one", "There are none"
 
-# Agents the ready-made flow needs that the default team doesn't have.
+# Agents the example needs that the default team doesn't have.
 AGENTS = {
     "refiner": {
         "role": "prompt refiner",
@@ -54,12 +62,15 @@ AGENTS = {
     },
 }
 
+# An example to start from. The user can change, copy or delete it like any other flow.
 READY = [
     {
         "id": "build",
         "name": "Build a feature",
         "about": "From a rough idea to tested code, ticket by ticket",
+        "ask": "Describe your idea. It can be rough",
         "project": True,
+        "agents": AGENTS,
         "steps": [
             {
                 "id": "refine", "name": "Refine", "agent": "refiner", "wait": True, "browser": False,
@@ -75,25 +86,17 @@ READY = [
                 "does": "Split the spec into small tickets, in the order they are built. Each can be coded, reviewed and tested on its own, and leaves the project working. Write each one down with its goal, scope, files, acceptance criteria and tests.",
             },
             {
-                "id": "build", "each": "ticket", "rounds": 3,
+                "id": "each-ticket", "each": "ticket",
                 "steps": [
                     {"id": "code", "name": "Code", "agent": "implementer", "does": "Build this ticket, and nothing of the others. Run its tests."},
-                    {"id": "review", "name": "Review", "agent": "reviewer", "back": "code", "browser": False, "does": "Review what was changed for this ticket."},
-                    {"id": "test", "name": "Test", "agent": "tester", "back": "code", "does": "Test this ticket the way a user would, against its acceptance criteria, and check that what it touches still works."},
+                    {"id": "review", "name": "Review", "agent": "reviewer", "back": "code", "rounds": 3, "browser": False, "does": "Review what was changed for this ticket."},
+                    {"id": "test", "name": "Test", "agent": "tester", "back": "code", "rounds": 3, "does": "Test this ticket the way a user would, against its acceptance criteria, and check that what it touches still works."},
                 ],
             },
             {"id": "sum", "name": "Sum up", "agent": MASTER, "does": "Tell the user what was built and what is left."},
         ],
     }
 ]
-
-
-def all_flows() -> list[dict[str, Any]]:
-    return copy.deepcopy(READY)
-
-
-def find(flow_id: str) -> dict[str, Any] | None:
-    return next((flow for flow in all_flows() if flow["id"] == flow_id), None)
 
 
 def flat(flow: dict[str, Any]) -> list[dict[str, Any]]:
@@ -116,8 +119,29 @@ def part_of(run: dict[str, Any], step: dict[str, Any]) -> dict[str, Any] | None:
     return next((item for item in run["steps"] if item["id"] == step.get("part")), None)
 
 
+def parts_for(flow: dict[str, Any], step_id: str) -> list[str]:
+    """The repeated parts that go through this step's list: those after it, up to the next list of the same kind."""
+    last: dict[str, str] = {}
+    out = []
+    for step in flow["steps"]:
+        if step.get("list"):
+            last[step["list"]] = step["id"]
+        elif step.get("each") and last.get(step["each"]) == step_id:
+            out.append(step["id"])
+    return out
+
+
 def begin(flow: dict[str, Any], n: int, goal: str) -> dict[str, Any]:
-    return {**copy.deepcopy(flow), "at": flat(flow)[0]["id"], "item": 0, "items": [], "by": {}, "n": n, "goal": goal, "results": [], "left": [], "again": 0, "remark": "", "returned": "", "held": None}
+    kept = {key: copy.deepcopy(flow[key]) for key in ("id", "name", "project", "steps") if key in flow}
+    return {
+        **kept, "at": flat(flow)[0]["id"], "item": 0, "lists": {}, "by": {}, "n": n, "goal": goal, "results": [], "again": 0, "remark": "", "returned": "", "held": None,
+        **blank_notes(),
+    }
+
+
+def blank_notes() -> dict[str, Any]:
+    """What is kept for each thing of a list, and once for everything outside of lists."""
+    return {"rounds": {}, "choices": {}, "left": [], "accepted": [], "before": {}, "files": {}}
 
 
 def running(loop: dict[str, Any] | None) -> bool:
@@ -127,20 +151,33 @@ def running(loop: dict[str, Any] | None) -> bool:
 
 
 def this_item(run: dict[str, Any]) -> dict[str, Any] | None:
-    return run["items"][run["item"]] if step_of(run).get("part") and run["items"] else None
+    items = run["lists"].get(step_of(run).get("part") or "")
+    return items[run["item"]] if items else None
+
+
+def notes(run: dict[str, Any]) -> dict[str, Any]:
+    """Where what happens at this step is kept: in its thing of the list, or in the run."""
+    return this_item(run) or run
+
+
+def new_item(title: str, about: str) -> dict[str, Any]:
+    return {"title": title[:200], "about": about, "state": "open", **blank_notes()}
 
 
 # --- what a result means -------------------------------------------------------
 
 
-def items_in(text: str) -> list[dict[str, Any]]:
-    out = []
-    for line in ITEM_RE.findall(text or ""):
+def items_in(text: str) -> list[dict[str, Any]] | None:
+    """The list in a result. It can be empty, if the agent says so. Nothing if there is no list."""
+    out, found = [], ITEM_RE.findall(text or "")
+    for line in found:
         title, _, about = line.partition(" | ")
         title = title.strip(" *_`<>")
         if title and title.lower() not in {"title", "short title", "a short title"}:
-            out.append({"title": title[:200], "about": about.strip(" *_`"), "state": "open", "rounds": 0})
-    return out
+            out.append(new_item(title, about.strip(" *_`")))
+    if len(out) == 1 and out[0]["title"].lower().rstrip(".") in {"none", "nothing"}:
+        return []
+    return out or None
 
 
 def verdict(text: str) -> str:
@@ -148,63 +185,76 @@ def verdict(text: str) -> str:
     return found[-1].lower().replace(" ", "_") if found else ""
 
 
+def choice_in(text: str, choices: list[str]) -> str:
+    found = CHOICE_RE.findall(text or "")
+    said = found[-1].strip(" *_`<>\".").casefold() if found else ""
+    return next((choice for choice in choices if choice.casefold() == said), "")
+
+
 def judge(run: dict[str, Any], result: str) -> dict[str, Any]:
     """What follows from an agent's result: {go: next, back, again or ask}. An unclear one never counts as passed."""
-    step = step_of(run)
-    thing = step.get("list") or (part_of(run, step) or {}).get("each") or ""
-    skip = [f"Skip this {thing}"] if step.get("part") else []
-    if step.get("list"):
+    step, name = step_of(run), step_of(run)["name"]
+    skip = [f"Skip this {part_of(run, step)['each']}"] if step.get("part") else []
+    gives: dict[str, Any] = {}
+    if thing := step.get("list"):
         items = items_in(result)
-        if not items:
+        if items is None:
             if not run["again"]:
                 return {"go": "again", "why": f"Your reply had no list. {list_rule(thing)} Reply with the list only."}
-            return {"go": "ask", "kind": "list", "question": f"\"{step['name']}\" gave no list of {thing}s, also when asked again. What now?", "options": [TRY_AGAIN, AS_ONE]}
-        if step.get("wait"):
-            return {"go": "ask", "kind": "ok", "question": ok_question(step), "options": [GO_ON], "items": items}
-        return {"go": "next", "items": items}
+            return {"go": "ask", "kind": "list", "question": f"\"{name}\" gave no list of {many(thing)}, also when asked again. What now?", "options": [TRY_AGAIN, AS_ONE, NONE]}
+        gives = {"items": items}
+    if choices := step.get("choices"):
+        choice = choice_in(result, choices)
+        if not choice:
+            if not run["again"]:
+                return {"go": "again", "why": f"Your reply doesn't say what you chose. {choice_rule(choices)} Reply with your report and that line."}
+            return {"go": "ask", "kind": "choice", "question": f"\"{name}\" doesn't say what it chose, also when asked again. What is it?", "options": [*choices, *skip]}
+        gives = {"choice": choice}
     if step.get("back"):
-        status, back = verdict(result), step_of(run, step["back"])["name"]
+        status, target = verdict(result), step_of(run, step["back"])
         if status == "fix_requested":
-            item, most = this_item(run) or {}, (part_of(run, step) or {}).get("rounds") or 0
-            if most and item.get("rounds", 0) >= most + item.get("more", 0):
-                return {"go": "ask", "kind": "rounds", "question": f"\"{step['name']}\" sent this back again, after {item['rounds']} rounds. What now?", "options": [TRY_AGAIN, ACCEPT, *skip]}
+            most, did = step.get("rounds") or 0, notes(run)["rounds"].get(target["id"], 0)
+            if most and did >= most:
+                return {"go": "ask", "kind": "rounds", "question": f"\"{name}\" sent this back again, after {did} {'round' if did == 1 else 'rounds'}. What now?", "options": [TRY_AGAIN, ACCEPT, *skip]}
             return {"go": "back"}
         if status == "blocked":
-            return {"go": "ask", "kind": "blocked", "question": f"\"{step['name']}\" can't go on. What now?", "options": [TRY_AGAIN, ACCEPT, *skip]}
+            return {"go": "ask", "kind": "blocked", "question": f"\"{name}\" can't go on. What now?", "options": [TRY_AGAIN, ACCEPT, *skip]}
         if not status:
             if not run["again"]:
-                return {"go": "again", "why": f"Your reply doesn't say whether it passed. {verdict_rule(back)} Reply with your report and that line."}
-            return {"go": "ask", "kind": "unclear", "question": f"\"{step['name']}\" doesn't say whether it passed, also when asked again. What do you think?", "options": [PASSED, SEND_BACK, *skip]}
+                return {"go": "again", "why": f"Your reply doesn't say whether it passed. {verdict_rule(target['name'])} Reply with your report and that line."}
+            return {"go": "ask", "kind": "unclear", "question": f"\"{name}\" doesn't say whether it passed, also when asked again. What do you think?", "options": [PASSED, SEND_BACK, *skip]}
     if step.get("wait"):
-        return {"go": "ask", "kind": "ok", "question": ok_question(step), "options": [GO_ON]}
-    return {"go": "next"}
-
-
-def ok_question(step: dict[str, Any]) -> str:
-    return f"The step \"{step['name']}\" is done. Go on with this, or write what to change?"
+        chose = f" It chose \"{gives['choice']}\"." if gives.get("choice") else ""
+        others = [choice for choice in step.get("choices") or [] if choice != gives["choice"]]
+        return {"go": "ask", "kind": "ok", "question": f"The step \"{name}\" is done.{chose} Go on with this, or write what to change?", "options": [GO_ON, *others], "gives": gives}
+    return {"go": "next", **gives}
 
 
 def as_planned(job: dict[str, Any]) -> dict[str, Any] | None:
     """What "go on" means for a step that waits for the user's decision. Nothing for one that isn't finished."""
     if job.get("made"):
         return job["made"]
-    return {"ok": {"go": "next", **({"items": job["items"]} if job.get("items") else {})}, "rounds": {"go": "back", "more": True}}.get(job.get("decide") or "")
+    return {"ok": {"go": "next", **(job.get("gives") or {})}, "rounds": {"go": "back", "more": True}}.get(job.get("decide") or "")
 
 
 def decided(run: dict[str, Any], job: dict[str, Any], text: str) -> dict[str, Any]:
     """What the user's answer to a question of the flow means. Anything that is not one of the options is a remark."""
-    kind = job["decide"]
-    chosen = next((option for option in job["options"] if option.casefold() == text.strip().rstrip(".!").casefold()), "")
-    if kind == "ok" and text.strip().rstrip(".!").casefold() in {"ok", "okay", "yes", "go", "go on", "looks good"}:
+    kind, said = job["decide"], text.strip().rstrip(".!").casefold()
+    chosen = next((option for option in job["options"] if option.casefold() == said), "")
+    if kind == "ok" and not chosen and said in {"ok", "okay", "yes", "go", "go on", "looks good"}:
         chosen = GO_ON
+    if chosen and chosen in (step_of(run).get("choices") or []):
+        return {"go": "next", "choice": chosen}
     if chosen.startswith("Skip this"):
         return {"go": "skip item"}
     if chosen in {GO_ON, PASSED}:
-        return {"go": "next", **({"items": job["items"]} if job.get("items") else {})}
+        return {"go": "next", **(job.get("gives") or {})}
     if chosen == ACCEPT:
         return {"go": "next", "accepted": True}
     if chosen == AS_ONE:
-        return {"go": "next", "items": [{"title": "All of it", "about": "Everything in the spec", "state": "open", "rounds": 0}]}
+        return {"go": "next", "items": [new_item("All of it", "Everything in the results so far")]}
+    if chosen == NONE:
+        return {"go": "next", "items": []}
     if chosen == SEND_BACK:
         return {"go": "back"}
     if kind == "rounds":
@@ -218,8 +268,7 @@ def decided(run: dict[str, Any], job: dict[str, Any], text: str) -> dict[str, An
 def move(run: dict[str, Any], made: dict[str, Any]) -> dict[str, Any]:
     """The run after a step, for what judge or decided said about it. The caller saves it together with the next job."""
     run = {**copy.deepcopy(run), "held": None}
-    step, item, go = step_of(run), this_item(run), made["go"]
-    order = flat(run)
+    step, kept, go = step_of(run), notes(run), made["go"]
     if go == "begin":
         return run
     if go == "again" and made.get("why"):
@@ -227,49 +276,132 @@ def move(run: dict[str, Any], made: dict[str, Any]) -> dict[str, Any]:
         return run
     # What the user adds is meant for the next one to work.
     run["remark"] = made.get("remark") or ""
+    run["again"] = 0
     if go == "again":
-        run["again"] = 0
         return run
-    run["again"], run["returned"] = 0, ""
+    run["returned"] = ""
     if go == "back":
-        if item:
-            item["rounds"] += 1
-            item["left"] = []  # it all happens again
-            if made.get("more"):
-                item["more"] = item.get("more", 0) + (part_of(run, step) or {}).get("rounds", 0)
-        run.update(at=step["back"], returned=step["id"])
+        go_back(run, step, kept, bool(made.get("more")))
         return run
-    if "items" in made:
-        run["items"], run["item"] = made["items"], 0
-    elif step.get("list") and go == "skip":
-        run["items"], run["item"] = [], 0
-    if item and made.get("accepted"):
-        item["accepted"] = True
+    if step.get("list"):
+        for part in parts_for(run, step["id"]):
+            run["lists"][part] = copy.deepcopy(made.get("items") or [])
+    if step.get("choices"):
+        # Without a choice, none of the steps that depend on it is done.
+        kept["choices"][step["id"]] = made.get("choice") or ""
+    if made.get("accepted"):
+        kept["accepted"].append(step["name"])
     if go == "skip":
-        (item or run).setdefault("left", []).append(step["name"])
-    inner = [one for one in order if one.get("part") == step.get("part")] if step.get("part") else []
-    # Without its first step there is nothing to review or test.
-    if go == "skip" and inner and step["id"] == inner[0]["id"]:
-        go = "skip item"
-    if inner and (go == "skip item" or step["id"] == inner[-1]["id"]):
-        item["state"] = "skipped" if go == "skip item" else "done"
-        run["by"] = {}
-        if run["item"] + 1 < len(run["items"]):
-            run["item"] += 1
-            run["at"] = inner[0]["id"]
-            return run
-        after = order[order.index(inner[-1]) + 1 :]
-    else:
-        after = order[order.index(step) + 1 :]
-    # A repeated part without anything to repeat is left out.
-    run["at"] = next((one["id"] for one in after if run["items"] or not one.get("part")), "")
-    if run["at"] and step_of(run).get("part") and not inner:
-        run["item"] = 0
+        kept["left"].append(step["name"])
+    # Without the step that others check, there is nothing to check.
+    over = go == "skip item" or (go == "skip" and any(one.get("back") == step["id"] for one in flat(run) if step.get("part") and one.get("part") == step["part"]))
+    go_on(run, step, over)
     return run
 
 
+def go_back(run: dict[str, Any], step: dict[str, Any], kept: dict[str, Any], more: bool) -> None:
+    order = flat(run)
+    target = step["back"]
+    begin = next(n for n, one in enumerate(order) if one["id"] == target)
+    # From there on, everything happens again.
+    again = {one["id"]: one["name"] for one in order[begin:]}
+    kept["rounds"] = {key: n for key, n in kept["rounds"].items() if key not in again or key == target}
+    kept["rounds"][target] = 1 if more else kept["rounds"].get(target, 0) + 1
+    kept["choices"] = {key: choice for key, choice in kept["choices"].items() if key not in again}
+    for key in ("left", "accepted"):
+        kept[key] = [name for name in kept[key] if name not in again.values()]
+    # Those who check it see everything that was changed since it began for the first time.
+    kept["before"] = {key: trees for key, trees in kept["before"].items() if key not in again or key == target}
+    # So do the repeated parts from there on, and a list that is made again isn't known yet.
+    for part in run["steps"]:
+        if part.get("each") and part["steps"][0]["id"] in again and not step.get("part"):
+            given = next((one["id"] for one in run["steps"] if one.get("list") and part["id"] in parts_for(run, one["id"])), "")
+            run["lists"][part["id"]] = [] if given in again else [new_item(item["title"], item["about"]) for item in run["lists"].get(part["id"]) or []]
+    # The step itself can be one that wasn't needed. Then it goes to what was done instead of it.
+    find(run, begin, step.get("part") or "")
+    run["returned"] = step["id"]
+
+
+def go_on(run: dict[str, Any], step: dict[str, Any], over: bool) -> None:
+    """To the next step that is needed. over: the rest of this thing of the list is left out."""
+    order, part = flat(run), step.get("part") or ""
+    if over:
+        run["lists"][part][run["item"]]["state"] = "skipped"
+        find(run, max(n for n, one in enumerate(order) if one.get("part") == part) + 1, part)
+    else:
+        find(run, next(n for n, one in enumerate(order) if one["id"] == step["id"]) + 1, part)
+
+
+def find(run: dict[str, Any], at: int, part: str) -> None:
+    """Set the run to the first step from there on that is needed. part: the repeated part it is in."""
+    order = flat(run)
+    while at < len(order):
+        one = order[at]
+        if part and one.get("part") != part:
+            # That was all for this thing. The next one starts without the memory of it.
+            if next_item(run, part):
+                at = next(n for n, other in enumerate(order) if other.get("part") == part)
+                continue
+            part = ""
+        if one.get("part") and not part:
+            if not enter(run, one["part"]):
+                at = max(n for n, other in enumerate(order) if other.get("part") == one["part"]) + 1
+                continue
+            part = one["part"]
+        if needed(run, one, part):
+            run["at"] = one["id"]
+            return
+        at += 1
+    run["at"] = ""
+
+
+def enter(run: dict[str, Any], part: str) -> bool:
+    """Begin a repeated part. False if there is nothing to repeat it for."""
+    items = run["lists"].get(part) or []
+    if not items or not needed(run, next(step for step in run["steps"] if step["id"] == part), ""):
+        run["lists"][part] = [{**item, "state": "skipped"} for item in items]
+        return False
+    # Something before it can have been done again, and then all of this is too.
+    run["lists"][part] = [new_item(item["title"], item["about"]) for item in items]
+    run["item"] = 0
+    forget_agents(run, part)
+    return True
+
+
+def next_item(run: dict[str, Any], part: str) -> bool:
+    items = run["lists"][part]
+    if items[run["item"]]["state"] == "open":
+        items[run["item"]]["state"] = "done"
+    forget_agents(run, part)
+    if run["item"] + 1 >= len(items):
+        return False
+    run["item"] += 1
+    return True
+
+
+def forget_agents(run: dict[str, Any], part: str) -> None:
+    inner = {step["id"] for step in flat(run) if step.get("part") == part}
+    run["by"] = {step: name for step, name in run["by"].items() if step not in inner}
+
+
+def decider(flow: dict[str, Any], step: dict[str, Any]) -> dict[str, Any] | None:
+    """The step whose choice this one depends on: the last before it that can choose this."""
+    order = flat(flow)
+    end = next(n for n, one in enumerate(order) if one["id"] == step["id"] or one.get("part") == step["id"])
+    before = [one for one in order[:end] if not one.get("part") or one["part"] == step.get("part")]
+    return next((one for one in reversed(before) if set(step["when"]) <= set(one.get("choices") or [])), None)
+
+
+def needed(run: dict[str, Any], step: dict[str, Any], part: str) -> bool:
+    if not step.get("when"):
+        return True
+    one = decider(run, step)
+    kept = run["lists"][part][run["item"]] if one and one.get("part") else run
+    return bool(one) and kept["choices"].get(one["id"]) in step["when"]
+
+
 def fresh(run: dict[str, Any]) -> bool:
-    """Whether the step begins without the memory of earlier ones. Within a ticket, its agents remember it."""
+    """Whether the step begins without the memory of earlier ones. For one thing of a list, its agents remember it."""
     step = step_of(run)
     return bool(step.get("part")) and step["id"] not in run["by"]
 
@@ -277,8 +409,22 @@ def fresh(run: dict[str, Any]) -> bool:
 # --- what the agents are told -----------------------------------------------------
 
 
+def many(thing: str) -> str:
+    """More than one of them, for lists the user made up, such as email, box or city."""
+    if re.search(r"[^aeiou]y$", thing):
+        return thing[:-1] + "ies"
+    return thing + ("es" if re.search(r"(s|x|z|ch|sh)$", thing) else "s")
+
+
 def list_rule(thing: str) -> str:
-    return f"End your reply with one line for each {thing}, in order, written as ITEM: a short title | the file it is written in, or one sentence about it."
+    return (
+        f"End your reply with one line for each {thing}, in order, written as ITEM: a short title | the file it is written in, or one sentence about it. "
+        f"If there are no {many(thing)}, end it with ITEM: none."
+    )
+
+
+def choice_rule(choices: list[str]) -> str:
+    return f"End your reply with a line of its own: CHOICE: and exactly one of these: {', '.join(choices)}."
 
 
 def verdict_rule(back: str) -> str:
@@ -292,36 +438,74 @@ def text_of(folder: str, one: dict[str, Any]) -> str:
         return ""
 
 
-def cut(text: str, folder: str = "") -> str:
+def cut(text: str, folder: str = "", most: int = PASTED) -> str:
     text = (text or "").strip()
-    return text if len(text) <= PASTED else f"{text[:PASTED].rstrip()}\n[… the rest is in the file{f' in {folder}' if folder else ''}]"
+    return text if len(text) <= most else f"{text[:most].rstrip()}\n[… the rest is in the file{f' in {folder}' if folder else ''}]"
+
+
+def count(run: dict[str, Any]) -> str:
+    """Such as "ticket 2 of 3" for a step that is repeated."""
+    step = step_of(run)
+    return f"{part_of(run, step)['each']} {run['item'] + 1} of {len(run['lists'][step['part']])}"
 
 
 def label(run: dict[str, Any]) -> str:
     """What the chat shows as the task."""
-    step, item = step_of(run), this_item(run)
-    if not item:
-        return step["name"]
-    return f"{step['name']}, {part_of(run, step)['each']} {run['item'] + 1} of {len(run['items'])}: {item['title']}"
+    item = this_item(run)
+    return step_of(run)["name"] + (f", {count(run)}: {item['title']}" if item else "")
+
+
+def wish(run: dict[str, Any]) -> str:
+    return f"What the user asked for, in their own words:\n{run['goal']}" if run["goal"] else "The user started this flow without adding anything."
+
+
+def since_list(run: dict[str, Any], part: str) -> tuple[list[str], int]:
+    """The parts that are repeated for the same list as this one, and the number of the first result after that list was made."""
+    giver = next(step["id"] for step in run["steps"] if step.get("list") and part in parts_for(run, step["id"]))
+    return parts_for(run, giver), max((n + 1 for n, one in enumerate(run["results"]) if one["step"] == giver), default=0)
+
+
+def results_here(run: dict[str, Any]) -> list[dict[str, Any]]:
+    """The results that matter at this step: all from outside of lists, and those about the same thing of the list."""
+    part = step_of(run).get("part") or ""
+    same, first = since_list(run, part) if part else ([], 0)
+    return [one for n, one in enumerate(run["results"]) if not one["item"] or (one["item"] == run["item"] + 1 and n >= first and step_of(run, one["step"])["part"] in same)]
+
+
+def came_out(run: dict[str, Any], part: dict[str, Any], folder: str, most: int = 0) -> str:
+    """How it ended for each thing of a list, with most characters of the last result for each."""
+    items, first = run["lists"].get(part["id"]) or [], since_list(run, part["id"])[1]
+    lines = []
+    for n, item in enumerate(items, 1):
+        last = next((one for one in reversed(run["results"][first:]) if one["item"] == n and step_of(run, one["step"]).get("part") == part["id"]), None)
+        lines.append(f"{n}. {item['title']}: {how_it_ended(run, item)}")
+        if last and most:
+            lines.append(f"{cut(text_of(folder, last), folder, most)}\n(from {last['file']})\n")
+    return "\n".join(lines).strip() or f"There were no {many(part['each'])}."
 
 
 def task(run: dict[str, Any], folder: str, changes: str = "") -> str:
     """The full message for the step's agent."""
-    step, item = step_of(run), this_item(run)
+    step, item, here = step_of(run), this_item(run), results_here(run)
     parts = [
         f"You do the step \"{step['name']}\" of the flow \"{run['name']}\". stationcrew gives your result to whoever comes next, so do only this step and don't plan the others.",
         f"Your step:\n{step['does']}",
-        f"What the user asked for, in their own words:\n{run['goal']}",
+        wish(run),
     ]
-    here = [one for one in run["results"] if not one["item"] or (item and one["item"] == run["item"] + 1)]
-    last = here[-1] if here else None
+    sent = run.get("returned") and next((one for one in reversed(here) if one["step"] == run["returned"]), None)
+    last = next((one for one in reversed(here) if one["step"] != step["id"]), None)
     # What the user said OK to, in its last version.
     for one in {one["step"]: one for one in here if step_of(run, one["step"]).get("wait") and one["step"] != step["id"]}.values():
-        if one is not last:
+        if one is not last and one is not sent:
             parts.append(f"{step_of(run, one['step'])['name']}, which the user said OK to:\n{cut(text_of(folder, one), folder)}")
+    # What was done for a list since the last result from outside of it.
+    after = run["results"][run["results"].index(last) + 1 :] if last else run["results"]
+    for part in [] if item else run["steps"][: next(n for n, one in enumerate(run["steps"]) if one["id"] == step["id"])]:
+        if part.get("each") and (run["lists"].get(part["id"]) == [] or any(step_of(run, one["step"]).get("part") == part["id"] for one in after)):
+            each = max(400, 2 * PASTED // max(1, len(run["lists"][part["id"]])))
+            parts.append(f"What came out for each {part['each']}:\n{came_out(run, part, folder, each)}")
     if item:
-        parts.append(f"The {part_of(run, step)['each']}, number {run['item'] + 1} of {len(run['items'])}:\n{item['title']}\n{item['about']}".strip())
-    sent = run.get("returned") and next((one for one in reversed(here) if one["step"] == run["returned"]), None)
+        parts.append(f"The {part_of(run, step)['each']}, number {run['item'] + 1} of {len(run['lists'][step['part']])}:\n{item['title']}\n{item['about']}".strip())
     if sent:
         parts.append(f"{step_of(run, run['returned'])['name']} sent it back to you. Fix what it found, and say what you changed:\n{cut(text_of(folder, sent), folder)}")
     elif last:
@@ -335,6 +519,8 @@ def task(run: dict[str, Any], folder: str, changes: str = "") -> str:
         parts.append(f"The user adds this, and it counts more than anything above:\n{run['remark']}")
     if step.get("list"):
         parts.append(list_rule(step["list"]))
+    if step.get("choices"):
+        parts.append(choice_rule(step["choices"]))
     if step.get("back"):
         parts.append(verdict_rule(step_of(run, step["back"])["name"]))
     return "\n\n".join(parts)
@@ -349,35 +535,40 @@ def once_more(run: dict[str, Any], why: str, whole: str) -> str:
     return f"Do your step again, and check what is already done.\n\n{whole}"
 
 
-def how_it_ended(item: dict[str, Any]) -> str:
-    if item["state"] != "done":
-        return "left out" if item["state"] == "skipped" else "not done"
-    return "done" + (f", without {' and '.join(item['left'])}" if item.get("left") else "") + (", but the user accepted it with open findings" if item.get("accepted") else "")
+def how_it_ended(run: dict[str, Any], kept: dict[str, Any]) -> str:
+    """In words, for one thing of a list."""
+    if kept["state"] != "done":
+        return "left out" if kept["state"] == "skipped" else "not done"
+    return "done" + "".join(f", {text}" for text in remarks(run, kept))
+
+
+def remarks(run: dict[str, Any], kept: dict[str, Any]) -> list[str]:
+    """What the user should be told about it: what was decided, left out, or accepted although it wasn't right."""
+    chose = [f"{step_of(run, step)['name']} chose \"{choice}\"" for step, choice in kept["choices"].items() if choice]
+    left = [f"without {' and '.join(kept['left'])}"] if kept["left"] else []
+    return [*chose, *left, *([f"but the user accepted it with open findings from {' and '.join(dict.fromkeys(kept['accepted']))}"] if kept["accepted"] else [])]
 
 
 def summary(run: dict[str, Any], folder: str) -> str:
     """The master's last step."""
-    lines = [
-        f"The flow \"{run['name']}\" has reached its last step, and that is yours: {step_of(run)['does']}",
-        f"What the user asked for:\n{run['goal']}",
-    ]
-    if run["items"]:
-        thing = next(step["each"] for step in run["steps"] if step.get("each"))
-        lines.append(f"The {thing}s:\n" + "\n".join(f"{n}. {one['title']}: {how_it_ended(one)}" for n, one in enumerate(run["items"], 1)))
-    if run["left"]:
-        lines.append(f"Left out: {', '.join(run['left'])}.")
+    lines = [f"The flow \"{run['name']}\" has reached its last step, and that is yours: {step_of(run)['does']}", wish(run)]
+    for part in run["steps"]:
+        if part.get("each"):
+            lines.append(f"The {many(part['each'])}:\n{came_out(run, part, folder)}")
+    if told := remarks(run, run):
+        lines.append(f"Outside of lists: {', '.join(told)}." if run["lists"] else f"On the way: {', '.join(told)}.")
     if run["results"]:
         lines.append(f"All results are files in {folder}: {', '.join(one['file'] for one in run['results'])}. Read what you need, above all what was found last for each.")
         lines.append(f"The last result:\n{cut(text_of(folder, run['results'][-1]), folder)}")
     if run["remark"]:
         lines.append(f"The user adds:\n{run['remark']}")
-    lines.append("Reply DONE: and what the user should know: what works now, what is left or was left out, and how to try it. Don't start new work.")
+    lines.append("Reply DONE: and what the user should know: what came out, what is left or was left out, and how to use or try it. Don't start new work.")
     return "\n\n".join(lines)
 
 
 def place(run: dict[str, Any]) -> str:
     item = this_item(run)
-    return f"\"{step_of(run)['name']}\"" + (f" of {part_of(run, step_of(run))['each']} {run['item'] + 1} of {len(run['items'])}, {item['title']}" if item else "")
+    return f"\"{step_of(run)['name']}\"" + (f" of {count(run)}, {item['title']}" if item else "")
 
 
 def coming(run: dict[str, Any]) -> dict[str, Any] | None:
@@ -472,49 +663,94 @@ def snapshot(folder: str) -> str:
         return ""
 
 
-def changes_text(before: dict[str, str], after: dict[str, str]) -> str:
-    """Tells an agent how to see what a ticket changed."""
+def changes_text(before: dict[str, str], after: dict[str, str], since: str) -> str:
+    """Tells an agent how to see what was changed since a step began."""
     known = [(folder, tree, after[folder]) for folder, tree in before.items() if tree and after.get(folder)]
     changed = [(folder, old, new) for folder, old, new in known if old != new]
     if not known:
         return ""
     if not changed:
-        return "Since this ticket began, no file of the project has changed."
-    return "What changed since this ticket began, also uncommitted and new files. The user's branch may hold other work, so look only at this:\n" + "\n".join(
+        return f"Since {since} began, no file of the project has changed."
+    return f"What changed since {since} began, also uncommitted and new files. The user's branch may hold other work, so look only at this:\n" + "\n".join(
         f"git -C \"{folder}\" diff {old} {new}" for folder, old, new in changed
     )
 
 
-def files_text(files: list[str] | None) -> str:
+def files_text(files: list[str] | None, since: str) -> str:
     """The same without git, as far as the agents' logs show it."""
-    return f"Files that were changed for this ticket: {', '.join(files)}. The project has no git, so read them whole." if files else ""
+    return f"Files that were changed since {since} began: {', '.join(files)}. The project has no git, so read them whole." if files else ""
+
+
+def to_watch(run: dict[str, Any]) -> list[str]:
+    """The steps that a later one checks, and that begin now or were not needed: the project's files should be noted for them."""
+    order, here = flat(run), step_of(run)
+    at = {step["id"]: n for n, step in enumerate(order)}
+    kept = notes(run)["before"]
+    return [
+        step["back"] for step in order
+        if step.get("back") and step.get("part") == here.get("part") and at[step["back"]] <= at[here["id"]] <= at[step["id"]] and step["back"] not in kept
+    ]
+
+
+def changed(run: dict[str, Any], now: dict[str, str]) -> str:
+    """What the step has to check in the project, if it checks something. now: the project's files."""
+    step, kept = step_of(run), notes(run)
+    if not step.get("back"):
+        return ""
+    since, order = f"\"{step_of(run, step['back'])['name']}\"" + (f" of this {part_of(run, step)['each']}" if step.get("part") else ""), [one["id"] for one in flat(run)]
+    files = sorted({file for one in order[order.index(step["back"]) : order.index(step["id"])] for file in kept["files"].get(one) or []})
+    return changes_text(kept["before"].get(step["back"]) or {}, now, since) or files_text(files, since)
 
 
 # --- what the page shows ------------------------------------------------------------------
 
 
+KEEP = ("id", "name", "agent", "does", "wait", "list", "back", "rounds", "choices", "when", "browser")
+
+
+def brief(flow: dict[str, Any]) -> list[dict[str, Any]]:
+    """The steps as the page draws them."""
+    one = lambda step: {**{key: step[key] for key in KEEP if key in step}, **({"many": many(step["list"])} if step.get("list") else {})}  # noqa: E731
+    return [{key: step[key] for key in ("id", "each", "when") if key in step} | {"steps": [one(inner) for inner in step["steps"]]} if step.get("each") else one(step) for step in flow["steps"]]
+
+
+def not_needed(run: dict[str, Any], steps: list[dict[str, Any]], kept: dict[str, Any], known: list[str]) -> list[str]:
+    """The steps that a choice left out. known: those outside of this part."""
+    out: list[str] = []
+    for step in steps:
+        one = decider(run, step) if step.get("when") else None
+        where = kept if one and one.get("part") else run
+        if one and (one["id"] in where["choices"] or one["id"] in [*out, *known]) and where["choices"].get(one["id"]) not in step["when"]:
+            out.append(step["id"])
+    return out
+
+
 def shown(run: dict[str, Any], active: bool) -> dict[str, Any]:
     """A run as the page needs it: the steps, and how far it is. Results are in the chat's events already."""
-    keep = ("id", "name", "agent", "does", "wait", "list", "back", "browser")
-    brief = lambda step: {key: step[key] for key in keep if key in step}  # noqa: E731
+    steps = brief(run)
+    told = lambda kept, own, known: {"left": kept["left"], "accepted": kept["accepted"], "choices": kept["choices"], "off": not_needed(run, own, kept, known)}  # noqa: E731
+    whole = told(run, run["steps"], [])
+    for step in steps:
+        if step.get("each"):
+            own = [one for one in flat(run) if one.get("part") == step["id"]]
+            step["items"] = [{"title": item["title"], "state": item["state"], **told(item, own, whole["off"])} for item in run["lists"].get(step["id"]) or []]
     return {
         "id": run["id"], "name": run["name"], "n": run["n"], "at": run["at"], "item": run["item"], "active": active, "done": bool(run.get("done")),
-        "items": [{"title": item["title"], "state": item["state"], "accepted": bool(item.get("accepted")), "left": item.get("left") or []} for item in run["items"]],
-        "left": run["left"],
-        "steps": [{"id": step["id"], "each": step["each"], "rounds": step.get("rounds") or 0, "steps": [brief(one) for one in step["steps"]]} if step.get("each") else brief(step) for step in run["steps"]],
+        **whole, "steps": steps,
     }
 
 
-def offered(live: set[str], removed: set[str]) -> list[dict[str, Any]]:
+def offered(flows: list[dict[str, Any]], live: set[str], removed: set[str]) -> list[dict[str, Any]]:
     """The flows the user can start: what they do, how many runs they need, and which agents are new or were removed."""
     out = []
-    for flow in all_flows():
+    for flow in flows:
         steps = flat(flow)
         out.append({
-            "id": flow["id"], "name": flow["name"], "about": flow.get("about") or "", "project": bool(flow.get("project")),
-            "runs": sum(1 for step in steps if not step.get("part")), "each": sum(1 for step in steps if step.get("part")),
-            "thing": next((step["each"] for step in flow["steps"] if step.get("each")), ""),
-            "steps": [step["name"] for step in steps],
+            "id": flow["id"], "name": flow["name"], "about": flow.get("about") or "", "ask": flow.get("ask") or "", "project": bool(flow.get("project")),
+            # at least: a step that depends on a choice may not be needed
+            "runs": sum(1 for step in steps if not step.get("part") and not step.get("when")),
+            "parts": [{"each": step["each"], "n": sum(1 for one in step["steps"] if not one.get("when"))} for step in flow["steps"] if step.get("each") and not step.get("when")],
+            "steps": brief(flow),
             "new": [name for name in agents_of(flow) if name not in live | removed],
             "removed": [{"agent": name, "steps": [step["name"] for step in steps if step["agent"] == name]} for name in agents_of(flow) if name in removed and name not in live],
         })

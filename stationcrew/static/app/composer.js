@@ -7,7 +7,7 @@ import { modelButton, anyReady } from "./models.js";
 import { dictation } from "./dictate.js";
 import { flowPick } from "./flow-pick.js";
 
-export function composer({ onSend, onStop, getModel, setModel, getTeam, place }) {
+export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam, place }) {
   const said = new Set();   // the messages that were at least partly spoken
   let key = "", busy = false, sending = false, skills = [], skillsFor = "", looked = "";
   const box = el("textarea", { rows: 1, "aria-label": t("chat.box"), placeholder: t("chat.box"), autocomplete: "off" });
@@ -18,7 +18,7 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
     items: (query) => skills.filter((skill) => skill.name.toLowerCase().includes(query.toLowerCase())).map((skill) => ({ text: "/" + skill.name, title: skill.description, parts: () => [el("b", {}, "/" + skill.name), el("span", { class: "mute el" }, skill.description || "")] })),
   }, tags.source] });
   const mic = dictation({ field: box, whose: () => key, late: (id, words) => { const text = draftOf(id); setDraft(id, text + (/\S$/.test(text) ? " " : "") + words); }, spoken: (id) => said.add(id) });
-  const flow = flowPick({ field: box, whose: () => key, place, changed: () => { names(); grow(); } });
+  const flow = flowPick({ field: box, whose: () => key, place, changed: () => { names(); grow(); ready(); }, onAll: onFlows });
   const send = el("button", { type: "submit", class: "ib go", "aria-label": `${t("chat.send")} (Enter)`, title: `${t("chat.send")} (Enter)` }, icon("arrow-up"));
   const stop = iconButton("circle-stop", `${t("chat.stop")} (${keys(".", true)})`, () => { onStop(); box.focus(); }, { class: "ib box", hidden: true });
   const slash = iconButton("square-slash", t("chat.commands"), () => list.toggle("/"), { class: "ib opt" });
@@ -36,8 +36,8 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
     box.style.height = Math.min(160, box.scrollHeight) + "px";
     box.style.overflowY = box.scrollHeight > 160 ? "auto" : "hidden";
   }
-  function names() { box.placeholder = t(box.disabled ? "chat.boxOff" : flow.name() ? "flow.box" : "chat.box"); }
-  function ready() { send.disabled = sending || !box.value.trim() || box.disabled; }
+  function names() { box.placeholder = box.disabled ? t("chat.boxOff") : flow.asks() || t("chat.box"); }
+  function ready() { send.disabled = sending || box.disabled || !(box.value.trim() || flow.bare()); }
 
   /* the / list: skills the master's provider has */
   async function loadSkills() {
@@ -51,7 +51,7 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
   async function submit() {
     if (mic.on()) { mic.finish(); return; }   // the last words are still coming, and nothing is sent unseen
     const text = box.value.trim(), from = key;
-    if (!text || sending || box.disabled || !flow.ready()) return;
+    if (!(text || flow.bare()) || sending || box.disabled || !flow.ready()) return;
     sending = true;
     ready();
     let files = [], sent = false;
@@ -98,6 +98,8 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
       names();
     },
     tag(item) { tags.add(item); },
+    // {id, name} to start this flow with the message, or {make, name} to write or change one.
+    flow(choice) { flow.pick(choice.make ? choice : { ...choice, instead: {} }); },
     dictate() { if (box.offsetParent) mic.toggle(); },
     seed(text) { box.value = text; box.focus(); changed(); },
     draw(working) {

@@ -26,7 +26,11 @@ ACTIONS = {
     "pause",
     "resume",
     "stop",
+    "flows",
+    "saveflow",
+    "startflow",
 }
+CHAT_ACTIONS = {"flows", "saveflow", "startflow"}  # these work only in chats
 AGENT_ACTIONS = {"handoff", "kill", "restore", "respawn", "create", "update"}
 TEXT_ACTIONS = {"done", "ask"}
 DEFAULT_COMMANDS: list[dict[str, Any]] = [
@@ -129,6 +133,30 @@ DEFAULT_COMMANDS: list[dict[str, Any]] = [
         "action": "stop",
         "usage": "STOP",
         "help": "Stop the handoff loop.",
+        "enabled": True,
+    },
+    {
+        "name": "FLOWS",
+        "action": "flows",
+        "usage": "FLOWS",
+        "help": (
+            "List the saved flows: ways of working that the user can start and that stationcrew goes through step by step. "
+            "FLOWS and an id shows that flow as JSON. Both also tell you how to write one."
+        ),
+        "enabled": True,
+    },
+    {
+        "name": "SAVEFLOW",
+        "action": "saveflow",
+        "usage": "SAVEFLOW",
+        "help": "Add or change a flow, if the user wants that. Use FLOWS first, then put the whole flow as JSON on the next lines.",
+        "enabled": True,
+    },
+    {
+        "name": "STARTFLOW",
+        "action": "startflow",
+        "usage": "STARTFLOW <id>",
+        "help": "Start a flow, only if the user asks for it. Put TASK: and what the user wants from it on the next lines.",
         "enabled": True,
     },
 ]
@@ -256,18 +284,20 @@ def find_question(text: str) -> str:
     return ""
 
 
-def command_names() -> str:
-    names = [item["name"] for item in enabled_commands()]
+def command_names(chat: bool = False) -> str:
+    names = [item["name"] for item in enabled_commands() if chat or item["action"] not in CHAT_ACTIONS]
     return ", ".join(names) if names else "none"
 
 
-def protocol_text(tester: str | None = None, implementer: str | None = None) -> str:
+def protocol_text(tester: str | None = None, implementer: str | None = None, chat: bool = False) -> str:
     """How the master gives commands. The bug cycle is explained only if two different agents can take part."""
     lines = [
         "Controller commands: reply with exactly one enabled command.",
         "The controller executes the command. You do not kill or start processes yourself.",
     ]
     for item in enabled_commands():
+        if item["action"] in CHAT_ACTIONS and not chat:
+            continue
         help_text = f" {item['help']}" if item.get("help") else ""
         lines.append(f"{item['usage']}: {help_text}".rstrip())
     lines.append("Hand off only to live agent names. If the needed role is missing, CREATE that agent first.")
@@ -280,7 +310,7 @@ def protocol_text(tester: str | None = None, implementer: str | None = None) -> 
 
 
 def _command_map() -> dict[str, dict[str, Any]]:
-    return {item["name"]: item for item in enabled_commands()}
+    return {item["name"]: item for item in enabled_commands() if item["action"] not in CHAT_ACTIONS}
 
 
 def parse_reply(text: str) -> dict[str, str] | None:
@@ -555,6 +585,20 @@ def _split_handoffs(name: str, text: str) -> list[tuple[str, str]]:
     return [(agent, "\n".join(lines)) for agent, lines in blocks]
 
 
+FLOW_ID = re.compile(r"^\s*:?\s*[*_`<]*([A-Za-z0-9][A-Za-z0-9-]*)?[*_`>]*\s*(?::[*_`]*\s*(.*))?$")
+
+
+def _flow_command(name: str, action: str, rest: str, below: str) -> dict[str, str] | None:
+    """A command about flows: its line holds nothing but the flow's id, and SAVEFLOW can begin its JSON there."""
+    if action == "saveflow":
+        body = f"{rest}\n{below}".strip()
+        return {"kind": action, "agent": "", "command": name, "target": "", "task": "", "text": body} if "{" in rest or not rest.strip(" :*_`") else None
+    match = FLOW_ID.match(rest)
+    if not match or (action == "flows" and match[2]) or (action == "startflow" and not match[1]):
+        return None
+    return {"kind": action, "agent": "", "command": name, "target": (match[1] or "").lower(), "task": _task_text(f"{match[2] or ''}\n{below}"), "text": ""}
+
+
 def parse_chat_reply(text: str) -> dict[str, str] | None:
     """Read the master's reply in a chat.
 
@@ -582,6 +626,10 @@ def parse_chat_reply(text: str) -> dict[str, str] | None:
                 "command": name,
                 "text": f"{before}\n\n{body}".strip(),
             }
+        if action in CHAT_ACTIONS:
+            if found := _flow_command(name, action, rest, "\n".join(lines[index + 1 :])):
+                return found
+            continue
         if action == "handoff":
             target = re.match(r"^\s*:?\s*[*_`<]*([A-Za-z][\w-]*)[*_`>]*[ \t]*[:\-]?[ \t]*", rest_text)
             if not target:

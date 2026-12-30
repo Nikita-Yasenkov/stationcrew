@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 import unittest
@@ -14,10 +15,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from stationcrew import agents, chats  # noqa: E402
+from stationcrew import agents, chats, flow_book  # noqa: E402
 import test_jobs  # noqa: E402
 import test_loops  # noqa: E402
-from test_flows import BACK, PASSED, TICKETS  # noqa: E402
+from test_flows import BACK, MAIL, PASSED, SAVE, TICKETS  # noqa: E402
 from test_outside import DevicePageTests  # noqa: E402
 
 REAL = {name: getattr(agents, name) for name in ("send_chat", "stop_chat", "chat_status")}
@@ -95,7 +96,7 @@ class FlowPageTests(DevicePageTests):
         self.assertIsNone(await self.js("document.querySelector('.starts').checkVisibility() || null"))
         await self.pick()
         said = await self.js("document.querySelector('.starts').innerText")
-        for text in ("Build a feature", "5 agent runs, and 3 more for each ticket", "New on your team: Refiner, Reviewer"):
+        for text in ("Build a feature", "Needs at least 5 agent runs, and 3 more for each ticket.", "New on your team: Refiner, Reviewer"):
             self.assertIn(text, said)
         self.assertIn("rough", await self.js(f"{box}.placeholder"))
         # It is kept with the message, and can be left out again.
@@ -224,6 +225,152 @@ class FlowPageTests(DevicePageTests):
         await self.js("document.querySelector('.go').click()")
         await self.until("document.querySelector('.flow .step')")
         self.assertIn("Planner", await self.js("document.querySelectorAll('.step')[1].innerText"))
+
+    PICTURE = "[...document.querySelectorAll('.card.made .step')].map(e => e.querySelector('b').innerText + ': ' + (e.querySelector('.el.mute')?.innerText || ''))"
+    BAND = "document.querySelector('.starts').checkVisibility() ? document.querySelector('.starts').innerText.replace(/\\s+/g, ' ').trim() : ''"
+
+    async def make(self, text: str = "Answer my mail") -> str:
+        """Ask for a new flow, and let the master write it."""
+        await self.js(f"{self.FLOW}.click()")
+        await self.menu("New flow…")
+        await self.until(f"({self.BAND}).startsWith('New flow Say what should happen')")
+        self.assertIn("go through my new mail", await self.js("document.querySelector('.comp textarea').placeholder"))
+        self.assertTrue(await self.js("document.querySelector('.go').disabled"))
+        await self.type(text)
+        await self.js("document.querySelector('.go').click()")
+        await self.until("document.querySelector('.log .me .with')?.innerText === 'New flow'")
+        await asyncio.to_thread(self.team.settle)
+        self.assertIn("wants a new flow", self.team.turns[-1][1])
+        await self.say(("master", SAVE))
+        await self.until("document.querySelector('.card.made')")
+        await self.say(("master", "DONE: It drafts the answers, and shows you a digest."))
+        await self.until("document.querySelector('.log .ai')")
+        return (await self.js("location.hash")).rsplit("/", 1)[1]
+
+    async def test_making_a_flow_by_talking(self) -> None:
+        chat = await self.make()
+        self.assertEqual(await self.js(self.PICTURE), ["Collect: Makes a list of emails", "Sort: Chooses: answer, later", "Draft: Only if: answer", "Digest: Then waits for your OK", "Sum up: "])
+        await self.until("document.querySelector('.card.made').innerText.includes('Drafts for today\\'s mail. Needs at least 3 agent runs, and 1 more for each email.')")
+        await self.js("document.querySelectorAll('.card.made .did-head')[1].click()")
+        self.assertIn("Decide.", await self.js("document.querySelectorAll('.card.made .step')[1].innerText"))
+        # Changing it is a message too, and makes a card of its own.
+        await self.press("Change by talking", ".card.made")
+        await self.until(f"({self.BAND}).startsWith('Change Answer mail')")
+        await self.type("No digest")
+        await self.js("document.querySelector('.go').click()")
+        await self.until("[...document.querySelectorAll('.log .me .with')].at(-1).innerText === 'Change Answer mail'")
+        await asyncio.to_thread(self.team.settle)
+        shorter = {"id": "answer-mail", **MAIL, "steps": MAIL["steps"][:2]}
+        await self.say(("master", f"SAVEFLOW\n{json.dumps(shorter)}"), ("master", "DONE: Without a digest."))
+        await self.until("document.querySelectorAll('.card.made').length === 2")
+        first, second = ("document.querySelectorAll('.card.made')[0]", "document.querySelectorAll('.card.made')[1]")
+        self.assertEqual(await self.js(f"{second}.querySelectorAll('.step').length"), 4)
+        await self.until(f"{first}.innerText.includes('changed again since then')")
+        buttons = "[...{}.querySelectorAll(':scope > .row button')].filter(e => e.checkVisibility()).map(e => e.innerText.trim()).join()"
+        self.assertEqual(await self.js(buttons.format(first)), "Start,Change by talking,All flows")
+        self.assertEqual(await self.js(buttons.format(second)), "Start,Change by talking,Undo,All flows")
+        await self.js(f"[...{second}.querySelectorAll('button')].find(e => e.innerText === 'Undo').click()")
+        await self.until(f"({buttons.format(second)}) === 'Start,Change by talking,All flows'")
+        self.assertEqual(len(agents.offered_flows()[0]["steps"]), 4)
+        # It asks for nothing, so it starts without a word.
+        await self.press("Start", ".card.made")
+        await self.until(f"({self.BAND}).startsWith('Answer mail Drafts for')")
+        self.assertIn("New on your team: Clerk", await self.js(self.BAND))
+        await self.until("!document.querySelector('.go').disabled")
+        self.assertEqual(await self.js("[document.activeElement.tagName, document.activeElement.placeholder].join()"), "TEXTAREA,Add what it should know, or just start it")
+        await self.js("document.querySelector('.go').click()")
+        await self.until(f"{self.STEPS}.includes('Collect run')")
+        await self.say(("clerk", "ITEM: Invoice | from Ann\nITEM: Party | from Bob"), ("clerk", "It can wait.\nCHOICE: later"), ("clerk", "CHOICE: answer"))
+        flow = "[...document.querySelectorAll('.flowing .step')].map(e => [e.querySelector('b').innerText, e.className.split(' ').filter(c => !['step', 'named'].includes(c)).join('+')].join(' ')).join()"
+        await self.until(f"({flow}) === 'Collect ok,Sort ok,Draft run,Digest todo,Sum up todo'")
+        self.assertIn("Chose: answer", await self.js("document.querySelector('.flowing .each').innerText"))
+        await self.js("document.querySelector('.flowing .thing').click()")
+        await self.until(f"({flow}) === 'Collect ok,Sort ok,Draft todo+off,Digest todo,Sum up todo'")
+        said = await self.js("document.querySelector('.flowing .each').innerText")
+        self.assertIn("Not needed", said)
+        self.assertNotIn("CHOICE", said)
+        self.assertEqual(chats.read_events(chat)[-1]["step"], "draft")
+
+    async def test_the_page_with_all_flows(self) -> None:
+        chat = await self.make()
+        await self.press("All flows", ".card.made")
+        rows = "[...document.querySelectorAll('.manage .page .li')].map(e => e.innerText.replace(/\\s+/g, ' ').trim())"
+        await self.until(f"{rows}.length === 2")
+        self.assertEqual(await self.js(rows), ["Answer mail Drafts for today's mail", "Build a feature From a rough idea to tested code, ticket by ticket Example"])
+        more = "[...document.querySelectorAll('.manage .page .li')].find(e => e.innerText.startsWith('{}')).querySelector('[aria-haspopup]').click()"
+        await self.js(more.format("Answer mail"))
+        await self.menu("Duplicate")
+        await self.until(f"{rows}.length === 3")
+        await self.js(more.format("Answer mail (2)"))
+        await self.menu("Rename…")
+        await self.until("document.querySelector('dialog input')")
+        await self.js("document.querySelector('dialog input').select()")
+        await self.type("Morning mail")
+        await self.js("document.querySelector('dialog [type=submit]').click()")
+        await self.until(f"{rows}.some(e => e.startsWith('Morning mail'))")
+        await self.js(more.format("Morning mail"))
+        await self.menu("Undo the last change")
+        await self.until(f"{rows}.some(e => e.startsWith('Answer mail (2)'))")
+        # An example can go too, and comes back.
+        await self.js(more.format("Build a feature"))
+        await self.menu("Delete flow")
+        await self.until("document.querySelector('.manage .part')?.innerText.startsWith('Deleted flows')")
+        self.assertEqual([flow["name"] for flow in agents.offered_flows()], ["Answer mail", "Answer mail (2)"])
+        await self.press("Restore", ".manage")
+        await self.until("!document.querySelector('.manage .part')")
+        # One flow, as a picture.
+        await self.js("[...document.querySelectorAll('.manage .page .open')].find(e => e.innerText.startsWith('Build')).click()")
+        await self.until("document.querySelector('.manage h1').innerText === 'Build a feature' && document.querySelectorAll('.manage .step').length === 8")
+        self.assertEqual(await self.js("document.querySelectorAll('.manage .goback').length"), 2)
+        await self.js("document.querySelector('.manage .own [aria-label=\"Start\"]').click()")
+        await self.until(f"({self.BAND}).startsWith('Build a feature') && document.activeElement.tagName === 'TEXTAREA'")
+        self.assertIn("rough", await self.js("document.querySelector('.comp textarea').placeholder"))
+        self.assertIsNone(await self.js("document.querySelector('.manage').checkVisibility() || null"))
+        # While the team is at work, a flow waits in a new chat.
+        await self.js("document.querySelector('.starts .ib').click()")
+        await asyncio.to_thread(agents.send_chat, chat, "Hello")
+        await self.until("document.querySelector('.comp .ib.box').checkVisibility()")
+        await self.press("Start", ".card.made")
+        await self.until(f"location.hash === '#/new' && ({self.BAND}).startsWith('Answer mail')")
+
+    async def test_a_flow_that_the_master_starts(self) -> None:
+        chat = await self.make()
+        await asyncio.to_thread(agents.send_chat, chat, "Do my mail, only from Ann")
+        await self.say(("master", "STARTFLOW answer-mail\nTASK: Only from Ann"))
+        await self.js("document.querySelector('.tooling button[aria-label=Flow]').click()")
+        await self.until(f"{self.STEPS}.slice(-5).join() === 'Collect run,Sort todo,Draft todo,Digest todo,Sum up todo'")
+        self.assertEqual(await self.js("document.querySelector('.flowing .about').innerText"), "Only from Ann")
+        self.assertIn("Answer mail", await self.js("document.querySelector('.work .note').innerText"))
+        await self.say(("clerk", "ITEM: none"), ("clerk", "Nothing came."))
+        await self.answer(chat, "Go on")
+        await self.say(("master", "DONE: Nothing from Ann."))
+        await self.until("[...document.querySelectorAll('.flowing .step')].at(-1).className.includes('ok')")
+        self.assertIn("0 emails", await self.js("document.querySelector('.flowing').innerText"))
+
+    async def test_work_that_goes_back_outside_of_a_list(self) -> None:
+        step = lambda name, agent, **more: {"name": name, "agent": agent, "does": f"{name}.", **more}  # noqa: E731
+        data = {"name": "Newsletter", "ask": "What is it about?", "steps": [
+            step("Topics", "researcher", list="topic"), step("Outline", "planner"), {"each": "topic", "steps": [step("Write", "planner"), step("Check facts", "researcher", back="Write")]}, step("Read it all", "researcher", back="Outline", rounds=0),
+        ]}
+        agents.change_flows(flow_book.save, flow_book.check(data, {"researcher", "planner"}))
+        await self.js("location.reload()")
+        await self.until(f"document.querySelector('.comp textarea') && !{self.FLOW}.disabled")
+        await self.js(f"{self.FLOW}.click()")
+        await self.menu("Newsletter")
+        await self.until("document.querySelector('.comp textarea').placeholder === 'What is it about?'")
+        await self.type("Trains")
+        await self.js("document.querySelector('.go').click()")
+        await self.until("document.querySelector('.flowing .step')")
+        await self.say(("researcher", "ITEM: Speed\nITEM: Price"), ("planner", "First speed."), ("planner", "Fast."), ("researcher", PASSED), ("planner", "Cheap."), ("researcher", BACK))
+        await self.until(f"{self.STEPS}.join() === 'Topics ok,Outline ok,Write run,Check facts redo,Read it all todo,Sum up todo'")
+        await self.say(("planner", "Not cheap."), ("researcher", PASSED), ("researcher", BACK))
+        # All of it comes again, and both topics are open.
+        await self.until(f"{self.STEPS}.join() === 'Topics ok,Outline run,Write todo,Check facts todo,Read it all redo,Sum up todo'")
+        self.assertEqual(await self.js(self.THINGS), ["1 Speed , Not started*", "2 Price , Not started"])
+        # The long arrow spans the whole list, and the short one stays inside of it.
+        self.assertEqual(await self.js("[...document.querySelectorAll('.goback')].map(e => [!!e.closest('.each'), e.innerText].join(' '))"), ["true ", "false 1×"])
+        spans = "(() => { const at = [...document.querySelectorAll('.goback')].at(-1).getBoundingClientRect(), box = n => document.querySelectorAll('.did-box')[n].getBoundingClientRect(); return at.top > box(1).top && at.top < box(1).bottom && at.bottom > box(4).top && at.bottom < box(4).top + 44 && at.left >= box(4).right - 1; })()"
+        self.assertTrue(await self.js(spans))
 
     async def test_without_a_project(self) -> None:
         self.default = None
