@@ -42,13 +42,13 @@ export function manageArea({ onChange, tools }) {
     if (now === page) draw();
     if (again || now !== page) { again = false; await read(); }
   }
-  // item: what the page should show, such as the id of a worker.
+  // item: what the page should show, see show() in workers-page.js.
   async function open(nextArea, nextTab = Object.keys(PAGES[nextArea].tabs)[0], item = "") {
     if (nextArea === area && nextTab === tab && !page.title()) { if (item) page.show(item); return true; }
     if (!await leave()) return false;
     if (area !== nextArea) tabs.replaceChildren(...Object.entries(PAGES[nextArea].tabs).map(([key, [name, label]]) => el("button", { type: "button", role: "tab", id: `manage-${key}`, onclick: async () => { if (await open(nextArea, key)) focus(); } }, icon(name), t(label))));
     [area, tab] = [nextArea, nextTab];
-    page = PAGES[area].tabs[tab][2]({ ...tools, changed: draw, leave, reload: read });
+    page = PAGES[area].tabs[tab][2]({ ...tools, changed: draw, leave, reload: read, go: (tab, item) => open(area, tab, item) });
     body.replaceChildren(page.node);
     if (item) page.show(item);
     onChange();

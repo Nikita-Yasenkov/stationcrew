@@ -61,7 +61,9 @@ A step has a name, an agent, and does: what the agent has to do, written so that
 - browser: false if it doesn't need the web browser.
 A step can have only one of list, back and choices. back stays within the same repeated part. The last step belongs to "master", who tells the user what came out.
 
-Not possible yet: steps at the same time, lists inside of a repeated part, other flows as a step, and starting by itself at a certain time. Don't pretend otherwise: tell the user if they ask for it, and offer the nearest thing that works."""
+A flow doesn't say when it starts. If the user wants it to start by itself at set times, save the flow first, and then make a scheduled worker for it, see WORKERS.
+
+Not possible yet: steps at the same time, lists inside of a repeated part, and other flows as a step. Don't pretend otherwise: tell the user if they ask for it, and offer the nearest thing that works."""
 
 
 class FlowError(Exception):
@@ -71,11 +73,11 @@ class FlowError(Exception):
 # --- reading what an agent wrote ----------------------------------------------------
 
 
-def read(text: str) -> dict[str, Any]:
+def read(text: str, what: str = "flow") -> dict[str, Any]:
     """The JSON object in a reply, with or without a code block around it."""
     start = (text or "").find("{")
     if start < 0:
-        raise FlowError("There was no JSON object. Put the flow, from { to }, on the lines after the command.")
+        raise FlowError(f"There was no JSON object. Put the {what}, from {{ to }}, on the lines after the command.")
     try:
         data, _ = json.JSONDecoder(strict=False).raw_decode(text[start:])
     except json.JSONDecodeError as exc:

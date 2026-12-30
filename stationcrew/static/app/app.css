@@ -782,8 +782,15 @@ p.bad { color: var(--bad); }
 .notes li > svg { margin-top: 2px; }
 .notes .bad svg { color: var(--bad); }
 .notes .grow { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
-.worker summary { cursor: pointer; font-weight: 500; }
-.worker details[open] > summary { margin-bottom: 12px; }
+.worker summary, .worker-card summary { cursor: pointer; font-weight: 500; }
+.worker details[open] > summary, .worker-card details[open] > summary { margin-bottom: 12px; }
+/* The chat can be much narrower than the window. */
+.worker-card { container: worker-card / inline-size; }
+@container worker-card (max-width: 460px) {
+  .notes .grow { flex-basis: 120px; }
+  .facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .facts dd { margin-bottom: 10px; }
+}
 .newer { justify-content: space-between; }
 .newer > span { flex: 1 1 240px; }
 .shifts { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }

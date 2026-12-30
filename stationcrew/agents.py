@@ -971,7 +971,7 @@ def run_turn(name: str, prompt: str) -> None:
         short = role_prompt(agent, f"Your full message is in the file {task_file}. {told}")
         if too_long(short):
             # Memories and folders can fill a command on their own. So everything goes into the file.
-            task_file.write_text(wrapped, encoding="utf-8")
+            task_file.write_text(role_prompt(agent, prompt, in_file=True), encoding="utf-8")
             short = f"You are agent '{agent['alias']}' with role '{agent['role']}' in a stationcrew team. Your instructions and your message are in the file {task_file}. {told}"
             if is_orchestrator(agent):
                 # Read as a mere task, some would do it all themselves, with helpers the user can't see.
@@ -1644,7 +1644,8 @@ def live_with_role(roster: dict[str, dict[str, Any]], role: str) -> str | None:
     return role if role in live else next((alias for alias, agent in live.items() if role in agent["role"].lower()), None)
 
 
-def role_prompt(agent: dict[str, Any], prompt: str) -> str:
+def role_prompt(agent: dict[str, Any], prompt: str, in_file: bool = False) -> str:
+    """The agent's instructions and its message. in_file: they aren't part of a command, so the message keeps its lines."""
     instructions = flatten_prompt(agent.get("instructions") or "")
     extra = f" Role instructions: {instructions}" if instructions else ""
     skills = list_skills(agent["runtime"])
@@ -1772,7 +1773,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
             f" Previous session handover is at {team.handover_path(agent['name'])}. "
             "Read it before continuing."
         )
-    keep_lines = agent["runtime"] == "claude"
+    keep_lines = in_file or agent["runtime"] == "claude"
     message = prompt.strip() if keep_lines else flatten_prompt(prompt)
     return (
         f"You are agent '{agent['alias']}' with role '{agent['role']}'. "
@@ -2767,6 +2768,11 @@ def flow_agents() -> tuple[dict[str, str], set[str]]:
     return {**{agent["name"]: agent["role"] for agent in sample_config()["agents"] if agent["name"] not in gone and not is_orchestrator(agent)}, **live}, gone
 
 
+def command_name(action: str) -> str:
+    """What the user calls the command that does this."""
+    return next(item["name"] for item in commands.load_commands() if item["action"] == action)
+
+
 def write_flow(chat_id: str, text: str) -> str:
     """The master's SAVEFLOW. The chat shows the flow as a picture, which can be started and undone there."""
     try:
@@ -2777,10 +2783,12 @@ def write_flow(chat_id: str, text: str) -> str:
             raise flow_book.FlowError(f"There is no flow with the id {flow_id}. Leave \"id\" out for a new one.")
         flow = change_flows(flow_book.save, flow_book.check(data, set(known), gone), str(flow_id))
     except (flow_book.FlowError, AgentError) as exc:
-        return f"The flow was not saved:\n{exc}\n\nPut that right, and send {next(item['name'] for item in commands.load_commands() if item['action'] == 'saveflow')} again with the whole flow."
+        return f"The flow was not saved:\n{exc}\n\nPut that right, and send {command_name('saveflow')} again with the whole flow."
     result = f"{'Changed' if flow_id else 'Saved'} the flow {flow['name']}."
     chats.append_event(chat_id, "note", "master", result, plan={"id": flow["id"], "version": flow["version"], "name": flow["name"], "about": flow.get("about") or "", "steps": flows.brief(flow)})
-    return f"{result} Its id is {flow['id']}. The user sees it as a picture below, with buttons to start it and to undo this, so don't repeat its steps. Tell them in a sentence or two what it does and what you assumed."
+    from . import shifts  # it needs this module
+
+    return f"{result} Its id is {flow['id']}. The user sees it as a picture above your answer, with buttons to start it and to undo this, so don't repeat its steps. Tell them in a sentence or two what it does and what you assumed.{shifts.keeping(flow)}"
 
 
 def flow_help(flow_id: str = "") -> str:
@@ -3350,6 +3358,10 @@ def run_chat_command(chat_id: str, parsed: dict[str, str]) -> str:
         return flow_help(parsed["target"])
     elif kind == "saveflow":
         return write_flow(chat_id, parsed["text"])
+    elif kind in {"workers", "saveworker"}:
+        from . import shifts  # it needs this module
+
+        return shifts.guide(chat_id, parsed["target"]) if kind == "workers" else shifts.prepare(chat_id, parsed["text"])
     elif kind == "create":
         master = next((agent for agent in chat_members(chat_id).values() if is_orchestrator(agent)), None)
         runtime = (parsed.get("runtime") or default_provider(master)).lower()

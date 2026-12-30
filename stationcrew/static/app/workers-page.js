@@ -1,13 +1,11 @@
 // Scheduled workers: which there are and what comes next, one worker with its past shifts, and switching it on.
-import { t, el, icon, api, setAttr, setText, agentName, AWAY } from "./util.js";
+import { t, el, icon, api, setAttr, setText, AWAY } from "./util.js";
 import { action, line, lister, group, nothing } from "./form.js";
-import { workersNow, removedWorkers, rotaNow, loadWorkers, changeWorker, workerDetail, saveWorker, startShift, onWorkers, written } from "./worker-book.js";
-import { loadFlows, flowById } from "./flow-book.js";
-import { flowPicture } from "./flow-steps.js";
-import { joinsText } from "./flow-plan.js";
+import { workersNow, removedWorkers, rotaNow, loadWorkers, changeWorker, workerDetail, startShift, onWorkers } from "./worker-book.js";
+import { loadFlows } from "./flow-book.js";
+import { act, offText, cardOf, changeWaits, facts, flowSteps, warnings, signs, changeParts, newerLine } from "./worker-card.js";
 import { workerForm, placesOf } from "./worker-form.js";
-import { known, checkAll, poll, watch, signInTo, waits } from "./providers.js";
-import { form as formDialog } from "./dialog.js";
+import { checkAll, poll, watch } from "./providers.js";
 import { showStatus } from "./status.js";
 import { toast } from "./toast.js";
 
@@ -19,37 +17,30 @@ function wentText(shift) {
   if (shift.state === "skipped") return t({ day: "worker.missed", later: "worker.madeUp", busy: "worker.busy" }[shift.why]);
   return t({ works: "st.run", waits: "st.ask", done: "st.ok", failed: "st.fail", stopped: "st.stop", cut: "worker.cut" }[shift.state]) + (shift.state === "failed" && shift.why ? `: ${shift.why}` : "");
 }
-const offText = (one) => one.fresh ? t("worker.neverOn") : { failed: t("worker.offFailed"), over: t("worker.offOver"), flow: t("worker.offFlow") }[one.off] || t("worker.isOff");
 const offShort = (one) => !one.fresh && { failed: t("worker.rowFailed"), flow: t("worker.rowFlow") }[one.off] || offText(one);
-const needs = (one) => one.waits || one.off === "failed" || (one.changed && one.on);
+const needs = (one) => one.waits || one.off === "failed" || changeWaits(one);
 
 // showChat(id) opens a chat, and project() and group() say where the user is now.
 export function workersPage({ changed, leave, reload, showChat, project, group: groupNow }) {
   const list = el("div", { class: "page workers" }), about = el("div", { class: "page pad worker" }), node = el("div", { class: "fill" }, list), show = lister(list), showOne = lister(about);
   const unfolded = new Set();   // the pictures of flows that the user opened, "now" or "change"
   let open = "", detail = null, form = null, all = false;   // open: the id of the worker on screen. all: show every past shift
-  const act = async (work) => { try { return await work(); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); return null; } };
 
   /* ---------- what can be done ---------- */
-  // After it, the page on screen is read again, because only its list came back.
-  const press = (one, what, then) => act(async () => { await changeWorker(one.id, what); await refresh(); then?.(); });
+  // After it, the page on screen is read again, because only its list came back. Also if it was refused, because the worker has changed.
+  const press = (one, what, then) => act(async () => { try { await changeWorker(one.id, what, one.mark); } finally { await refresh(); } then?.(); });
   const switchOn = (one) => press(one, "on", () => toast(t("worker.isOn", { name: one.name })));
   // Back on, a change that waits would count too, and nobody looked at it. So then there is no undo.
   const switchOff = (one) => press(one, "off", () => toast(t("worker.nowOff", { name: one.name }), AWAY || one.changed || !one.on ? undefined : () => switchOn(one)));
-  const start = (one, draft) => act(async () => showChat(await startShift(one.id, draft)));
+  const start = (one, draft) => act(async () => { try { showChat(await startShift(one.id, draft, one.mark)); } catch (error) { refresh().catch(() => {}); throw error; } });
   const remove = (one) => act(async () => { await changeWorker(one.id, "remove"); if (open === one.id) close(); toast(t("toast.deleted", { name: one.name }), () => restore(one)); });
   const restore = (one) => act(() => changeWorker(one.id, "restore"));
-  // The user sees the flow before it runs without them.
-  async function takeNew(card) {
-    const flow = flowById(card.flow.id);
-    if (!flow || !await formDialog({ title: t("worker.newerTitle", { name: flow.name }), body: [el("p", { class: "mute" }, t("worker.newerBody")), el("div", { class: "seen", tabindex: 0, role: "region", "aria-label": flow.name }, flowPicture(flow))], yes: t("worker.takeNew") })) return;
-    act(async () => { detail = await saveWorker(written(card), card, open, true); draw(); toast(t("toast.saved")); });
-  }
-  async function edit(id = "") {
-    const got = await act(() => Promise.all([api("folders"), id ? workerDetail(id) : null, loadFlows()]));
+  // flowId: for a new one, the flow it is for.
+  async function edit(id = "", flowId = "") {
+    const got = await act(() => Promise.all([api("folders"), id ? workerDetail(id) : null, loadFlows(), workersNow() ? null : loadWorkers()]));
     if (!got) return;
     const [folders, worker] = got;
-    form = workerForm({ old: worker && (worker.draft || worker.live), id, on: worker?.on, places: placesOf(folders), here: { project: project(), group: groupNow() }, onSaved: (saved) => {
+    form = workerForm({ old: worker && (worker.draft || worker.live), id, on: worker?.on, waiting: !!worker && changeWaits(worker), flowId, places: placesOf(folders), here: { project: project(), group: groupNow() }, onSaved: (saved) => {
       form = null;
       look(saved.id, saved);
       toast(t("toast.saved"));
@@ -79,60 +70,24 @@ export function workersPage({ changed, leave, reload, showChat, project, group: 
   }
 
   /* ---------- one worker ---------- */
-  const fact = (label, value, before) => value ? [el("dt", {}, label), el("dd", {}, value, before ? el("span", { class: "mute" }, t("worker.before", { text: before })) : null)] : [];
-  function runsText(card) {
-    const more = (card.flow?.parts || []).map((part) => t("flow.needsMore", { n: part.n, thing: part.each })).join("");
-    return t(card.date ? card.runs === 1 ? "worker.runOnce" : "worker.runsOnce" : card.runs === 1 ? "worker.run" : "worker.runs", { n: card.runs }) + more + ".";
-  }
-  const jobText = (card) => card.flow ? t("worker.flow", { name: card.flow.name }) : card.task;
-  // before: what counts until now. Then only what a change makes different is shown, with both.
-  function facts(one, card, before) {
-    const row = (label, text) => {
-      const now = text(card), old = before && text(before);
-      return before && now === old ? [] : fact(t(label), now || (old ? t("worker.nothing") : ""), old);
-    };
-    return el("dl", { class: "facts" },
-      ...(before ? row("agent.name", (card) => card.name) : []), ...row("worker.job", jobText), ...row("worker.told", (card) => card.flow ? card.task : ""),
-      ...row("worker.place", (card) => card.place || t("list.noProject")), ...row("worker.when", (card) => card.schedule),
-      ...fact(t(before ? "worker.with" : one.on ? "worker.next" : "worker.would"), card.next.join(" · ")),
-      ...row("worker.waitsFor", (card) => card.waits.length ? t("worker.waitsAfter", { steps: card.waits.join(", ") }) : t("worker.waitsNot")),
-      ...row("worker.needs", (card) => [runsText(card), card.flow ? joinsText(card.flow) : ""].filter(Boolean).join(" ")));
-  }
-  const note = (text, mark = "triangle-alert", ...more) => el("li", { class: mark === "triangle-alert" ? "bad" : null }, icon(mark), el("span", { class: "grow" }, text), ...more);
-  const signedOut = (card) => AWAY || !card ? [] : (known() || []).filter((item) => card.providers.includes(item.id) && item.state !== "ready");
-  // What is missing, and what the user should know before they switch it on.
-  function warnings(card) {
-    const signed = signedOut(card);
-    const notes = [
-      card.gone ? note(t("worker.noFolder", { name: card.place })) : null,
-      ...(card.flow?.removed || []).map((gone) => note(t("worker.noAgent", { agent: agentName(gone.agent), steps: gone.steps.join(", ") }))),
-      ...signed.map((item) => note(t(item.state === "sign" ? "worker.signedOut" : "worker.noProvider", { provider: item.name }), "triangle-alert", waits(item.id) ? el("span", { class: "mute" }, t("sign.wait")) : el("button", { type: "button", class: "tb small", "data-key": `sign ${item.id}`, onclick: () => signInTo(item.id) }, t(item.state === "sign" ? "sign.in" : "prov.install")))),
-      card.beside.length ? note(t("worker.beside", { names: card.beside.join(", ") }), "users") : null,
-      card.full ? note(t("worker.full"), "settings") : null,
-    ].filter(Boolean);
-    return notes.length ? el("ul", { class: "notes", "aria-label": t("worker.notes") }, ...notes) : null;
-  }
-  const steps = (key, flow) => el("details", { open: unfolded.has(key), ontoggle: (e) => { if (e.currentTarget.open) unfolded.add(key); else unfolded.delete(key); } }, el("summary", { "data-key": `steps ${key}` }, t("worker.itsFlow")), flowPicture(flow));
   // A change that somebody else made to a worker that is on, such as the master.
   function changeCard(one) {
     const button = (label, run, main) => el("button", { type: "button", class: `tb ${main ? "pri" : ""}`, "data-key": `change ${label}`, onclick: run }, t(label));
-    const newFlow = one.draft.flow && (one.draft.flow.id !== one.live.flow?.id || one.draft.flow.version !== one.live.flow.version);
-    return el("section", { class: "card", "aria-label": t("worker.change") }, el("h3", {}, icon("message-circle-question-mark"), t("worker.change")), el("p", {}, t(AWAY ? "worker.changeAway" : "worker.changeBody")),
-      facts(one, one.draft, one.live), warnings(one.draft), newFlow ? steps("change", one.draft.flow) : null,
+    return el("section", { class: "card", "aria-label": t("worker.change") }, el("h3", {}, icon("message-circle-question-mark"), t("worker.change")), ...changeParts(one, unfolded).filter(Boolean),
       AWAY ? null : el("div", { class: "row wrap" }, button("worker.take", () => switchOn(one), true), button("worker.try", () => start(one, true)), button("worker.drop", () => press(one, "drop"))));
   }
   function shiftRow(shift) {
     return line({ id: `${shift.slot} ${shift.at}`, mark: marked(KINDS[shift.state]), name: shift.text, about: [shift.hand ? t("worker.byHand") : "", wentText(shift)].filter(Boolean).join(" · "), open: shift.chat ? () => act(() => showChat(shift.chat)) : null });
   }
   function drawOne() {
-    const one = detail, card = one.on ? one.live : one.draft || one.live, shifts = all ? one.shifts : one.shifts.slice(0, SOME);
-    showOne(JSON.stringify([one, all, rotaText(), [one.live, one.draft].map((form) => signedOut(form).map((item) => [item.id, item.state, waits(item.id)]))]), () => [
+    const one = detail, card = cardOf(one), shifts = all ? one.shifts : one.shifts.slice(0, SOME);
+    showOne(JSON.stringify([one, all, rotaText(), signs(one)]), () => [
       rotaLine(),
       el("p", { class: "row state" }, one.on ? icon("calendar-clock") : icon("power"), el("b", {}, one.on ? t("worker.on") : offText(one)), one.off === "failed" ? el("button", { type: "button", class: "tb small", "data-key": "leave off", onclick: () => press(one, "off") }, t("worker.leaveOff")) : null),
-      one.on && one.changed ? changeCard(one) : null,
+      changeWaits(one) ? changeCard(one) : null,
       warnings(card), facts(one, card),
-      one.newer && !AWAY ? el("p", { class: "row wrap newer" }, el("span", {}, t("worker.newer", { name: card.flow.name })), el("button", { type: "button", class: "tb small", "data-key": "newer", onclick: () => takeNew(card) }, t("worker.seeNew"))) : null,
-      card.flow ? steps("now", card.flow) : null,
+      newerLine(one, (saved) => { if (open !== saved.id) return; detail = saved; draw(); }),
+      card.flow ? flowSteps("now", card.flow, unfolded) : null,
       group(t("worker.shifts"), one.shifts.length || undefined),
       one.shifts.length ? el("ul", { class: "shifts" }, ...shifts.map(shiftRow)) : el("p", { class: "mute" }, t("worker.noShifts")),
       one.shifts.length > shifts.length ? el("button", { type: "button", class: "tb", "data-key": "all", onclick: () => { all = true; drawOne(); } }, t("worker.allShifts", { n: one.shifts.length })) : null,
@@ -193,7 +148,9 @@ export function workersPage({ changed, leave, reload, showChat, project, group: 
     return [change, go, turn];
   }
   return {
-    node, title: () => form?.title || (open && (detail?.name || workersNow()?.find((one) => one.id === open)?.name)) || "", actions: buttons, dirty: () => !!form?.dirty(), show: look,
+    node, title: () => form?.title || (open && (detail?.name || workersNow()?.find((one) => one.id === open)?.name)) || "", actions: buttons, dirty: () => !!form?.dirty(),
+    // item: the id of a worker to look at, or {edit: id}, or {flow: id} for a new one with this flow.
+    show(item) { if (typeof item === "string") look(item); else edit(item.edit, item.flow); },
     back() { if (form) { form = null; draw(); changed(); } else close(); },
     failed: (text) => { if (!workersNow()) list.replaceChildren(nothing(text)); },
     async load() {

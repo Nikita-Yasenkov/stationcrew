@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import hashlib
+import json
 import re
 import sys
 import time
@@ -34,6 +36,24 @@ MOST = 24  # times a day. shifts.py keeps 200 shifts, and that has to be enough 
 DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 APART = 26 * 3600  # seconds between the clocks of two time zones, at most
 FARTHEST = 3660  # days. Much later dates are typing errors, and Windows can't convert all of them.
+
+EXAMPLE = {"name": "Morning mail", "task": "Sort today's unread mail, and draft an answer to each one that can't wait. Don't send anything.", "days": ["mon", "tue", "wed", "thu", "fri"], "times": ["08:00"]}
+
+GUIDE = f"""A scheduled worker is a job that stationcrew starts by itself at set times, each time in a new chat. You write it as one JSON object:
+
+{json.dumps(EXAMPLE, indent=1)}
+
+- name: short.
+- task or flow: what it does. task is for the master of the new chat, who doesn't know this chat. So write everything into it that is needed to do it. For work with several steps, or where the user has to say OK in between, use flow instead, with the id of a saved flow, see FLOWS. Then task is what the flow is told at each start, and is only needed if the flow asks for something.
+- days and times: the days are {', '.join(DAYS)}, and the times have 24 hours, up to {MOST} a day. To work only once, use date instead of days, such as "date": "2027-01-04".
+- place: "here" if it should work in the project of this chat, or "none" for no project. Without it, a new worker works here, and one that exists stays where it is. For any other project, the user picks it with Change.
+- id: only to change a worker that exists. Then send the whole worker, not only what is different.
+- new_flow: true, only to change a worker whose flow was changed since. Without it, the worker keeps the flow as it was when the user switched it on.
+
+You only prepare. A new worker is off until the user switches it on, and a change to one that is on waits until they accept it. You can't do that for them, and you can't switch a worker off, start it now or delete it. The user switches it on, or accepts the change, on its card in the chat. Everything else is under Team, Workers. Never say that it is running or scheduled already.
+If the user left something open, such as the exact time, choose what is likely and tell them. Nobody watches while it works, so the task must not need an answer, and anything that can't be undone, such as sending, deleting, paying or publishing, belongs in a flow with a step that waits for the user, unless they clearly want it without that.
+
+Not possible: starting when something happens, such as a new mail; every second week, once a month, or more than {MOST} times a day; and working while the computer is off or asleep, or while stationcrew isn't running. Don't pretend otherwise: tell the user if they ask for it, and offer the nearest thing that works."""
 
 
 class WorkerError(Exception):
@@ -234,6 +254,17 @@ def write(worker: dict[str, Any]) -> dict[str, Any]:
     return {**out, "flow": worker["flow"]["id"]} if worker["flow"] else out
 
 
+def mark(worker: dict[str, Any]) -> str:
+    """It tells this worker, with its flow, from any other version of it."""
+    return hashlib.sha256(json.dumps(worker, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def same(worker: dict[str, Any], seen: str | None) -> None:
+    """Agents can change what waits at any time. So the page says with each press which version the user had in front of them."""
+    if seen is not None and seen != mark(worker):
+        raise WorkerError("This worker was changed just now. Look at it again first.")
+
+
 # --- keeping them -------------------------------------------------------------------
 
 
@@ -289,10 +320,11 @@ def save(book: dict[str, Any], worker: dict[str, Any], worker_id: str = "", by_u
     return _view(worker_id, one)
 
 
-def turn_on(book: dict[str, Any], worker_id: str, now: float, zone: tzinfo | None = None) -> dict[str, Any]:
-    """Only the user does this. A change that waited counts from now on, also for a worker that is on already."""
+def turn_on(book: dict[str, Any], worker_id: str, now: float, zone: tzinfo | None = None, seen: str | None = None) -> dict[str, Any]:
+    """Only the user does this. A change that waited counts from now on, also for a worker that is on already. seen: see same()."""
     one = _must(book, worker_id)
     worker = one["draft"] or one["live"]
+    same(worker, seen)
     if not coming(worker, now, zone=zone):
         raise WorkerError("The time of this worker is over. Choose another one first.")
     one.update(on=True, since=now, off="", live=worker, draft=None)

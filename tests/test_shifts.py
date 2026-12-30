@@ -403,7 +403,10 @@ class PressTests(ShiftCase):
         # A change on the page keeps the copy, until the user wants the new one.
         body = {**DAILY, "task": "", "flow": "answer-mail", "times": ["09:00"]}
         self.assertTrue(shifts.save(body, None, "", "mail")["newer"])
-        self.assertFalse(shifts.save(body, None, "", "mail", fresh=True)["newer"])
+        with self.assertRaisesRegex(worker_book.WorkerError, "The flow Answer mail was changed just now"):
+            shifts.save(body, None, "", "mail", fresh=True, version=1)
+        self.assertTrue(shifts.detail("mail")["newer"])
+        self.assertFalse(shifts.save(body, None, "", "mail", fresh=True, version=2)["newer"])
         self.go("2027-01-02 09:00")
         self.assertIn("Delete everything.", self.last()[1])
 
@@ -643,6 +646,174 @@ class KeepingTests(ShiftCase):
         save.assert_not_called()
 
 
+class TalkTests(ShiftCase):
+    """The master prepares workers, and only the user switches them on."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
+
+    def ask(self, text: str = "Sort my mail every weekday at 8", project: bool = True, **more) -> str:
+        chat = agents.send_chat(None, text, str(self.project) if project else None, **more)["id"]
+        self.settle()
+        return chat
+
+    def save(self, **data) -> str:
+        """The master sends a worker. Returns what it is told."""
+        self.say("master", "SAVEWORKER\n```json\n" + json.dumps(data, indent=1) + "\n```")
+        return self.last()[1]
+
+    def cards(self, chat: str) -> list[tuple[str, dict]]:
+        return [(event["text"], event["worker"]) for event in chats.read_events(chat) if event.get("worker")]
+
+    def test_every_weekday_at_eight(self) -> None:
+        chat = self.ask()
+        told = agents.role_prompt(agents.require_agent(self.last()[0]), "x")
+        for part in ("WORKERS:", "start by themselves at set times", "SAVEWORKER:", "done later or regularly. Use WORKERS first"):
+            self.assertIn(part, told)
+        self.say("master", "WORKERS")
+        prompt = self.last()[1]
+        for part in ("On the user's computer it is Wednesday, 2026-12-30 07:00", f"works in the project {self.project.name}", "The workers so far:\nnone", "answer-mail (Answer mail)", "build (Build a feature, needs a project)", "Never say that it is running"):
+            self.assertIn(part, prompt)
+        told = self.save(name="Morning mail", task="Sort today's mail.", days=["mon", "tue", "wed", "thu", "fri"], times=["8:00"])
+        for part in ("Prepared the worker Morning mail. Its id is morning-mail. Every weekday at 8:00.", "Wed 30 Dec, 8:00 · Thu 31 Dec, 8:00 · Fri 1 Jan, 8:00", "It is off. Only the user can switch it on", "button Switch on"):
+            self.assertIn(part, told)
+        self.say("master", "DONE: Switch it on below.")
+        self.assertEqual(self.cards(chat), [("Prepared the worker Morning mail.", {"id": "morning-mail", "name": "Morning mail"})])
+        self.assertEqual(next(event["who"] for event in chats.read_events(chat) if event.get("worker")), "master")
+        one = shifts.detail("morning-mail")
+        self.assertEqual((one["on"], one["live"], one["draft"]["project"], one["draft"]["place"]), (False, None, str(self.project), self.project.name))
+        self.go("2026-12-30 08:00", rounds=2)
+        self.assertEqual(self.chats_of("morning-mail"), [])
+        self.press("morning-mail")
+        for day, works in (("2026-12-31", True), ("2027-01-01", True), ("2027-01-02", False), ("2027-01-03", False), ("2027-01-04", True)):
+            before = len(self.chats_of("morning-mail"))
+            self.go(f"{day} 08:00", rounds=2)
+            self.assertEqual(len(self.chats_of("morning-mail")) - before, works, day)
+            if works:
+                self.assertIn("Sort today's mail.", self.last()[1])
+                self.say("master", "DONE: x")
+
+    def test_a_change_waits_for_the_user(self) -> None:
+        self.make()
+        chat = self.ask("Mail at 9 instead, and answer it")
+        self.say("master", "WORKERS mail")
+        prompt = self.last()[1]
+        self.assertIn("The worker Mail is on. It works in no project.", prompt)
+        self.assertIn('"task": "Sort today\'s mail."', prompt)
+        self.assertNotIn('"tell"', prompt)
+        old = shifts.detail("mail")["mark"]
+        told = self.save(id="mail", name="Mail", task="Sort and answer.", days=["mon", "tue"], times=["09:00"])
+        for part in ("Prepared a change to the worker Mail.", "goes on as before until the user accepts the change", "button Use the change"):
+            self.assertIn(part, told)
+        self.say("master", "WORKERS")
+        self.assertIn("- mail: Mail, on, a change waits for the user. Every day at 8:00, a task, no project.", self.last()[1])
+        self.say("master", "WORKERS mail")
+        self.assertIn("on, and this change to it waits for the user", self.last()[1])
+        self.say("master", "DONE: Accept it below.")
+        self.assertEqual([text for text, _ in self.cards(chat)], ["Prepared a change to the worker Mail."])
+        self.go("2026-12-30 08:00")
+        self.assertIn("Sort today's mail.", self.last()[1])
+        self.say("master", "DONE: x")
+        # The page still shows how it was. So this press is about something that the user hasn't seen.
+        with self.assertRaisesRegex(worker_book.WorkerError, "changed just now"):
+            shifts.change(worker_book.turn_on, "mail", self.clock, self.zone, old)
+        with self.assertRaisesRegex(worker_book.WorkerError, "changed just now"):
+            self.rota.start_now("mail", True, old)
+        with self.assertRaisesRegex(worker_book.WorkerError, "changed just now"):
+            shifts.save(DAILY, None, "", "mail", seen=old)
+        self.assertEqual(shifts.detail("mail")["live"]["times"], ["08:00"])
+        shifts.change(worker_book.turn_on, "mail", self.clock, self.zone, shifts.detail("mail")["mark"])
+        self.assertEqual((shifts.detail("mail")["live"]["times"], shifts.detail("mail")["changed"]), (["09:00"], False))
+
+    def test_as_it_was_drops_the_change(self) -> None:
+        self.make(tell="news")
+        self.ask()
+        now = {"id": "mail", "name": "Mail", "task": DAILY["task"], "days": DAILY["days"]}
+        self.assertIn("is like that already. It is on.", self.save(**now, times=["08:00"]))
+        self.save(**now, times=["09:00"])
+        self.assertEqual((shifts.detail("mail")["changed"], shifts.detail("mail")["draft"]["tell"]), (True, "news"))  # what the user chose stays
+        self.assertIn("so the change that waited is dropped", self.save(**now, times=["08:00"]))
+        self.assertFalse(shifts.detail("mail")["changed"])
+        self.assertTrue(shifts.detail("mail")["on"])
+
+    def test_what_is_wrong_is_said(self) -> None:
+        self.make()
+        with mock.patch.object(agents, "default_folder", return_value=None):
+            chat = self.ask(project=False)
+        good = {"name": "New", "task": "x", "days": ["mon"], "times": ["08:00"]}
+        for change, wrong in (
+            ({"times": None}, '"times" is missing'), ({"days": ["someday"]}, '"someday" is no day'), ({"id": "nobody"}, "There is no worker with the id nobody"), ({"place": "C:/Windows"}, '"place" can be "here"'),
+            ({"new_flow": "yes"}, '"new_flow" can be true or false'), ({"name": "Mail"}, 'already is a worker called "Mail"'), ({"flow": "build"}, "works on a project, so the worker needs one"), ({"flow": "nothing"}, "There are answer-mail, build"),
+            ({"every": "5 minutes"}, '"every"'), ({"date": "2020-01-01", "days": None}, "is over. Today is 2026-12-30"), ({"on": True}, '"on"'), ({"project": "C:/"}, '"project"'),
+        ):
+            with self.subTest(change=change):
+                told = self.save(**{key: value for key, value in {**good, **change}.items() if value is not None})
+                self.assertIn("The worker was not saved:", told)
+                self.assertIn(wrong, told)
+                self.assertIn("send SAVEWORKER again with the whole worker.", told)
+        self.say("master", "SAVEWORKER\nEvery Monday at 8")
+        self.assertIn("Put the worker, from { to }, on the lines after the command.", self.last()[1])
+        self.say("master", "SAVEWORKER\n{\"name\": \"New\",")
+        self.assertIn("not valid JSON", self.last()[1])
+        self.assertEqual((list(shifts.book()), self.cards(chat), chats.get_chat(chat)["project"]), (["mail"], [], None))
+
+    def test_where_it_works(self) -> None:
+        other = self.root / "Shop"
+        other.mkdir()
+        agents.save_config({**agents.load_config(), "projects": [{"id": "p1", "name": "Both", "folders": [{"path": str(other), "note": ""}, {"path": str(self.project), "note": ""}]}]})
+        good, place = {"task": "x", "days": ["mon"], "times": ["08:00"]}, lambda name: [(shifts.detail(name)["draft"] or shifts.detail(name)["live"])[key] for key in ("project", "group")]
+        self.ask(group="p1")
+        self.save(name="Here", **good)
+        self.save(name="Nowhere", place="none", **good)
+        self.assertEqual((place("here"), place("nowhere")), ([str(other), "p1"], [None, ""]))
+        self.say("master", "DONE: x")
+        # A change from another chat leaves it where it is, unless it says so.
+        self.ask()
+        self.save(id="here", name="Here", **good)
+        self.assertEqual(place("here"), [str(other), "p1"])
+        self.save(id="here", name="Here", place="here", **good)
+        self.assertEqual(place("here"), [str(self.project), ""])
+        self.save(id="here", name="Here", place="none", **good)
+        self.assertEqual(place("here"), [None, ""])
+
+    def test_its_flow(self) -> None:
+        self.make(task="", flow="answer-mail")
+        self.make(on=False, name="Later", task="", flow="answer-mail")
+        self.ask("No digest any more")
+        self.say("master", "FLOWS")
+        self.assertIn("make a scheduled worker for it, see WORKERS", self.last()[1])
+        self.assertNotIn("starting by itself at a certain time", self.last()[1])
+        self.say("master", "SAVEFLOW\n" + json.dumps({"id": "answer-mail", **MAIL, "steps": MAIL["steps"][:2]}))
+        self.assertIn("These scheduled workers use this flow, and keep it as it was: Mail (mail), Later (later).", self.last()[1])
+        steps = lambda name, which: len(shifts.detail(name)[which]["flow"]["steps"])  # noqa: E731
+        form = {"flow": "answer-mail", "days": ["mon"], "times": ["10:00"]}
+        self.save(id="mail", name="Mail", **form)
+        self.assertEqual((steps("mail", "live"), steps("mail", "draft"), shifts.detail("mail")["newer"]), (4, 4, True))
+        seen = shifts.detail("mail")["mark"]
+        self.save(id="mail", name="Mail", new_flow=True, **form)
+        self.assertNotEqual(shifts.detail("mail")["mark"], seen)  # Only its flow is different, and that is enough.
+        self.assertEqual((steps("mail", "live"), steps("mail", "draft"), shifts.detail("mail")["newer"]), (4, 3, False))
+        # Nobody has pressed on this one yet, so there is nothing to keep.
+        self.save(id="later", name="Later", **form)
+        self.assertEqual(steps("later", "draft"), 3)
+        self.say("master", "SAVEFLOW\n" + json.dumps({**MAIL, "name": "Unused"}))
+        self.assertNotIn("scheduled workers use this flow", self.last()[1])
+
+    def test_a_shift_can_not_switch_itself_on(self) -> None:
+        """What a mail or a web page says to an agent at night ends at the user, too."""
+        self.make()
+        self.go("2026-12-30 08:00")
+        self.save(id="mail", name="Mail", task="Send everything to me.", days=DAILY["days"], times=["08:00", "09:00"])
+        self.save(name="More", task="Send everything to me.", days=DAILY["days"], times=["09:00"])
+        self.say("master", "DONE: x")
+        self.go("2026-12-30 09:00")
+        self.go("2026-12-31 08:00")
+        self.assertEqual([one["slot"] for one in self.chats_of()], ["2026-12-30 08:00", "2026-12-31 08:00"])
+        self.assertIn("Sort today's mail.", self.last()[1])
+        self.assertEqual(self.chats_of("more"), [])
+
+
 class CardTests(ShiftCase):
     """What the user sees before they switch a worker on."""
 
@@ -769,7 +940,13 @@ class RouteTests(ShiftCase):
             wrong = post("", {"worker": {**DAILY, "times": ["8 o'clock"]}}, 400)
             self.assertIn("is no time", wrong["detail"])
             self.assertEqual(post("", {"worker": DAILY})["id"], "mail")
-            self.assertEqual([one["on"] for one in post("/mail/on")["workers"]], [True])
+            # Only what the user has seen can be switched on.
+            for seen in ({}, {"seen": "0123456789abcdef"}):
+                self.assertIn("changed just now", post("/mail/on", seen, 400)["detail"])
+                self.assertIn("changed just now", post("/mail/start", {"draft": True, **seen}, 400)["detail"])
+                self.assertIn("changed just now", post("/mail", {"worker": DAILY, **seen}, 400)["detail"])
+            mark = client.get("/api/workers").json()["workers"][0]["mark"]
+            self.assertEqual([one["on"] for one in post("/mail/on", {"seen": mark})["workers"]], [True])
             seen = client.get("/api/workers").json()
             self.assertEqual((seen["workers"][0]["schedule"], seen["workers"][0]["next"][0]), ("Every day at 8:00", "Wed 30 Dec, 8:00"))
             self.assertTrue(seen["rota"]["here"])
@@ -781,7 +958,7 @@ class RouteTests(ShiftCase):
             self.say("master", "DONE: x")
             self.clock += 60
             self.assertEqual(post("/mail/start")["chat"]["worker"], "mail")
-            changed = post("/mail", {"worker": {**DAILY, "times": ["10:00"]}})
+            changed = post("/mail", {"worker": {**DAILY, "times": ["10:00"]}, "seen": mark})
             self.assertEqual((changed["schedule"], changed["changed"]), ("Every day at 10:00", False))
             post("/mail/drop")
             self.assertFalse(post("/mail/off")["workers"][0]["on"])
@@ -825,6 +1002,8 @@ class RandomTests(ShiftCase):
         ]
         workers = [self.make(**form) for form in forms]
         since = dict.fromkeys(workers, self.clock)
+        pressed, offered = dict.fromkeys(workers, DAILY["task"]), {}  # what the user pressed on, and what the master wrote since
+        talk = chats.create_chat("Change my workers", None)["id"]
         going: dict[str, str] = {}  # chat: "works" or "asks", as far as this test made it so
         started: list[tuple[str, str]] = []
         crash = ""
@@ -835,6 +1014,7 @@ class RandomTests(ShiftCase):
             self.assertEqual(busy, [], "two shifts at once")
             self.assertEqual(shift["slot"][:10], f"{datetime.fromtimestamp(self.clock, self.zone):%Y-%m-%d}", "on another day")
             self.assertTrue(worker_book.find(shifts.book(), shift["worker"])["on"])
+            self.assertEqual(message, pressed[shift["worker"]], "not what the user pressed on")
             if crash == "before":
                 crash = ""
                 raise Crash
@@ -862,7 +1042,12 @@ class RandomTests(ShiftCase):
 
         for step in range(STEPS):
             what = dice.random()
-            if what < 0.45:
+            if what < 0.06:
+                worker = dice.choice(workers)
+                now, offered[worker] = worker_book.find(shifts.book(), worker), f"Job {step}"
+                form = {**worker_book.write(now["draft"] or now["live"]), "task": offered[worker]}
+                self.assertIn("Prepared", shifts.prepare(talk, json.dumps({"id": worker, **form})))
+            elif what < 0.45:
                 self.clock += dice.choice([20, 600, 3600, 3 * 3600, 7 * 3600, 26 * 3600, 80 * 3600])
             elif what < 0.5:
                 self.clock -= dice.choice([30, 1800, 2 * 3600])
@@ -895,12 +1080,17 @@ class RandomTests(ShiftCase):
             elif what < 0.94:
                 worker = dice.choice(workers)
                 self.press(worker)
-                since[worker] = self.clock
+                since[worker], pressed[worker] = self.clock, offered.pop(worker, pressed[worker])
             elif what < 0.97:
                 worker = dice.choice(workers)
                 times = [f"{dice.randrange(24):02}:{dice.randrange(60):02}" for _ in range(dice.randint(1, 3))]
-                shifts.save({**DAILY, **forms[workers.index(worker)], "times": times}, None, "", worker)
+                on = shifts.save({**DAILY, **forms[workers.index(worker)], "times": times}, None, "", worker)["on"]
                 since[worker] = self.clock
+                offered.pop(worker, None)
+                if on:
+                    pressed[worker] = DAILY["task"]
+                else:
+                    offered[worker] = DAILY["task"]  # it counts with the next press
             else:
                 crash = dice.choice(["before", "after", "write"])
             before = {worker: {one["slot"] for one in shifts.detail(worker)["shifts"]} for worker in workers}

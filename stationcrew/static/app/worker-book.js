@@ -11,12 +11,12 @@ export const workersNow = () => book?.workers || null;
 export const removedWorkers = () => book?.removed || [];
 export const rotaNow = () => book?.rota || { here: true, late: false };
 export const onWorkers = (fn) => { told.add(fn); return () => told.delete(fn); };
-// what: "on", "off", "drop", "remove" or "restore".
-export const changeWorker = async (id, what) => keep(await api(`workers/${encodeURIComponent(id)}/${what}`, {}));
+// what: "on", "off", "drop", "remove" or "restore". To switch one on, seen says which version the user looked at: its mark.
+export const changeWorker = async (id, what, seen = "") => keep(await api(`workers/${encodeURIComponent(id)}/${what}`, { seen }));
 export const workerDetail = (id) => api(`workers/${encodeURIComponent(id)}`);
-// Resolves to the worker as it is now. fresh: with the flow as it is now, not the worker's own copy.
-export const saveWorker = (worker, { project, group }, id = "", fresh = false) => api(id ? `workers/${encodeURIComponent(id)}` : "workers", { worker, project: project || null, group: group || "", fresh });
-// Resolves to the id of the chat. draft: with the change that waits, or to try a worker that was never on.
-export const startShift = async (id, draft = false) => (await api(`workers/${encodeURIComponent(id)}/start`, { draft })).chat.id;
+// Resolves to the worker as it is now. id and seen: the one that is changed, and its mark. version: to take this version of the flow, not the worker's own copy.
+export const saveWorker = (worker, { project, group }, { id = "", seen = "", version = 0 } = {}) => api(id ? `workers/${encodeURIComponent(id)}` : "workers", { worker, project: project || null, group: group || "", seen, fresh: !!version, version });
+// Resolves to the id of the chat. draft: with the change that waits, or to try a worker that was never on. seen is then its mark.
+export const startShift = async (id, draft = false, seen = "") => (await api(`workers/${encodeURIComponent(id)}/start`, { draft, seen })).chat.id;
 // What saveWorker() takes, from what the server has. An empty list of days would be a mistake there.
 export const written = ({ name, flow, task, days, times, date, tell }) => ({ name, flow: flow?.id, task: task || undefined, days: days.length ? days : undefined, times, date: date || undefined, tell });

@@ -6,11 +6,13 @@ import { showStatus, endOf, questions, silent, signs, pagesOf } from "./status.j
 import { sentTags } from "./tags.js";
 import { turnsOf, worthShowing, timeBar } from "./times.js";
 import { flowCard } from "./flow-card.js";
+import { workerCard } from "./worker-card.js";
 
 // Turns the saved events into what is shown: messages, and one group of runs for agents that worked together.
 export function itemsOf(events, chat) {
   const items = [], cards = [], unanswered = new Map(questions(chat).filter((question) => question.asked).map((question) => [question.asked, question]));
   let group = null, open = [], request = null, begun = false, failed = "", before = null;
+  const workers = new Map(events.filter((e) => e.worker).map((e) => [e.worker.id, e.n]));   // Only the last card of each worker can be used.
   const endAll = (end, at) => { for (const run of open) Object.assign(run, { end, until: at }); open = []; };
   for (const e of events) {
     if (e.kind === "user") { request = e.text; begun = false; failed = ""; } else if (e.kind === "handoff" || e.kind === "result") begun = true;
@@ -45,6 +47,7 @@ export function itemsOf(events, chat) {
       if (run) run.end = "ok";
     }
     const item = { key: `event-${e.n}`, type: e.kind, who: e.who, text: e.text, at: e.at, again: e.again, step: e.step, item: e.item, going: e.going, ok: e.ok, flow: e.flow, goesOn: e.goes_on, task: e.task, plan: e.plan, makes: e.makes };
+    if (e.worker && workers.get(e.worker.id) === e.n) item.worker = e.worker;
     if (e.kind === "user" || e.kind === "answer") item.tags = e.files;
     if (e.kind === "ask") Object.assign(item, { question: e.question, options: e.options });
     if (e.kind === "user" && before?.kind === "ask" && !e.flow) item.told = before.who;
@@ -112,7 +115,7 @@ function makeRuns(actions) {
     }));
   } });
 }
-function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap, onHand, onShow, onFlow, onFlows, place }) {
+function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap, onHand, onShow, onFlow, onFlows, onWorker, onEditWorker, showChat, grown, place }) {
   const who = (name) => el("span", { class: "sr" }, name + ": ");
   if (item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })), sentTags(item.tags, place().chat));
   if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text, item.flow || item.makes !== undefined ? el("p", { class: "with" }, icon("split"), item.flow || (item.makes ? t("flow.change", { name: item.makes }) : t("flow.new"))) : null, sentTags(item.tags, place().chat));
@@ -121,6 +124,7 @@ function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap, onHand,
   if (item.type === "sign") return signCard({ ...item, onSwap, onOpen: () => onOpenRun(item.who[0]) });
   if (item.type === "page") return pageCard({ who: item.who, onHand, onShow });
   if (item.plan) return flowCard({ plan: item.plan, onFlow, onFlows });
+  if (item.worker) return workerCard({ ...item.worker, onWorker, onEdit: onEditWorker, showChat, grown });
   if (item.type === "note") return el("p", { class: "mute" }, item.text);
   if (item.type === "stopped") {
     if (item.end !== "fail") return el("p", { class: "said" }, icon("circle-stop"), el("span", {}, item.text), item.resume ? el("button", { type: "button", class: "tb small", onclick: () => onAnswer(t("job.goOn"), {}, [], true) }, t("toast.resume")) : null);
@@ -158,7 +162,7 @@ export function conversation(actions) {
       for (const item of events ? withTimes(events, chat) : []) {
         const same = item.type === "runs" ? "runs" : item.type === "silent" ? `${item.doing}` : JSON.stringify(item);
         let part = nodes.get(item.key);
-        if (!part || part.same !== same) { part = item.type === "runs" ? makeRuns(actions) : item.type === "time" ? timeBar(item.parts) : makeMessage(item, actions); part.same = same; }
+        if (!part || part.same !== same) { part = item.type === "runs" ? makeRuns(actions) : item.type === "time" ? timeBar(item.parts) : makeMessage(item, { ...actions, grown: () => { if (atEnd) toEnd(); } }); part.same = same; }
         part.draw?.(item);
         next.set(item.key, part);
       }

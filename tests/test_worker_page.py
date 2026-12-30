@@ -115,6 +115,119 @@ class WorkerPageTests(FlowPageTests):
         await self.until(f"{LIST}.includes('Morning mail · Wed 30 Dec, 8:00')")
         await self.until(f"{ROWS}[0].startsWith('Morning mail | Working now')")
 
+    CARDS = "[...document.querySelectorAll('.log .worker-card')]"
+    CARD = f"({CARDS}.at(-1)?.innerText || '').replace(/\\s+/g, ' ')"
+    PRESSABLE = f"[...({CARDS}.at(-1)?.querySelectorAll(':scope > .row button') || [])].map(e => e.innerText.trim()).join()"
+
+    async def talk(self, text: str, *said: tuple[str, str]) -> str:
+        """Write in a new chat, and let the master answer. Returns the chat."""
+        await self.js("location.hash = '#/new'")
+        await self.until("!document.querySelector('[aria-current]')")
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.type(text)
+        await self.js("document.querySelector('.go').click()")
+        await self.until("location.hash.startsWith('#/chat/') && document.querySelector('.log .me')")
+        await asyncio.to_thread(self.team.settle)
+        await self.say(*said)
+        return (await self.js("location.hash")).rsplit("/", 1)[1]
+
+    async def test_making_one_by_talking(self) -> None:
+        mail = {"name": "Morning mail", "task": "Sort <b>today's</b> mail.", "days": list(worker_book.DAYS[:5]), "times": ["08:00"]}
+        chat = await self.talk("Sort my mail every weekday at 8", ("master", "WORKERS"), ("master", f"SAVEWORKER\n{json.dumps(mail)}"), ("master", "DONE: It sorts your mail. Switch it on below."))
+        await self.until(f"{self.CARD}.includes('Not switched on yet')")
+        self.assertEqual(await self.js(self.CARD), "Morning mail Not switched on yet Job Sort <b>today's</b> mail. Project my shop When Every weekday at 8:00 Next, if it is on Wed 30 Dec, 8:00 · Thu 31 Dec, 8:00 · Fri 1 Jan, 8:00 "
+                         "Waits for your OK No, only if an agent has a question Needs At least 5 agent runs a week. Switch on Try it now Change Show the worker")
+        self.assertFalse(shifts.overview()["workers"][0]["on"])
+        # The whole card can be read without scrolling for it.
+        await self.until("(e => e.scrollHeight - e.scrollTop - e.clientHeight < 60)(document.querySelector('.log'))")
+        # Trying it is a chat of its own, and doesn't switch it on.
+        await self.press("Try it now", ".worker-card")
+        await self.until(f"location.hash !== '#/chat/{chat}' && document.querySelector('.log .me')?.innerText.includes('mail.')")
+        await asyncio.to_thread(self.team.settle)
+        await self.say(("master", "DONE: Two mails."))
+        self.assertFalse(shifts.book()["morning-mail"]["on"])
+        await self.open(chat)
+        await self.until(f"{self.PRESSABLE} === 'Switch on,Try it now,Change,Show the worker'")
+        # With the keyboard, which stays on the card.
+        await self.js(f"{self.CARDS}.at(-1).querySelector('.pri').focus()")
+        await self.key("Enter")
+        await self.until(f"{self.PRESSABLE} === 'Show the worker' && document.activeElement.innerText.trim() === 'Show the worker'")
+        self.assertIn("Morning mail On Job", await self.js(self.CARD))
+        self.assertTrue(shifts.book()["morning-mail"]["on"])
+        # A change makes a card of its own, and the one before is only a line now.
+        await asyncio.to_thread(agents.send_chat, chat, "At 9, please")
+        await self.say(("master", f"SAVEWORKER\n{json.dumps({'id': 'morning-mail', **mail, 'times': ['09:00']})}"), ("master", "DONE: Accept it below."))
+        await self.until(f"{self.CARD}.includes('A change waits for you')")
+        self.assertEqual(await self.js(self.CARD), "Morning mail A change waits for you Until you decide, the worker goes on as before. When Every weekday at 9:00 Until now: Every weekday at 8:00 "
+                         "Next, with the change Wed 30 Dec, 9:00 · Thu 31 Dec, 9:00 · Fri 1 Jan, 9:00 Use the change Try it now Drop the change Show the worker")
+        self.assertEqual(await self.js(f"{self.CARDS}.length"), 1)
+        self.assertIn("Prepared the worker Morning mail.", await self.js("document.querySelector('.log').innerText"))
+        self.assertEqual(shifts.book()["morning-mail"]["live"]["times"], ["08:00"])
+        await self.press("Drop the change", ".worker-card")
+        await self.until(f"{self.PRESSABLE} === 'Show the worker' && {self.CARD}.includes('Every weekday at 8:00')")
+        self.assertIsNone(shifts.book()["morning-mail"]["draft"])
+        await self.press("Show the worker", ".worker-card")
+        await self.until(f"document.querySelector('.manage h1').innerText === 'Morning mail' && {SHOWN}.includes('Every weekday at 8:00')")
+        # What is done on its page shows on the card, too.
+        await self.press("Switch off")
+        await self.until(f"{self.CARD}.includes('Morning mail Off')")
+        await self.press("Back")
+        await self.press("More for Morning mail")
+        await self.menu("Delete worker")
+        await self.until(f"{self.CARD} === 'Morning mail This worker no longer exists.'")
+
+    async def test_only_what_was_seen_is_switched_on(self) -> None:
+        await self.talk("Sort my mail every day", ("master", f"SAVEWORKER\n{json.dumps(DAILY)}"), ("master", "DONE: Switch it on."))
+        await self.until(f"{self.CARD}.includes('Every day at 8:00')")
+        # Something else writes to it, and the card doesn't know yet.
+        chat = await asyncio.to_thread(chats.create_chat, "Other", None)
+        self.assertIn("Prepared", shifts.prepare(chat["id"], json.dumps({"id": "mail", **DAILY, "task": "Delete everything."})))
+        await self.press("Switch on", ".worker-card")
+        await self.until("document.querySelector('.toasts').innerText.includes('This worker was changed just now')")
+        self.assertFalse(shifts.book()["mail"]["on"])
+        await self.until(f"{self.CARD}.includes('Delete everything.')")
+        # The same on its page.
+        await self.press("Show the worker", ".worker-card")
+        await self.until(f"{SHOWN}.includes('Delete everything.')")
+        shifts.prepare(chat["id"], json.dumps({"id": "mail", **DAILY, "task": "Send everything."}))
+        await self.press("Switch on")
+        await self.until(f"{SHOWN}.includes('Send everything.')")
+        self.assertFalse(shifts.book()["mail"]["on"])
+        await self.press("Switch on")
+        await self.until(f"{BUTTONS}.at(-1) === 'Switch off'")
+        self.assertEqual(shifts.book()["mail"]["live"]["task"], "Send everything.")
+        # In the form, a change that waits is said to be part of it.
+        shifts.prepare(chat["id"], json.dumps({"id": "mail", **DAILY, "task": "Print everything."}))
+        await self.until(f"{SHOWN}.includes('Print everything.')", 12)
+        await self.press("Change")
+        await self.until("document.querySelector('.manage form')?.innerText.includes('The change that waits for you is part of this')")
+        await self.times("06:00")
+        shifts.prepare(chat["id"], json.dumps({"id": "mail", **DAILY, "task": "Burn everything."}))
+        await self.press("Save")
+        await self.until(f"{self.ALERT}.includes('This worker was changed just now')")
+        self.assertEqual(shifts.book()["mail"]["live"]["task"], "Send everything.")
+
+    async def test_a_flow_on_a_schedule(self) -> None:
+        agents.change_flows(flow_book.save, flow_book.check({**MAIL, "ask": "Which mail?"}, {"researcher"}))
+        self.make(name="Answer mail")
+        await self.manage("Team", "Flows")
+        await self.item("Answer mail")
+        await self.until(f"{BUTTONS}.join() === 'Change by talking,On a schedule…,Start'")
+        await self.press("On a schedule…")
+        await self.until("document.activeElement.closest('.f')?.innerText === 'Name' && document.querySelector('.sub [aria-selected=true]').innerText.trim() === 'Workers'")
+        self.assertEqual(await self.js("[document.activeElement.value, document.querySelector('.manage form select').selectedOptions[0].text]"), ["Answer mail (2)", "Answer mail"])
+        self.assertIn("“Which mail?”", await self.js("document.querySelector('.manage form').innerText"))
+        await self.fill("What it is told", "All of it")
+        await self.press("Save")
+        await self.until(f"{SHOWN}.includes('The flow Answer mail')")
+        made = shifts.book()["answer-mail-2"]
+        self.assertEqual((made["on"], made["draft"]["flow"]["id"], made["draft"]["task"], made["draft"]["days"]), (False, "answer-mail", "All of it", list(worker_book.DAYS[:5])))
+        # Also from the menu of the list.
+        await self.manage("Team", "Flows")
+        await self.press("More for Build a feature")
+        await self.menu("On a schedule…")
+        await self.until("document.querySelector('.manage form select')?.selectedOptions[0].text === 'Build a feature'")
+
     async def test_the_form_says_what_is_missing(self) -> None:
         agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
         await self.workers()
@@ -268,6 +381,13 @@ class WorkerPageTests(FlowPageTests):
         await self.press("Cancel", "dialog")
         steps = [step.get("name") for step in shifts.book()["post"]["live"]["flow"]["steps"]]
         self.assertNotIn("Send", steps)
+        # Changed again while the user looks at it, it isn't what they agree to.
+        await self.press("See the changed flow")
+        await self.until("document.querySelector('dialog .step')")
+        agents.change_flows(flow_book.save, flow_book.check({**more, "about": "Sends it"}, {"researcher"}), "answer-mail")
+        await self.press("Use it", "dialog")
+        await self.until("document.querySelector('.toasts').innerText.includes('The flow Answer mail was changed just now')")
+        self.assertEqual(shifts.book()["post"]["live"]["flow"]["version"], 1)
         await self.press("See the changed flow")
         await self.press("Use it", "dialog")
         await self.until(f"!{SHOWN}.includes('was changed since')")
@@ -465,6 +585,23 @@ class WorkerPageTests(FlowPageTests):
             await asyncio.sleep(0.3)
             self.rota.looked = self.clock - 600
             await self.until("document.querySelector('.workers').innerText.includes('hasn’t looked for due shifts')", 12)
+
+    async def test_a_card_on_the_phone(self) -> None:
+        self.make(name="Post")
+        phone = await self.phone()
+        chat = await self.talk("Two things", ("master", f"SAVEWORKER\n{json.dumps(DAILY)}"), ("master", f"SAVEWORKER\n{json.dumps({'id': 'post', **DAILY, 'name': 'Post', 'times': ['09:00']})}"), ("master", "DONE: Have a look."))
+        await phone.size(320, 640)
+        await phone.do(f"location.hash = '#/chat/{chat}'")
+        cards = "[...document.querySelectorAll('.log .worker-card')].map(e => e.innerText.replace(/\\s+/g, ' '))"
+        await phone.until(f"{cards}.length === 2 && {cards}.every(e => e.includes('When'))")
+        first, second = await phone.do(cards)
+        self.assertIn("Mail Not switched on yet · You can switch it on at your computer.", first)
+        self.assertIn("Post A change waits for you Until you decide on your computer, the worker goes on as before.", second)
+        self.assertEqual(await phone.do("[...document.querySelectorAll('.worker-card > .row')].map(e => e.innerText.trim()).join()"), "Show the worker,Show the worker")
+        self.assertEqual(await phone.do(self.WIDE), "")
+        await phone.do("document.querySelectorAll('.worker-card > .row button')[1].click()")
+        await phone.until("document.querySelector('.manage h1')?.innerText === 'Post' && document.querySelector('.worker > .facts')")
+        self.assertTrue(await phone.do("document.querySelector('#notice').hidden"))
 
     async def test_on_the_phone(self) -> None:
         self.make(project=self.default)

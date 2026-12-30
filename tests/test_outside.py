@@ -191,7 +191,7 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await phone.post(f"/api/workers{path}", json=body, headers={"origin": FAR})).status_code, 403, path)
         with mock.patch.object(shifts.rota, "start_now", return_value=chats.create_chat("x", None)["id"]) as start:
             self.assertEqual((await phone.post("/api/workers/mail/start", json={}, headers={"origin": FAR})).status_code, 200)
-        self.assertEqual(start.call_args.args, ("mail", False))
+        self.assertEqual(start.call_args.args, ("mail", False, None))
         self.assertEqual((await phone.post("/api/workers/mail/off", headers={"origin": FAR})).json()["workers"][0]["on"], False)
 
     async def test_nobody_can_shut_the_door(self) -> None:

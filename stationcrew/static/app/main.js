@@ -665,7 +665,7 @@ function build() {
   const start = startView({ onChoose: pickFolder, onProject: newProject, onPick: (button) => menuOpen() ? closeMenu() : projectMenu(button), onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };
   down = downScreen({ onTry: () => tick(true) });
-  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, onFlow: toFlow, onFlows: () => openManage("team", "flows"), place: () => placeOf() });
+  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, onFlow: toFlow, onFlows: () => openManage("team", "flows"), onWorker: windowId ? (id) => toMain(`#/worker/${encodeURIComponent(id)}`) : showWorker, onEditWorker: windowId || AWAY ? null : (id) => openManage("team", "workers", { edit: id }), showChat, place: () => placeOf() });
   docked = dock({ onAnswer: answerHere, onOpen: toChat, place: () => placeOf() });
   work = workArea({ group: groupNow, narrow: () => !roomy(), onBack: leave, onChange: draw, onEmpty: () => { if (forTabs) { leave(); return; } side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onAct: act, onGive: giveMenu, onQuestion: (who) => { if (isDocked() || !roomy()) toChat(); log.focusCard(who); }, onFile: (path) => work.openFile(path), onTag: addTag });
   manage = manageArea({ onChange: () => {

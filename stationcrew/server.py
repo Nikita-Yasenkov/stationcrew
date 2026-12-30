@@ -565,6 +565,8 @@ class WorkerBody(BaseModel):
     project: str | None = None
     group: str = ""
     fresh: bool = False  # Take the flow as it is now, not the copy that the worker has.
+    version: int = 0  # Then also which version of it the user saw.
+    seen: str = ""  # The mark of the worker that the user changed, see worker_book.same.
 
 
 @app.post("/api/workers")
@@ -574,24 +576,29 @@ def post_worker(body: WorkerBody) -> dict:
 
 @app.post("/api/workers/{worker_id}")
 def post_worker_change(worker_id: str, body: WorkerBody) -> dict:
-    return shifts.save(body.worker, body.project, body.group, worker_id, body.fresh)
+    return shifts.save(body.worker, body.project, body.group, worker_id, body.fresh, body.seen, body.version)
 
 
 class WorkerStartBody(BaseModel):
     draft: bool = False  # Try the change that waits, or a worker that was never on.
+    seen: str = ""  # Its mark, if it is a draft.
 
 
 @app.post("/api/workers/{worker_id}/start")
 def post_worker_start(worker_id: str, body: WorkerStartBody, request: Request) -> dict:
     if body.draft and request.scope.get("outside"):
         raise HTTPException(403, "A worker can only be tried on the computer that runs stationcrew.")
-    return {"chat": chats.get_chat(shifts.rota.start_now(worker_id, body.draft))}
+    return {"chat": chats.get_chat(shifts.rota.start_now(worker_id, body.draft, body.seen if body.draft else None))}
+
+
+class WorkerSeenBody(BaseModel):
+    seen: str = ""  # To switch it on: the mark of what the user has seen.
 
 
 @app.post("/api/workers/{worker_id}/{what}")
-def post_worker_state(worker_id: str, what: Literal["on", "off", "drop", "remove", "restore"]) -> dict:
+def post_worker_state(worker_id: str, what: Literal["on", "off", "drop", "remove", "restore"], body: WorkerSeenBody | None = None) -> dict:
     if what == "on":
-        shifts.change(worker_book.turn_on, worker_id, shifts.rota.now(), shifts.rota.zone)
+        shifts.change(worker_book.turn_on, worker_id, shifts.rota.now(), shifts.rota.zone, body.seen if body else "")
     else:
         shifts.change({"off": worker_book.turn_off, "drop": worker_book.drop_draft, "remove": worker_book.remove, "restore": worker_book.restore}[what], worker_id)
     return shifts.overview()

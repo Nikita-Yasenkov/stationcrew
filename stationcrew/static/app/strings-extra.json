@@ -284,6 +284,7 @@
   "flow.returned": "{agent} sent it back",
   "flow.round": "Round {n}",
   "flow.said": "You: {text}",
+  "flow.schedule": "On a schedule…",
   "flow.sent.many": "sent it back to {step} {n} times",
   "flow.sent.one": "sent it back to {step} once",
   "flow.side": "At the same time",
@@ -682,6 +683,7 @@
   "worker.does": "What it does",
   "worker.drop": "Drop the change",
   "worker.dropTime": "Remove this time",
+  "worker.dropped": "The change is dropped",
   "worker.dueNext": "Due next",
   "worker.edit": "Change",
   "worker.elsewhere": "Another stationcrew on this computer starts the shifts, not this one.",
@@ -723,6 +725,7 @@
   "worker.offOver": "Its day is over",
   "worker.often": "How often",
   "worker.on": "On",
+  "worker.onAway": "You can switch it on at your computer.",
   "worker.once": "Once",
   "worker.page": "A worker starts a flow or a task by itself, at the times you choose. The computer has to be awake then, and stationcrew has to be running.",
   "worker.past": "That time is over. Choose a later one.",
@@ -762,5 +765,6 @@
   "worker.weekly": "Every week",
   "worker.when": "When",
   "worker.with": "Next, with the change",
+  "worker.withChange": "The change that waits for you is part of this, also in its flow. Saving accepts it, too.",
   "worker.would": "Next, if it is on"
 }

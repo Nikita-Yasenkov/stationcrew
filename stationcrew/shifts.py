@@ -250,8 +250,8 @@ class Rota:
             if chat["id"] in old and outcome(chat, loops.get(chat["id"])) not in GOING:
                 chats.update_chat(chat["id"], archived=True)
 
-    def start_now(self, worker_id: str, draft: bool = False) -> str:
-        """The user starts a shift. draft: with the change that waits, or to try a worker that was never on. Returns the chat."""
+    def start_now(self, worker_id: str, draft: bool = False, seen: str | None = None) -> str:
+        """The user starts a shift. draft: with the change that waits, or to try a worker that was never on. seen: see worker_book.same. Returns the chat."""
         with LOCK:
             if not self.hold():
                 raise worker_book.WorkerError("Another stationcrew on this computer looks after the workers. Start the shift there.")
@@ -261,6 +261,7 @@ class Rota:
             form = worker["draft"] or worker["live"] if draft else worker["live"]
             if not form:
                 raise worker_book.WorkerError("This worker was never switched on.")
+            worker_book.same(form, seen)
             _refresh(state)
             now = self.now()
             one = state.setdefault(worker_id, {"settled": now, "shifts": []})
@@ -332,7 +333,7 @@ def _card(form: dict[str, Any], now: float, zone: Any, others: list[dict[str, An
     seen = {**flows.offered([flow], set(live), set(agents.team_agents()) - set(live))[0], "version": flow["version"]} if flow else None
     crew = [agent for agent in live.values() if agents.is_orchestrator(agent) or (flow and agent["name"] in flows.agents_of(flow))]
     return {
-        **form, "flow": seen, "place": place, "schedule": worker_book.schedule_text(form),
+        **form, "flow": seen, "mark": worker_book.mark(form), "place": place, "schedule": worker_book.schedule_text(form),
         "next": [worker_book.slot_text(slot.name) for slot in worker_book.coming(form, now, zone=zone)],
         # At least, as a flow says it. In a week, or altogether if it works on one date only.
         "runs": max(1, seen["runs"] if seen else 1) * len(form["times"]) * (len(form["days"]) or 1),
@@ -349,6 +350,7 @@ def _summary(worker: dict[str, Any], one: dict[str, Any], now: float, zone: Any)
     return {
         **{key: worker[key] for key in ("id", "on", "off")}, "changed": bool(worker["live"] and worker["draft"]),
         "fresh": not worker["live"],  # it was never on
+        "mark": worker_book.mark(worker["draft"] or worker["live"]),  # of what would be switched on
         "name": form["name"], "flow": form["flow"] and form["flow"]["name"], "flow_id": form["flow"] and form["flow"]["id"],
         "project": form["project"], "group": form["group"], "place": _place(form)[0],
         "schedule": worker_book.schedule_text(form), "next": [worker_book.slot_text(slot.name) for slot in coming], "due": coming[0].at if coming else None,
@@ -410,15 +412,107 @@ def news() -> list[dict[str, Any]]:
     return [{**item, "title": (known[item["worker"]]["live"] or known[item["worker"]]["draft"])["name"]} for item in out]
 
 
-def save(data: Any, project: str | None, group: str, worker_id: str = "", fresh: bool = False) -> dict[str, Any]:
-    """What the user wrote on the page. fresh: take the flow as it is now, not the worker's copy of it."""
+def _checked(data: Any, project: str | None, group: str, old: dict[str, Any] | None, fresh: bool) -> dict[str, Any]:
+    """What was written, in the form that is kept. fresh: take the flow as it is now, not the worker's copy of it."""
     if group:
         project = agents.main_folder(group)
-    folder, now = str(agents.check_folder(project)) if project else None, rota.now()
-    old = worker_book.find(book(), worker_id) if worker_id else None
+    folder = str(agents.check_folder(project)) if project else None
     kept = None if fresh or not old else (old["draft"] or old["live"])["flow"]  # as on the page, where a change that waits comes first
-    form = worker_book.check(data, now, agents.flows_book(), folder, group, kept, rota.zone)
-    return detail(change(worker_book.save, form, worker_id, by_user=True, now=now)["id"])
+    return worker_book.check(data, rota.now(), agents.flows_book(), folder, group, kept, rota.zone)
+
+
+def save(data: Any, project: str | None, group: str, worker_id: str = "", fresh: bool = False, seen: str | None = None, version: int | None = None) -> dict[str, Any]:
+    """What the user wrote on the page. seen: what they changed, see worker_book.same. version: with fresh, the one of the flow that they saw."""
+    old = worker_book.find(book(), worker_id) if worker_id else None
+    if old:
+        worker_book.same(old["draft"] or old["live"], seen)
+    form = _checked(data, project, group, old, fresh)
+    if fresh and form["flow"] and version not in (None, form["flow"]["version"]):
+        raise worker_book.WorkerError(f"The flow {form['flow']['name']} was changed just now. Look at it again first.")
+    return detail(change(worker_book.save, form, worker_id, by_user=True, now=rota.now())["id"])
+
+
+# --- by talking ---------------------------------------------------------------------
+
+
+def _here(chat_id: str) -> tuple[str | None, str]:
+    """The project of this chat, and its id if it has several folders."""
+    chat = chats.get_chat(chat_id)
+    return chat.get("project"), chat["group"] if agents.find_project(agents.load_config(), chat.get("group")) else ""
+
+
+def _job(form: dict[str, Any]) -> str:
+    return f"the flow {form['flow']['id']}" if form["flow"] else "a task"
+
+
+def guide(chat_id: str, worker_id: str = "") -> str:
+    """The master's WORKERS: how to write one, and which there are."""
+    now, (project, group), kept = datetime.fromtimestamp(rota.now(), rota.zone), _here(chat_id), book()
+    here, workers = _place({"project": project, "group": group})[0], worker_book.all_workers(kept)
+    out = [worker_book.GUIDE, f"On the user's computer it is {worker_book.DAY_NAMES[now.weekday()]}, {now:%Y-%m-%d %H:%M}. This chat {f'works in the project {here}' if here else 'has no project'}."]
+    out.append("The saved flows: " + ("; ".join(f"{flow['id']} ({flow['name']}{', needs a project' if flow.get('project') else ''})" for flow in flow_book.all_flows(agents.flows_book())) or "none") + ".")
+    if one := worker_book.find(kept, worker_id) if worker_id else None:
+        form = one["draft"] or one["live"]
+        state = "off" if not one["on"] else "on, and this change to it waits for the user" if one["draft"] else "on"
+        written = {"id": worker_id, **{key: value for key, value in worker_book.write(form).items() if key != "tell"}}
+        out.append(f"The worker {form['name']} is {state}. It works in {_place(form)[0] or 'no project'}. This is how it is written:\n{json.dumps(written, indent=1, ensure_ascii=False)}")
+        return "\n\n".join(out)
+    if worker_id:
+        out.append(f"There is no worker with the id {worker_id}.")
+    rows = [(one, one["live"] or one["draft"]) for one in workers]
+    out.append("The workers so far:\n" + ("\n".join(
+        f"- {one['id']}: {form['name']}, {'on' if one['on'] else 'off'}{', a change waits for the user' if one['live'] and one['draft'] else ''}. {worker_book.schedule_text(form)}, {_job(form)}, {_place(form)[0] or 'no project'}." for one, form in rows
+    ) or "none"))
+    return "\n\n".join(out)
+
+
+def prepare(chat_id: str, text: str) -> str:
+    """The master's SAVEWORKER. Nothing it writes ever starts by itself before the user has pressed. The chat shows it as a card."""
+    try:
+        data = flow_book.read(text, "worker")
+        worker_id, place, fresh = (data.pop(key, None) for key in ("id", "place", "new_flow"))
+        old = worker_book.find(book(), str(worker_id)) if worker_id else None
+        if worker_id and not old:
+            raise worker_book.WorkerError(f"There is no worker with the id {worker_id}. Leave \"id\" out for a new one.")
+        if place not in (None, "", "here", "none"):
+            raise worker_book.WorkerError("\"place\" can be \"here\", for the project of this chat, or \"none\".")
+        if fresh not in (None, True, False):
+            raise worker_book.WorkerError("\"new_flow\" can be true or false.")
+        before = old and (old["draft"] or old["live"])
+        where = (None, "") if place == "none" else _here(chat_id) if place == "here" or not before else (before["project"], before["group"])
+        if before:
+            data.setdefault("tell", before["tell"])
+        # A worker that was never on has no flow yet that the user has pressed on.
+        form = _checked(data, *where, old, bool(fresh) or not (old and old["live"]))
+        if old and old["live"] == form:
+            if old["draft"]:
+                change(worker_book.drop_draft, old["id"])
+            return f"The worker {form['name']} is like that already{', so the change that waited is dropped' if old['draft'] else ''}. It is {'on' if old['on'] else 'off'}."
+        made = change(worker_book.save, form, old["id"] if old else "")
+    except (flow_book.FlowError, worker_book.WorkerError, agents.AgentError) as exc:
+        return f"The worker was not saved:\n{exc}\n\nPut that right, and send {agents.command_name('saveworker')} again with the whole worker."
+    result = f"Prepared {'a change to ' if made['on'] else ''}the worker {form['name']}."
+    chats.append_event(chat_id, "note", "master", result, worker={"id": made["id"], "name": form["name"]})
+    times = " · ".join(worker_book.slot_text(slot.name) for slot in worker_book.coming(form, rota.now(), zone=rota.zone))
+    waits = (
+        "It is on, and goes on as before until the user accepts the change. They see what would be different on a card above your answer, with the button Use the change"
+        if made["on"] else "It is off. Only the user can switch it on, and they see it as a card above your answer, with the button Switch on"
+    )
+    return (
+        f"{result} Its id is {made['id']}. {worker_book.schedule_text(form)}. The next times would be {times}. {waits}. So don't repeat all of it. "
+        "Tell them in a sentence or two what it does and when, what you assumed, and that they have to press that button."
+    )
+
+
+def keeping(flow: dict[str, Any]) -> str:
+    """For the master, who has changed this flow: which workers still have it as it was."""
+    forms = [(one["id"], one["draft"] or one["live"]) for one in worker_book.all_workers(book())]
+    if not (old := [f"{form['name']} ({worker_id})" for worker_id, form in forms if form["flow"] and form["flow"]["id"] == flow["id"] and form["flow"]["version"] != flow["version"]]):
+        return ""
+    return (
+        f" These scheduled workers use this flow, and keep it as it was: {', '.join(old)}. If the user wants the change there, too, look at each with "
+        f"{agents.command_name('workers')} and its id, and send it again with {agents.command_name('saveworker')} and \"new_flow\": true. Otherwise tell them."
+    )
 
 
 def flow_is_gone(flow_id: str) -> None:

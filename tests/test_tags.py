@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 from stationcrew import agents  # noqa: E402
 from stationcrew import chats  # noqa: E402
 from stationcrew import tags  # noqa: E402
+from stationcrew import team  # noqa: E402
 import test_chats  # noqa: E402
 
 
@@ -233,6 +234,13 @@ class RequestTests(unittest.TestCase):
         file = next(Path(self.root).rglob("TASK.md"))
         self.assertIn(str(file), started[0])
         self.assertIn("one\n  zwei_drei", file.read_text(encoding="utf-8"))
+        # A long memory fills the command on its own. Then the instructions are in the file, too.
+        team.write_memory("Never touch the database. " * 300, agents.require_agent(name)["project"])
+        with mock.patch.object(agents, "which_runtime", side_effect=lambda runtime: runtime), mock.patch.object(agents.subprocess, "Popen", side_effect=popen), self.assertRaisesRegex(OSError, "not started"):
+            test_chats.RUN_TURN(name, prompt)
+        self.assertIn("Your instructions and your message are in the file", started[1])
+        self.assertIn("one\n  zwei_drei", file.read_text(encoding="utf-8"))
+        self.assertIn("Never touch the database.", file.read_text(encoding="utf-8"))
 
     def test_a_file_that_is_gone_stops_the_message(self) -> None:
         Path(self.file).unlink()

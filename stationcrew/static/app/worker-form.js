@@ -2,7 +2,7 @@
 import { t, el, icon, iconButton, setText, leaf } from "./util.js";
 import { field, input, area, select, choice, editor } from "./form.js";
 import { flowsNow } from "./flow-book.js";
-import { saveWorker, written } from "./worker-book.js";
+import { saveWorker, workersNow, written } from "./worker-book.js";
 
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], MOST = 24;   // times a day, as in worker_book.py
 const dayName = (n, weekday) => new Date(2024, 0, 1 + n).toLocaleDateString("en", { weekday });   // the 1st was a Monday
@@ -40,12 +40,21 @@ function timesField(times) {
   return { node, get: () => [...new Set([...list.querySelectorAll("input")].map((one) => one.value).filter(Boolean))].sort() };
 }
 
-// old: the worker's card, see _card in shifts.py. Without one, a new worker. onSaved(worker) gets it as it is now.
-export function workerForm({ old, id = "", on = false, places, here, onSaved }) {
-  const name = input({ value: old?.name || "", required: true, maxlength: 60 });
+// A name that no worker has yet.
+function freeName(name) {
+  const taken = new Set((workersNow() || []).map((one) => one.name.toLowerCase()));
+  let free = name;
+  for (let n = 2; taken.has(free.toLowerCase()); n += 1) free = `${name.slice(0, 54)} (${n})`;
+  return free;
+}
+
+// old: the worker's card, see _card in shifts.py. Without one, a new worker, for the flow with the id flowId if there is one. on: it is
+// on, and waiting: with a change that the user hasn't accepted. onSaved(worker) gets it as it is now.
+export function workerForm({ old, id = "", on = false, waiting = false, flowId = "", places, here, onSaved }) {
+  const first = flowsNow().find((one) => one.id === flowId), name = input({ value: old?.name || (first ? freeName(first.name) : ""), required: true, maxlength: 60 });
   // A flow that was deleted since is still there for this worker, because it has a copy.
   const flows = flowsNow().map((flow) => [flow.id, flow.name]), lost = old?.flow && !flows.some(([key]) => key === old.flow.id);
-  const flow = select([["", t("worker.noFlow")], ...flows, ...(lost ? [[old.flow.id, t("worker.lostFlow", { name: old.flow.name })]] : [])], old?.flow?.id || "", { onchange: draw });
+  const flow = select([["", t("worker.noFlow")], ...flows, ...(lost ? [[old.flow.id, t("worker.lostFlow", { name: old.flow.name })]] : [])], old?.flow?.id || first?.id || "", { onchange: draw });
   const chosen = () => flowsNow().find((one) => one.id === flow.value) || (old?.flow?.id === flow.value ? old.flow : null);
   const task = area(old?.task || "", { rows: 5, maxlength: 20000, placeholder: t("worker.taskBox") }), told = field("", task, " "), [label, , note] = told.children;
   // A project that is gone stays in the list while the worker still names it.
@@ -73,13 +82,13 @@ export function workerForm({ old, id = "", on = false, places, here, onSaved }) 
     days: once ? [] : [...days.querySelectorAll("input:checked")].map((one) => one.value), tell: old?.tell,
   });
   return { title: old?.name || t("worker.new"), first: name, ...editor([
-    on ? el("p", { class: "mute" }, t("worker.counts")) : null, field(t("agent.name"), name), field(t("worker.does"), flow), told, field(t("worker.place"), place, t("worker.placeNote")),
+    on ? el("p", { class: "mute" }, [t("worker.counts"), waiting ? t("worker.withChange") : ""].filter(Boolean).join(" ")) : null, field(t("agent.name"), name), field(t("worker.does"), flow), told, field(t("worker.place"), place, t("worker.placeNote")),
     el("div", { class: "f" }, el("b", { "aria-hidden": "true" }, t("worker.often")), often), days, day, times.node,
   ], { isNew: !old, values: () => [written(values()), place.value], save: async () => {
     const all = values();
     if (!once && !all.days.length) throw new Error(t("worker.pickDay"));
     if (all.flow?.project && !place.value) throw new Error(t("flow.noProject") + ".");
     if (once && new Date(`${all.date}T${all.times.at(-1)}`) <= new Date()) throw new Error(t("worker.past"));
-    onSaved(await saveWorker(written(all), rows.find(([one]) => one === place.value)?.[2] || {}, id));
+    onSaved(await saveWorker(written(all), rows.find(([one]) => one === place.value)?.[2] || {}, { id, seen: old?.mark }));
   } }) };
 }

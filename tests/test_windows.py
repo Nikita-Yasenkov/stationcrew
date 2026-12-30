@@ -17,7 +17,7 @@ for folder in (ROOT, ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from stationcrew import browser, chats, server, terminals, views  # noqa: E402
+from stationcrew import browser, chats, server, shifts, terminals, views  # noqa: E402
 from test_workspace import PageTests  # noqa: E402
 
 
@@ -268,6 +268,26 @@ class WindowTests(PageTests):
         await self.wait_for(lambda: not self.others(), 12)
         await self.until(f"!{self.LIST}.length")
 
+
+    async def test_a_worker_in_the_chat_of_a_window(self) -> None:
+        await self.begin()
+        made = shifts.save({"name": "Mail", "task": "Sort it.", "days": ["mon"], "times": ["08:00"]}, None, "")
+        chats.append_event("1", "note", "master", "Prepared the worker Mail.", worker={"id": made["id"], "name": "Mail"})
+        await self.press_on("document.querySelectorAll('.top .pick')[1]")
+        item = "[...document.querySelectorAll('[role=menu] button')].find(e => e.innerText.trim() === 'Open in its own window')"
+        await self.until(item)
+        await self.press_on(item)
+        page = await self.other()
+        buttons = "[...document.querySelectorAll('.worker-card > .row button')].map(e => e.innerText.trim()).join()"
+        await self.see(page, f"{buttons} === 'Switch on,Try it now,Show the worker'")  # there is no form in this window
+        press = "[...document.querySelectorAll('.worker-card button')].find(e => e.innerText.trim() === '{}')"
+        await self.press_on(press.format("Switch on"), page)
+        await self.see(page, f"{buttons} === 'Show the worker'")
+        self.assertTrue(shifts.book()["mail"]["on"])
+        # Its page is in the main window.
+        await self.press_on(press.format("Show the worker"), page)
+        await self.until("document.querySelector('.manage h1')?.innerText === 'Mail' && document.querySelector('.worker > .facts')")
+        self.assertTrue(await self.in_window(page, "location.hash.startsWith('#/window/') && !!document.querySelector('.worker-card')"))
 
     async def shell(self) -> None:
         shell = [shutil.which("powershell"), "-NoLogo", "-NoProfile"] if sys.platform == "win32" else ["/bin/sh"]
