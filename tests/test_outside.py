@@ -44,7 +44,7 @@ OPEN = {
     "GET /api/chats/{chat_id}/attachments", "POST /api/chats/{chat_id}/send", "POST /api/chats/{chat_id}/stop", "POST /api/chats/{chat_id}/read",
     "POST /api/chats/{chat_id}/agents/{alias}/{action}", "GET /api/folders", "GET /api/models/{runtime}", "POST /api/attachments", "GET /api/attachments/{key}",
     "POST /api/attachments/{key}/discard", "GET /api/voice", "WS /api/voice/listen",
-    "GET /api/push", "POST /api/push", "POST /api/push/off", "POST /api/push/test", "GET /api/news", "GET /api/presets",
+    "GET /api/push", "POST /api/push", "POST /api/push/off", "POST /api/push/test", "GET /api/news", "GET /api/presets", "GET /api/flows",
 }
 
 

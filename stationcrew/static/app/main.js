@@ -15,7 +15,7 @@ import { fitKeyboard } from "./keyboard.js";
 import { loadModels, presets, NAMES } from "./models.js";
 import { crewOf } from "./crew.js";
 import { dock } from "./dock.js";
-import { loadViews, sendViews, forgetView, watchViews, draftOf, setDraft, tagsOf, setTags, NEW } from "./views.js";
+import { loadViews, sendViews, forgetView, watchViews, draftOf, setDraft, tagsOf, setTags, flowOf, setFlow, NEW } from "./views.js";
 import { windowId, windows, windowOf, setWindow, dropWindow, newWindow, showWindow, putBack, tabsOf, watchWindows, callRoll, lostWindows, mayPlace } from "./windows.js";
 import { tell, hear, hearStorage } from "./link.js";
 import { loadTerminals, terminalsOf, watchTerminals, appKey } from "./terminal.js";
@@ -484,22 +484,26 @@ async function deliver(chat, path, body, more) {
   return how;
 }
 // tagged: the files as the message box shows them, to put them back there.
-async function send(text, files, spoken, tagged) {
-  const chat = openChat();
+// start: {flow, instead} for a message that starts a flow.
+async function send(text, files, spoken, tagged, start = {}) {
+  const chat = openChat(), more = { text, tagged, start: flowOf(chat?.id || NEW) };
+  // The picture is what a flow is about, so it opens where there is room.
+  const show = () => { if (start.flow && roomy() && !work.showing("flow")) openTool("flow"); };
   return run(async () => {
     if (chat) {
-      const { waits } = await deliver(chat.id, `chats/${chat.id}/send`, { message: text, files }, { text, tagged });
+      const { waits } = await deliver(chat.id, `chats/${chat.id}/send`, { message: text, files, ...start }, more);
       heardFrom(chat.id, spoken);
       if (waits) return;
+      if (chat.id === openId()) show();
     } else {
-      const from = foldersOf(chatHere())[0]?.path || "", { got, waits } = await deliver(NEW, "chats", { message: text, files, project: folder, group: groupNow(), models: newModels }, { text, tagged }), made = got?.chat;
+      const from = foldersOf(chatHere())[0]?.path || "", { got, waits } = await deliver(NEW, "chats", { message: text, files, project: folder, group: groupNow(), models: newModels, ...start }, more), made = got?.chat;
       newModels = {};
       if (waits) return;
       heardFrom(made.id, spoken);
       await tick(true);
       const first = await api(`chats/${made.id}`).catch(() => null);
       work.adopt(made.id, from);   // what was open beside the new chat stays open
-      if (!openId()) { talk = first; location.hash = `#/chat/${made.id}`; }
+      if (!openId()) { talk = first; location.hash = `#/chat/${made.id}`; show(); }
     }
     await tick(true);
     log.toEnd();
@@ -537,10 +541,11 @@ watchOutbox({
     if (!openId() && !listShown()) location.hash = `#/chat/${chat.id}`; else toast(t("out.sent", { chat: chat.title }));
   },
   // The card of a question still has the words. After a reload, nobody else has them.
-  refused({ chat, text, tagged }, error, live) {
+  refused({ chat, text, tagged, start }, error, live) {
     if (tagged || !live) {
       setDraft(chat, [text, draftOf(chat)].filter(Boolean).join("\n\n"));
       setTags(chat, [...(tagged || []), ...tagsOf(chat)]);
+      if (start) setFlow(chat, start);
       box.follow();
     }
     if (error) { problem = error.message; drawNotice(); }

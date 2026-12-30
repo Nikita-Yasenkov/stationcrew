@@ -128,6 +128,8 @@ class SendBody(BaseModel):
     files: list[str | TaggedLines | AttachedFile] = []  # Full paths the user tagged, lines of a file, or a file that was attached.
     again: bool = False  # Go on with the last request, with what was tagged for it.
     key: str = Field("", max_length=64, pattern=r"^[\w-]*$")  # See once.py.
+    flow: str = ""  # Start this flow with the message, see flows.py.
+    instead: dict[str, str] = {}  # Who does the steps of agents that are no longer on the team.
 
 
 class MemoryBody(BaseModel):
@@ -522,6 +524,11 @@ async def listen(socket: WebSocket) -> None:
         pass  # the page closed it first
 
 
+@app.get("/api/flows")
+def get_flows() -> dict:
+    return {"flows": agents.offered_flows()}
+
+
 @app.get("/api/start")
 def get_start() -> dict:
     return {"command": launch.command()}
@@ -534,7 +541,7 @@ async def post_chat(body: NewChatBody, request: Request) -> dict:
         if body.project not in {item["path"] for item in (await asyncio.to_thread(agents.list_folders))["folders"]}:
             raise HTTPException(403, "This folder isn't one of your projects.")
     given = tagged(body.files, request)
-    chat = chats.get_chat(await asyncio.to_thread(once.once, body.key, lambda: agents.send_chat(None, body.message, body.project, body.models, body.group, files=given)["id"]))
+    chat = chats.get_chat(await asyncio.to_thread(once.once, body.key, lambda: agents.send_chat(None, body.message, body.project, body.models, body.group, files=given, flow=body.flow, instead=body.instead)["id"]))
     shared = getattr(app.state, "browser", None)
     # Pages the user opened before the first message belong to the chat now, and its agents can go on in them.
     # They were opened on this computer, so a chat that another device starts doesn't get them.
@@ -631,7 +638,7 @@ def tagged(items: list[str | TaggedLines | AttachedFile], request: Request) -> l
 @app.post("/api/chats/{chat_id}/send")
 def post_chat_message(chat_id: str, body: SendBody, request: Request) -> dict:
     given = tagged(body.files, request)
-    return {"chat": chats.get_chat(once.once(body.key, lambda: agents.send_chat(chat_id, body.message, files=given, again=body.again)["id"]))}
+    return {"chat": chats.get_chat(once.once(body.key, lambda: agents.send_chat(chat_id, body.message, files=given, again=body.again, flow=body.flow, instead=body.instead)["id"]))}
 
 
 @app.post("/api/chats/{chat_id}/stop")

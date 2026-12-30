@@ -67,7 +67,7 @@ def _keep(path: Path, data: dict[str, Any]) -> None:
 
 def launch_args(agent: dict[str, Any]) -> list[str]:
     """Options that connect one agent turn to the browser. The CLIs' own settings are not changed."""
-    if not agent.get("chat"):
+    if not agent.get("chat") or agent.get("browser") is False:  # a step of a flow can go without it
         return []
     name = agent["name"]
     url = f"http://127.0.0.1:{PORT}/mcp/browser/{name}"
@@ -85,7 +85,7 @@ def launch_args(agent: dict[str, Any]) -> list[str]:
 
 
 def environment(agent: dict[str, Any]) -> dict[str, str] | None:
-    if agent.get("chat") and agent["runtime"] == "codex":
+    if agent.get("chat") and agent["runtime"] == "codex" and agent.get("browser") is not False:
         return {**os.environ, KEY_ENV: key_for(agent["name"])}
     return None
 

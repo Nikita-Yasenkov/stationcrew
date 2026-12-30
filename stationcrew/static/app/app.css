@@ -417,7 +417,8 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 [data-docked=true] .comp .tagged, [data-docked=true] .comp .hearing { flex: 0 0 100%; }
 [data-docked=true] .comp textarea { flex: 1; }
 [data-docked=true] .comp .tools { flex: none; }
-[data-docked=true] .comp .opt, [data-docked=true] .comp .grow { display: none; }
+[data-docked=true] .comp :is(.opt, .tools .grow, .tools [aria-haspopup=menu]) { display: none; }
+[data-docked=true] .comp .starts { flex: 0 0 100%; }
 
 .tooling { gap: 2px; padding-left: 8px; border-left: 1px solid var(--line); }
 .ib[aria-pressed=true] { background: var(--on); color: var(--ink); }
@@ -681,7 +682,7 @@ p.bad { color: var(--bad); }
 .tl i { flex: 0 1 0; }
 
 /* the flow of a request: one step below the other, on a line */
-.flowing { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 16px; }
+.flowing { container-type: inline-size; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 16px; }
 .flowing:focus-visible { outline-offset: -2px; }
 .flowing > select { width: 100%; margin-bottom: 10px; }
 .about { margin-bottom: 14px; padding: 8px 12px; border-radius: 8px; background: var(--on); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
@@ -717,7 +718,52 @@ p.bad { color: var(--bad); }
 .flow > li.atonce::before { content: none; }
 .atonce > p { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .atonce > p svg { width: 15px; height: 15px; }
-.atonce li::before { content: none !important; }   /* they don't follow one another */
+.atonce:not(.each) li::before { content: none !important; }   /* they don't follow one another */
+/* a saved flow: what is still to come, and the steps for each thing of a list */
+.did-box .by { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.did-box .did-head .row > svg[hidden] { display: none; }
+.st.todo, .st.redo { color: var(--edge); }
+.step.todo .did-box { background: none; }
+.step.todo .did-head b { color: var(--icon); }
+.step.redo .did-head { opacity: .75; }
+.in-out details { width: 100%; }
+.in-out summary { min-height: 28px; color: var(--icon); cursor: pointer; }
+.things { display: flex; flex-wrap: wrap; gap: 6px; max-height: 148px; margin-bottom: 12px; padding: 2px; overflow: auto; }
+.thing { flex: none; height: 30px; max-width: 100%; padding: 0 11px; display: flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 15px; background: var(--raise); color: var(--icon); }
+.thing:hover { background: var(--hover); }
+.thing svg { width: 14px; height: 14px; display: block; }
+.thing .did-tick:empty { display: none; }
+.thing.run { border-color: var(--run); color: var(--run); }
+.thing.run svg { animation: spin 1.6s linear infinite; }
+.thing.skipped .el { text-decoration: line-through; }
+.thing.less .did-tick { color: var(--ask); }
+.thing[aria-pressed=true] { background: var(--on); box-shadow: inset 0 0 0 1px currentColor; }
+.lanes { display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-columns: 24px; }
+.lanes .flow { display: contents; }
+.lanes .flow > li { grid-column: 1; }
+.goback { position: relative; margin: 14px 10px -25px 5px; border: 2px dashed var(--edge); border-left: 0; border-radius: 0 8px 8px 0; font-style: normal; pointer-events: none; }
+.goback::before { content: ""; position: absolute; left: -3px; top: -6px; border: 5px solid transparent; border-left: 0; border-right: 7px solid var(--edge); }
+.goback.went { border-style: solid; border-color: var(--ask); }
+.goback.went::before { border-right-color: var(--ask); }
+.goback b { position: absolute; right: -11px; top: calc(50% - 10px); width: 20px; background: var(--bg); color: var(--ask); font-size: 12px; line-height: 20px; text-align: center; }
+.starts { padding: 2px 6px 8px; display: flex; flex-direction: column; gap: 4px; border-bottom: 1px solid var(--line); }
+.starts[hidden] { display: none; }
+.starts .row > svg { flex: none; width: 16px; height: 16px; color: var(--run); }
+.starts > p { font-size: 13px; }
+.starts .in { flex: 1 1 160px; width: auto; }
+.starts label { flex: 1 1 220px; }
+.swaps { display: flex; flex-direction: column; gap: 6px; }
+.comp .tools .ib.on { color: var(--run); }
+.me .with { margin-top: 6px; display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--icon); }
+.me .with svg { width: 14px; height: 14px; }
+.step.named .did-head .row > :is(b, .where) { flex: none; }
+@container (max-width: 520px) {
+  .step.named .did-head .row { flex-wrap: wrap; row-gap: 2px; }
+  .step.named .by { order: 9; flex: 0 0 100%; }   /* the agent gets a line of its own */
+  .lanes { grid-auto-columns: 17px; }
+  .goback { margin-right: 8px; }
+  .goback b { right: -8px; width: 14px; font-size: 11px; }
+}
 
 /* a window of its own */
 [data-window] .chats, [data-window] .veil { display: none !important; }
@@ -730,7 +776,8 @@ p.bad { color: var(--bad); }
   html { touch-action: manipulation; }   /* two quick taps are two taps, not a zoom */
   :is(.in, .seek, .pal input, .comp textarea, input, textarea, select) { font-size: 16px; }   /* below that, an iPhone zooms in on a field and stays there */
   .dlg, .dlg.wide, .dlg.pal { margin: auto; max-height: calc(100% - 24px - var(--up) - var(--low)); overflow: auto; }
-  .in-out .tb { height: 40px; }   /* also when the phone is held sideways */
+  :is(.in-out .tb, .thing) { height: 40px; }   /* also when the phone is held sideways */
+  .thing { border-radius: 20px; }
 }
 /* Installed on an iPhone with round corners, the space at the bottom is not always reported. */
 @media (pointer: coarse) and (display-mode: standalone) { :root { --low: max(env(safe-area-inset-bottom, 0px), 14px); } }

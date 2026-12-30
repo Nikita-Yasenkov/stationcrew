@@ -1,10 +1,11 @@
 // The message box: drafts per chat, the lists at / and @, model choice, stop and send. It is built once and never redrawn.
 import { t, el, icon, iconButton, api, keys, AWAY } from "./util.js";
-import { draftOf, setDraft, tagsOf, setTags } from "./views.js";
+import { draftOf, setDraft, tagsOf, setTags, setFlow } from "./views.js";
 import { suggest } from "./suggest.js";
 import { tagging, sending as toSend } from "./tags.js";
 import { modelButton, anyReady } from "./models.js";
 import { dictation } from "./dictate.js";
+import { flowPick } from "./flow-pick.js";
 
 export function composer({ onSend, onStop, getModel, setModel, getTeam, place }) {
   const said = new Set();   // the messages that were at least partly spoken
@@ -17,12 +18,13 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
     items: (query) => skills.filter((skill) => skill.name.toLowerCase().includes(query.toLowerCase())).map((skill) => ({ text: "/" + skill.name, title: skill.description, parts: () => [el("b", {}, "/" + skill.name), el("span", { class: "mute el" }, skill.description || "")] })),
   }, tags.source] });
   const mic = dictation({ field: box, whose: () => key, late: (id, words) => { const text = draftOf(id); setDraft(id, text + (/\S$/.test(text) ? " " : "") + words); }, spoken: (id) => said.add(id) });
+  const flow = flowPick({ field: box, whose: () => key, place, changed: () => { names(); grow(); } });
   const send = el("button", { type: "submit", class: "ib go", "aria-label": `${t("chat.send")} (Enter)`, title: `${t("chat.send")} (Enter)` }, icon("arrow-up"));
   const stop = iconButton("circle-stop", `${t("chat.stop")} (${keys(".", true)})`, () => { onStop(); box.focus(); }, { class: "ib box", hidden: true });
   const slash = iconButton("square-slash", t("chat.commands"), () => list.toggle("/"), { class: "ib opt" });
   const tag = el("button", { type: "button", class: "ib opt at", "aria-label": t("tag.add"), title: `${t("tag.add")} (@)`, onclick: () => list.toggle("@") }, "@");
   const model = modelButton(getModel, async (who, choice) => { await setModel(who, choice); loadSkills(); }, getTeam);
-  const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, tags.node, box, mic.line, el("div", { class: "row tools" }, tags.clip, tags.input, slash, tag, model.button, el("span", { class: "grow" }), mic.button, stop, send));
+  const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, flow.node, tags.node, box, mic.line, el("div", { class: "row tools" }, tags.clip, tags.input, slash, tag, flow.button, model.button, el("span", { class: "grow" }), mic.button, stop, send));
   const node = el("div", { class: "comp" }, list.list, form);
   tags.dropOn(form);
 
@@ -34,6 +36,7 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
     box.style.height = Math.min(160, box.scrollHeight) + "px";
     box.style.overflowY = box.scrollHeight > 160 ? "auto" : "hidden";
   }
+  function names() { box.placeholder = t(box.disabled ? "chat.boxOff" : flow.name() ? "flow.box" : "chat.box"); }
   function ready() { send.disabled = sending || !box.value.trim() || box.disabled; }
 
   /* the / list: skills the master's provider has */
@@ -48,14 +51,17 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
   async function submit() {
     if (mic.on()) { mic.finish(); return; }   // the last words are still coming, and nothing is sent unseen
     const text = box.value.trim(), from = key;
-    if (!text || sending || box.disabled) return;
+    if (!text || sending || box.disabled || !flow.ready()) return;
     sending = true;
     ready();
     let files = [], sent = false;
-    if (await tags.ready() && from === key) { files = tagsOf(from); sent = await onSend(text, toSend(files), said.has(from), files); }
+    if (await tags.ready() && from === key) { files = tagsOf(from); sent = await onSend(text, toSend(files), said.has(from), files, flow.sending()); }
     sending = false;
     if (sent) {
       said.delete(from);
+      setFlow(from, null);
+      flow.draw();
+      names();
       // Keep anything typed while it was being sent.
       const now = from === key ? box.value : draftOf(from), rest = now.trim() === text ? "" : now;
       setDraft(from, rest);
@@ -82,12 +88,14 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
       mic.finish();   // what is still coming goes to the message it was meant for
       key = name;
       box.value = draftOf(name);
-      grow(); ready(); list.hide(); tags.draw(); model.draw();
+      grow(); ready(); list.hide(); tags.draw(); model.draw(); flow.draw(); names();
     },
     // Another window went on with the same message.
     follow() {
       if (box.value !== draftOf(key)) { box.value = draftOf(key); grow(); ready(); }
       tags.draw();
+      flow.draw();
+      names();
     },
     tag(item) { tags.add(item); },
     dictate() { if (box.offsetParent) mic.toggle(); },
@@ -96,7 +104,9 @@ export function composer({ onSend, onStop, getModel, setModel, getTeam, place })
       if (!measured && box.offsetParent) grow();
       const none = anyReady() === false;
       if (busy !== working) { busy = working; stop.hidden = !working; }
-      if (box.disabled !== none) { box.disabled = none; box.placeholder = t(none ? "chat.boxOff" : "chat.box"); ready(); }
+      if (box.disabled !== none) { box.disabled = none; names(); ready(); }
+      flow.button.disabled = none || working;   // one at a time
+      flow.draw();
       mic.draw();
       model.draw();
       loadSkills();

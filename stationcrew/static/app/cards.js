@@ -117,14 +117,14 @@ export function pageCard({ who, chat, onHand, onShow }) {
 }
 
 // An agent that stopped or failed while its request is still open. The user decides what happens with its task.
-export function jobCard({ who, state, restarted, text, files, task, chat, onAct, onGive, onOpen }) {
+export function jobCard({ who, state, restarted, flow, text, files, task, chat, onAct, onGive, onOpen }) {
   const agent = agentName(who), failed = state === "failed";
   const title = t(failed ? "fail.title" : restarted ? "job.restarted" : "job.stopped", { agent });
   const act = (action) => () => press(row, () => onAct(who, action));
   const give = el("button", { type: "button", class: "tb", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => onGive(who, give) }, t("fail.give"));
   const row = el("div", { class: "row wrap" },
     el("button", { type: "button", class: "tb pri", onclick: act("resume") }, t(failed ? "fail.retry" : "toast.resume")), give,
-    failed ? null : el("button", { type: "button", class: "tb", onclick: act("skip") }, t("job.skip")),
+    failed && !flow ? null : el("button", { type: "button", class: "tb", onclick: act("skip") }, t("job.skip")),
     onOpen ? iconButton("scroll-text", t("fail.open"), onOpen, { class: "ib box" }) : null);
   return el("section", { class: `card ${failed ? "fail" : "halt"}`, "aria-label": title + (chat ? `: ${chat.title}` : "") },
     el("h3", {}, icon(failed ? "triangle-alert" : "circle-stop"), title),

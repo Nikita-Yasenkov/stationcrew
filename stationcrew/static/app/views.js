@@ -3,7 +3,7 @@ import { api, load, save, AWAY } from "./util.js";
 import { tell, hear, hearStorage } from "./link.js";
 
 export const NEW = "new";   // the chat that is not sent yet
-const drafts = load("drafts") || {}, tags = load("draftTags") || {}, unsaved = new Set(load("unsaved") || []);
+const drafts = load("drafts") || {}, tags = load("draftTags") || {}, starts = load("draftFlows") || {}, unsaved = new Set(load("unsaved") || []);
 const layouts = {}, moved = new Set(), told = new Set();   // told: from another window, and newer than what the server has
 let loaded = false, timer = 0, sending = false;
 let changed = () => {};
@@ -17,6 +17,7 @@ function reread(mine, key) {
 }
 hearStorage("drafts", () => { reread(drafts, "drafts"); changed(); });
 hearStorage("draftTags", () => { reread(tags, "draftTags"); changed(); });
+hearStorage("draftFlows", () => { reread(starts, "draftFlows"); changed(); });
 
 export async function loadViews() {
   if (loaded) return;
@@ -54,11 +55,14 @@ export function setTags(id, next) {
   keep();
   later();
 }
+// The flow that the message being written starts: {id, instead}, or nothing. Only this browser knows it.
+export const flowOf = (id) => starts[id] || null;
+export function setFlow(id, next) { if (next) starts[id] = next; else delete starts[id]; save("draftFlows", starts); }
 export const layoutOf = (id) => layouts[id] || { wide: false, panes: [] };
 // For a window that has just opened. The server may not have the latest yet.
 export const tellLayout = (id) => { if (layouts[id]) tell("layout", { id, layout: layouts[id] }); };
 export function setLayout(id, layout) { layouts[id] = layout; moved.add(id); later(); tell("layout", { id, layout }); }
-export function forgetView(id) { delete drafts[id]; delete tags[id]; delete layouts[id]; unsaved.delete(id); moved.delete(id); keep(); }
+export function forgetView(id) { delete drafts[id]; delete tags[id]; delete layouts[id]; setFlow(id, null); unsaved.delete(id); moved.delete(id); keep(); }
 
 // Sends what changed. What can't be sent stays marked, and goes with a later try.
 export async function sendViews(leaving = false) {

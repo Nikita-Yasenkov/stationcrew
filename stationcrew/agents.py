@@ -21,6 +21,7 @@ from . import attachments
 from . import chats
 from . import views
 from . import commands
+from . import flows
 from . import tags
 from . import team
 from . import variables
@@ -950,6 +951,9 @@ def run_turn(name: str, prompt: str) -> None:
         if attached and Path(attached).is_dir() and not Path(attached).is_relative_to(agent["cwd"]):
             agent["further"].append(attached)
         agent["pictures"] = pictures_for(agent, prompt)
+        loop = loop_waiting_on(name)
+        if flows.running(loop) and loop.get("jobs"):
+            agent["browser"] = flows.step_of(loop["flow"]).get("browser", True)
     place = variables_place(agent)
     values, lost = variables.given("agents", place)
     env, agent["variables"], agent["withheld"] = variables.for_agent(agent["runtime"], browser.environment(agent) or dict(os.environ), values)
@@ -1608,6 +1612,8 @@ def finish_loop(loop_id: str, orchestrator: str, status: str, text: str) -> None
                     "jobs": None,
                 }
             )
+            if current.get("flow") and current["flow"]["at"] and not flows.running(current):
+                current["flow"].update(at="", done=True)
             save_loop(current)
     if unread:
         chats.append_event(current["chat"], "reply", "master", list_options(text))
@@ -1651,7 +1657,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
     # The folder of the agent's task. One taken out of the project meanwhile no longer counts.
     named = next(((loop["jobs"].get(agent["name"]) or {}).get("folder") for loop in active_loops() if loop.get("jobs") and agent["name"] in loop["jobs"]), None)
     here = next((item for item in folders if named and item["path"] == named["path"] and item["exists"]), None)
-    protocol = ""
+    protocol, step = "", None
     if is_orchestrator(agent):
         roster = chat_roster(agent["chat"]) if agent.get("chat") else team_agents()
         protocol = (
@@ -1700,7 +1706,8 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
                     f" This chat began before your session. If you have not read its history yet, read {chats._events_path(agent['chat'])} first."
                 )
     elif loop := next((item for item in active_loops() if agent["name"] in waiting_names(item)), None):
-        protocol = " Your reply goes back to the orchestrator. End with a short result the orchestrator can use."
+        step = flows.step_of(loop["flow"]) if flows.running(loop) else None
+        protocol = " Your reply is handed on to whoever does the next step." if step else " Your reply goes back to the orchestrator. End with a short result the orchestrator can use."
         if ask := commands.ask_name() if agent.get("chat") else "":
             protocol += (
                 f" If you cannot go on without a decision that only the user can make, stop and end your reply with a line that starts with {ask}: "
@@ -1722,6 +1729,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
     if agent.get("chat"):
         protocol += folders_text(folders, here)
         protocol += variables_text(agent)
+    if agent.get("chat") and agent.get("browser") is not False:
         protocol += (
             " You have a web browser that the user watches live: the browser_ tools of the stationcrew-browser MCP server. "
             "Use it, and not another browser, to open pages and to check web apps you work on. "
@@ -1731,7 +1739,9 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
         )
     role = str(agent.get("role") or "").lower()
     status_text = ""
-    if agent["alias"] == "tester" or "tester" in role:
+    if step:
+        pass  # its task says how to end
+    elif agent["alias"] == "tester" or "tester" in role:
         status_text = " End with STATUS: passed, STATUS: fix_requested, or STATUS: blocked."
     elif agent["alias"] == "implementer" or "implementer" in role:
         status_text = " If you were fixing a tester bug, end with STATUS: fix_done or STATUS: blocked."
@@ -1789,6 +1799,7 @@ def default_loop() -> dict[str, Any]:
         "chat": None,
         "run": None,
         "jobs": None,
+        "flow": None,
     }
 
 
@@ -2004,7 +2015,7 @@ def parse_orchestrator_reply(text: str) -> dict[str, str] | None:
     return commands.parse_reply(text)
 
 
-def start_loop(orchestrator: str, goal: str, run: str | None = None, files: list[dict[str, Any]] | None = None) -> str:
+def start_loop(orchestrator: str, goal: str, run: str | None = None, files: list[dict[str, Any]] | None = None, flow: dict[str, Any] | None = None) -> str:
     with LOOP_LOCK:
         loop_id = next_loop_id()
         save_loop(
@@ -2025,6 +2036,7 @@ def start_loop(orchestrator: str, goal: str, run: str | None = None, files: list
                 "run": run,
                 "chat": require_agent(orchestrator).get("chat"),
                 "files": files or [],  # What the user tagged. Every agent that works on this gets it.
+                "flow": flow,  # Its steps and how far it is, see flows.py. Without one, the master decides who goes next.
             }
         )
     log_loop(orchestrator, f"LOOP started: {goal}")
@@ -2065,7 +2077,12 @@ def apply_pending_interrupt(loop_id: str | None = None) -> None:
         orchestrator = loop.get("orchestrator")
         if not loop.get("active") or not message or not orchestrator:
             return
-        if loop.get("jobs"):
+        steering = flows.running(loop)
+        if steering:
+            if loop.get("jobs"):
+                loop["flow"]["held"] = next((flows.as_planned(job) for job in loop["jobs"].values()), None)
+            message = flows.steer_text(loop["flow"], message, job_results(loop["jobs"] or {}))
+        elif loop.get("jobs"):
             message = f"{message}\n\n{job_results(loop['jobs'])}"
         loop["jobs"] = None
         loop["pending_user"] = None
@@ -2078,7 +2095,7 @@ def apply_pending_interrupt(loop_id: str | None = None) -> None:
     try:
         dispatch_loop_message(
             orchestrator,
-            f"USER INTERRUPT: {message}\n\nAdjust the plan. Reply with one controller command: {commands.command_names()}.",
+            message if steering else f"USER INTERRUPT: {message}\n\nAdjust the plan. Reply with one controller command: {commands.command_names()}.",
             current_id,
         )
     except AgentError as exc:
@@ -2236,6 +2253,9 @@ def continue_loop(name: str, *, run: str | None = None, force: bool = False) -> 
     if state.get("status") == "dead" or (chat_id and not reply):
         stop_loop(reply or "The master finished without a reply.", loop_id)
         return
+    if chat_id and (flows.running(loop) or pick_up_flow(loop, reply)):
+        steer_flow(loop_id, orchestrator, reply)
+        return
     parsed = commands.parse_chat_reply(reply) if chat_id else parse_orchestrator_reply(reply)
     if parsed is None and chat_id:
         # A plain answer is a fine chat message; it does not need the DONE: marker.
@@ -2372,10 +2392,11 @@ def shown_job(name: str, job: dict[str, Any]) -> dict[str, str]:
     return {"runtime": with_model(require_agent(name))["runtime"], **({"folder": job["folder"]["name"]} if job.get("folder") else {})}
 
 
-def start_jobs(loop_id: str, work: list[tuple[str, str, str, dict[str, str] | None]], **more: Any) -> None:
+def start_jobs(loop_id: str, work: list[tuple[str, str, str, dict[str, str] | None]], *, say: str = "", flow: dict[str, Any] | None = None, **more: Any) -> None:
     """Give each agent its task: (agent, what the chat shows, the full message, its folder in a project with several).
 
     more is saved with the chat's events, such as by: the agent this comes from, and returned: that one sent it back.
+    With say, the agent is told that instead of its task, because it knows the task already. flow is how far a flow is with this.
     """
     with LOOP_LOCK:
         loop = find_loop(loop_id)
@@ -2386,16 +2407,16 @@ def start_jobs(loop_id: str, work: list[tuple[str, str, str, dict[str, str] | No
         jobs = {name: {"task": task + tagged, "shown": shown, "folder": place, "run": new_run(), "state": "working", "result": None} for name, shown, task, place in work}
         hops = int(loop.get("hops") or 0) + len(jobs)
         # Record everyone first: a quick agent may finish before the last one has started.
-        loop.update(hops=hops, waiting_on=None, run=None, jobs=jobs, awaiting_reply=True, status="running")
+        loop.update(hops=hops, waiting_on=None, run=None, jobs=jobs, awaiting_reply=True, status="running", flow=flow or loop.get("flow"))
         save_loop(loop)
         together = {"batch": len(jobs)} if len(jobs) > 1 else {}
         for name, job in jobs.items():
-            chats.append_event(loop["chat"], "handoff", require_agent(name)["alias"], job["shown"], **together, **more, **shown_job(name, job))
+            chats.append_event(loop["chat"], "handoff", require_agent(name)["alias"], job["shown"], **together, **more, **shown_step(loop), **shown_job(name, job))
     for name, job in jobs.items():
         if not is_current(name, job["run"]):
             continue  # stopped by the user meanwhile
         try:
-            send_message(name, job["task"], source="loop", run=job["run"])
+            send_message(name, say or job["task"], source="loop", run=job["run"])
         except Exception as exc:  # whatever it was, the others must still start
             finish_job(loop_id, name, f"could not start: {exc}", run=job["run"])
 
@@ -2444,7 +2465,7 @@ def record_job(loop: dict[str, Any], name: str, state: str, result: str, **more:
             pass  # a missing hint must not lose the result
     loop["jobs"][name].update(state=state, result=result)
     save_loop(loop)
-    chats.append_event(loop["chat"], "result", require_agent(name)["alias"], result, **{"outcome": state, **more})
+    chats.append_event(loop["chat"], "result", require_agent(name)["alias"], result, **{"outcome": state, **more}, **shown_step(loop))
 
 
 def hold_job(loop: dict[str, Any], name: str, *, restarted: bool = False) -> None:
@@ -2487,9 +2508,15 @@ def finish_job(
             question = commands.find_question(result) if outcome == "finished" else ""
             if outcome == "finished" and not question and commands.ask_name() and split_options(result)[1]:
                 question = result  # it forgot the marker
+            made = flows.judge(loop["flow"], result) if outcome == "finished" and not question and flows.running(loop) else {}
+            if made:
+                keep_step(loop, name, result)
             if question:
                 ask_user(loop, name, question, result)
+            elif made.get("go") == "ask":
+                ask_about_step(loop, name, made, result)
             elif outcome != "sign":
+                job["made"] = made
                 record_job(loop, name, outcome, result)
     if outcome == "sign":
         watch_sign_ins()
@@ -2500,7 +2527,7 @@ def ask_user(loop: dict[str, Any], name: str, text: str, reply: str) -> None:
     """Keep an agent's question open until the user answers it. The caller holds LOOP_LOCK."""
     label = require_agent(name)["alias"]
     question, options = split_options(text)
-    event = chats.append_event(loop["chat"], "ask", label, list_options(text), question=question, options=options)
+    event = chats.append_event(loop["chat"], "ask", label, list_options(text), question=question, options=options, **shown_step(loop))
     loop["jobs"][name].update(
         state="asking", question=question, options=options, asked=event["n"], partial=list_options(reply), result=f"{label} asked the user something and got no answer."
     )
@@ -2517,7 +2544,8 @@ def advance(loop_id: str, name: str, *, force: bool = False) -> None:
             return  # another thread is already moving it on
         interrupted = bool(loop.get("pending_user"))
         # A message to the master is read at once, together with what is unfinished.
-        if not interrupted and any(job["state"] in HELD for job in loop["jobs"].values()):
+        # In a flow, one that failed waits too: nobody else would decide about its step.
+        if not interrupted and any(job["state"] in HELD or (job["state"] == "failed" and flows.running(loop)) for job in loop["jobs"].values()):
             return
         # From here on only this thread moves the request forward.
         loop["awaiting_reply"] = False
@@ -2534,6 +2562,9 @@ def advance(loop_id: str, name: str, *, force: bool = False) -> None:
             team.append_timeline("status", only, f"STATUS: {status}")
     if interrupted:
         apply_pending_interrupt(loop_id)
+        return
+    if flows.running(loop):
+        go_step(loop_id, job.get("made") or {"go": "skip"})
         return
     try:
         if status:
@@ -2552,6 +2583,165 @@ def advance(loop_id: str, name: str, *, force: bool = False) -> None:
         )
     except Exception as exc:  # nobody else would move the request on
         stop_loop(str(exc), loop_id)
+
+
+# --- flows: stationcrew itself goes from step to step --------------------------
+
+
+def flow_folder(loop: dict[str, Any]) -> Path:
+    """Where the results of a flow's steps are kept. A flow that went on after a stop keeps its folder."""
+    run = loop["flow"]
+    return team.artifact_dir(f"flow-c{loop['chat']}", f"{run['id']}-{run['n']}", chats.get_chat(loop["chat"]).get("project"))
+
+
+def shown_step(loop: dict[str, Any]) -> dict[str, Any]:
+    """What the chat's events keep about the step of a flow. Nothing outside of one."""
+    run = loop.get("flow")
+    return {"step": run["at"], **({"item": run["item"] + 1} if flows.this_item(run) else {})} if flows.running(loop) else {}
+
+
+def keep_step(loop: dict[str, Any], name: str, result: str) -> None:
+    """Write down what a step gave. The caller holds LOOP_LOCK and saves the loop."""
+    run, at = loop["flow"], shown_step(loop)
+    if (item := flows.this_item(run)) and not any((item.get("before") or {}).values()):
+        try:
+            item["files"] = sorted({*(item.get("files") or []), *edited_files(name)})
+        except (OSError, ValueError):
+            pass  # a missing hint must not lose the result
+    file = f"{len(run['results']) + 1:02d}-{'-'.join(str(part) for part in at.values())}.md"
+    try:
+        (flow_folder(loop) / file).write_text(result, encoding="utf-8")
+    except OSError as exc:
+        append_log(name, f"[{now_iso()}] ERROR: could not save the result: {exc}")
+        return
+    run["results"].append({"step": run["at"], "item": at.get("item", 0), "file": file})
+
+
+def ask_about_step(loop: dict[str, Any], name: str, made: dict[str, Any], result: str) -> None:
+    """Let the user decide how the flow goes on. The caller holds LOOP_LOCK."""
+    question = f"{made['question']}\n\n{result}"
+    event = chats.append_event(
+        loop["chat"], "ask", require_agent(name)["alias"], question, question=question, options=made["options"], decide=made["kind"], **shown_step(loop)
+    )
+    loop["jobs"][name].update(state="asking", question=question, options=made["options"], asked=event["n"], partial=result, result=result, decide=made["kind"], items=made.get("items"))
+    save_loop(loop)
+
+
+def go_step(loop_id: str, *moves: dict[str, Any]) -> None:
+    """Go where a step's end leads, see flows.judge, and start what comes there."""
+    try:
+        loop = find_loop(loop_id)
+        if not loop or not loop.get("active"):
+            return
+        run, made, folder = loop["flow"], moves[-1], flow_folder(loop)
+        for one in moves:
+            run = flows.move(run, one)
+        loop["flow"] = run
+        if not flows.running(loop):
+            with LOOP_LOCK:
+                current = find_loop(loop_id)
+                if not current or not current.get("active"):
+                    return
+                current["flow"] = run
+                save_loop(current)
+            dispatch_loop_message(loop["orchestrator"], flows.summary(run, str(folder)), loop_id)
+            return
+        step, item = flows.step_of(run), flows.this_item(run)
+        changes = ""
+        if item:
+            now = {place["path"]: flows.snapshot(place["path"]) for place in chat_folders(chats.get_chat(loop["chat"])) if place["exists"]}
+            if "before" not in item:
+                item["before"] = now
+            elif step.get("back"):
+                changes = flows.changes_text(item["before"], now) or flows.files_text(item.get("files"))
+        same = run["by"].get(step["id"])
+        target = same if same in agent_configs() else resolve_chat_target(loop["chat"], step["agent"])
+        if missing_keys_for_agent(target):
+            raise AgentError(setup_key_ask())
+        if flows.fresh(run):
+            with lock_for(target):
+                state = read_state(target)
+                state.update(session_id=None, session_runtime=None)
+                write_state(target, state)
+        run["by"][step["id"]] = target
+        whole = flows.task(run, str(folder), changes)
+        say = flows.once_more(run, made.get("why") or "", whole) if made["go"] == "again" and target == same else ""
+        came = {"returned": True, "by": flows.step_of(run, run["returned"])["name"]} if made["go"] == "back" else {}
+        start_jobs(loop_id, [(target, flows.label(run), whole, None)], say=say, flow=run, **came, **({"again": True} if say else {}))
+    except Exception as exc:  # nobody else would move the request on
+        stop_loop(str(exc), loop_id)
+
+
+def steer_flow(loop_id: str, orchestrator: str, reply: str) -> None:
+    """The master read what the user wrote while a flow runs, and says how it goes on."""
+    said, what, remark = flows.steered(reply)
+    asked = None if flows.STEER_RE.search(reply) else commands.parse_chat_reply(reply)
+    if asked and asked["kind"] == "ask":
+        finish_loop_ask(loop_id, orchestrator, asked["text"])
+        return
+    with LOOP_LOCK:
+        loop = find_loop(loop_id)
+        if not loop or not loop.get("active"):
+            return
+        run, chat_id = loop["flow"], loop["chat"]
+        if what == "stop":
+            run["at"] = ""
+        save_loop(loop)
+    if what == "stop":
+        finish_loop(loop_id, orchestrator, "done", said or f"I stopped the flow {run['name']}.")
+        return
+    if said:
+        chats.append_event(chat_id, "reply", "master", said, going=True)
+    *first, last = flows.steer(run, what)
+    go_step(loop_id, *first, {**last, "remark": remark or last.get("remark") or ""})
+
+
+def open_flow(chat_id: str) -> dict[str, Any] | None:
+    """The chat's latest flow, if it was stopped before its end."""
+    last = next((loop for loop in reversed(read_loops()) if loop.get("chat") == str(chat_id) and loop.get("flow")), None)
+    return last["flow"] if last and not last.get("active") and flows.running(last) else None
+
+
+def pick_up_flow(loop: dict[str, Any], reply: str) -> bool:
+    """Whether the master wants a stopped flow to go on with this request, see flows.paused_text. Then it belongs to the request."""
+    found = open_flow(loop["chat"]) if flows.STEER_RE.search(reply) and not loop.get("flow") else None
+    if not found:
+        return False
+    with LOOP_LOCK:
+        current = find_loop(str(loop["id"]))
+        if not current or not current.get("active"):
+            return False
+        current["flow"] = found
+        save_loop(current)
+        if flows.steered(reply)[1] != "stop":
+            chats.append_event(loop["chat"], "note", "controller", f"The flow {found['name']} goes on.", goes_on=found["n"])
+    return True
+
+
+def ready_flow(flow_id: str, project: str | None, instead: dict[str, str]) -> dict[str, Any]:
+    """The flow with agents for all its steps. Those it brings along are added to the team when it is first used."""
+    flow = flows.find(flow_id)
+    if not flow:
+        raise AgentError("This flow no longer exists.")
+    if flow.get("project") and not project:
+        raise AgentError(f"{flow['name']} works on a project. Pick one first.")
+    known, live = team_agents(), {agent["name"] for agent in presets()}
+    brought = {**{agent["name"]: agent for agent in sample_config()["agents"]}, **flows.AGENTS}
+    wanted = {name: instead.get(name) or name for name in flows.agents_of(flow)}
+    if gone := [name for name in wanted.values() if name not in live and (name in known or name not in brought)]:
+        raise AgentError(f"{gone[0]} isn't on your team any more. Choose who does its steps.")
+    for name in dict.fromkeys(wanted.values()):
+        if name not in live:
+            create_agent(name, default_provider(), brought[name]["role"], brought[name]["instructions"], start=False)
+    for step in flow["steps"]:
+        for one in step["steps"] if step.get("each") else [step]:
+            one["agent"] = wanted.get(one["agent"], one["agent"])
+    return flow
+
+
+def offered_flows() -> list[dict[str, Any]]:
+    live = {agent["name"] for agent in presets()}
+    return flows.offered(live, set(team_agents()) - live)
 
 
 # --- what the user can do with one agent of a request --------------------------
@@ -2657,7 +2847,7 @@ def resume_job(chat_id: str, alias: str, *, restart: bool = False) -> None:
         why = HUNG if restart else SIGNED_OUT if job["state"] == "sign" else "You were stopped before you finished this task." if job["state"] == "stopped" else f"Your last run ended with a problem: {job['result']}"
         job.update(state="working", run=new_run(), result=None, restarted=False, partial="", question="")
         save_loop(loop)
-        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_job(name, job))
+        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_step(loop), **shown_job(name, job))
     if restart and agent_is_busy(name):
         stop_agent(name)
     begin_again(loop, name, f"{why}\n\nCheck what is already done, then go on with it. The task:\n{job['task']}")
@@ -2747,6 +2937,23 @@ def answer_job(chat_id: str, alias: str, text: str, asked: int, files: list[str 
             raise AgentError("This question was already answered.")
         question = "\n".join([job["question"], *(f"- {option}" for option in job["options"])])
         tagged = attachments.settle(chat_id, tagged)
+        if decision := bool(job.get("decide")):
+            made = flows.decided(loop["flow"], job, text)
+            if made.get("remark"):
+                made["remark"] += tags.text(tagged)
+            job.update(state="finished", made=made, question="", options=[])
+            loop["files"] = tags.merge(loop.get("files"), tagged)
+            save_loop(loop)
+            chats.append_event(chat_id, "answer", "you", text, to=alias, **({"ok": True} if job["decide"] == "ok" and made["go"] == "next" else {}), **shown_step(loop), **shown_tags(tagged))
+            chats.mark_read(chat_id, asked)
+    if decision:
+        advance(str(loop["id"]), name)
+        return
+    with LOOP_LOCK:
+        loop, name = open_job(chat_id, alias, "asking")
+        job = loop["jobs"][name]
+        if job["asked"] != asked:
+            raise AgentError("This question was already answered.")
         full = text + tags.text(tagged)
         told, task = f"Your question:\n{question}\n\nTheir answer:\n{full}", job["task"]
         job.update(state="working", run=new_run(), result=None, partial="", question="", options=[])
@@ -2754,8 +2961,8 @@ def answer_job(chat_id: str, alias: str, text: str, asked: int, files: list[str 
         job["task"] = f"{task}\n\nThe user was asked about this task:\n{question}\n\nThe user answered:\n{full}"
         loop["files"] = tags.merge(loop.get("files"), tagged)
         save_loop(loop)
-        chats.append_event(chat_id, "answer", "you", text, to=alias, **shown_tags(tagged))
-        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_job(name, job))
+        chats.append_event(chat_id, "answer", "you", text, to=alias, **shown_step(loop), **shown_tags(tagged))
+        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_step(loop), **shown_job(name, job))
         chats.mark_read(chat_id, asked)
     begin_again(loop, name, f"The user answered your question.\n\n{told}\n\nGo on with your task:\n{task}")
 
@@ -2778,10 +2985,12 @@ def give_job(chat_id: str, alias: str, to: str) -> str:
         if working:
             hold_job(loop, name)
         new = {"task": old["task"], "shown": old["shown"], "folder": old.get("folder"), "run": new_run(), "state": "working", "result": None, "from": alias}
+        if flows.running(loop):
+            loop["flow"]["by"][loop["flow"]["at"]] = target
         loop["jobs"] = {(target if key == name else key): (new if key == name else job) for key, job in loop["jobs"].items()}
         save_loop(loop)
-        chats.append_event(chat_id, "note", "controller", f"You gave {alias}'s task to {label}.", left=alias)
-        chats.append_event(chat_id, "handoff", label, old["shown"], again=True, **shown_job(target, new))
+        chats.append_event(chat_id, "note", "controller", f"You gave {alias}'s task to {label}.", left=alias, **shown_step(loop))
+        chats.append_event(chat_id, "handoff", label, old["shown"], again=True, **shown_step(loop), **shown_job(target, new))
     if working and agent_is_busy(name):
         stop_agent(name)
     wrote = old.get("partial") or old["result"]
@@ -2797,10 +3006,10 @@ def give_job(chat_id: str, alias: str, to: str) -> str:
 def skip_job(chat_id: str, alias: str) -> None:
     """Go on without the result of an agent that waits for the user."""
     with LOOP_LOCK:
-        loop, name = open_job(chat_id, alias, *HELD)
-        loop["jobs"][name]["state"] = "skipped"
+        loop, name = open_job(chat_id, alias, *HELD, "failed")
+        loop["jobs"][name].update(state="skipped", made={"go": "skip"})
         save_loop(loop)
-        chats.append_event(chat_id, "note", "controller", f"The team goes on without {alias}.", left=alias)
+        chats.append_event(chat_id, "note", "controller", f"The team goes on without {alias}.", left=alias, **shown_step(loop))
     advance(str(loop["id"]), name)
 
 
@@ -3083,6 +3292,8 @@ def run_chat_command(chat_id: str, parsed: dict[str, str]) -> str:
 
 def keep_reply_before_interrupt(chat_id: str, reply: str) -> None:
     """The user wrote while the master was working. Keep the answer it gave."""
+    if flows.running(chat_loop(chat_id)) or (flows.STEER_RE.search(reply) and open_flow(chat_id)):
+        reply = flows.steered(reply)[0]
     parsed = commands.parse_chat_reply(reply)
     if reply and (parsed is None or parsed["kind"] in {"done", "ask"}):
         chats.append_event(chat_id, "reply", "master", list_options(parsed["text"] if parsed else reply))
@@ -3130,8 +3341,12 @@ def send_chat(
     group: str = "",
     files: list[str | dict[str, Any]] | None = None,
     again: bool = False,
+    flow: str = "",
+    instead: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Send to a chat, or start a new one when chat_id is None.
+
+    With flow, the message starts that flow. instead names other agents for those that are no longer on the team.
 
     files are the paths the user tagged, parts of files, or attached files, see tags.check. With again, the message goes on with the last request, and so do its tags.
     """
@@ -3140,6 +3355,8 @@ def send_chat(
         raise AgentError("message is empty")
     with CHAT_LOCK:
         loop = chat_loop(chat_id) if chat_id else None
+        if loop and flow:
+            raise AgentError("The team is still at work here. Start the flow when it is done, or in a new chat.")
         folders = chat_folders(chats.get_chat(chat_id)) if chat_id else []
         tagged = check_tags(folders, files) if chat_id else []
         if again and not loop:
@@ -3159,12 +3376,14 @@ def send_chat(
             chat = chats.get_chat(chat_id)
             if chat.get("project") and not Path(chat["project"]).is_dir():
                 raise AgentError(f"This chat's folder is missing: {chat['project']}. Put it back, or move the chat to another project.")
+            plan = ready_flow(flow, chat.get("project"), instead or {}) if flow else None
         else:
             if not preset:
                 raise AgentError("There is no master agent. Add one with the role orchestrator.")
             if group:
                 project = main_folder(group)
             folder = str(check_folder(project)) if project else default_folder()
+            plan = ready_flow(flow, folder, instead or {}) if flow else None
             chosen = set_chat_models(None, models or {})
             tagged = check_tags(chat_folders({"project": folder, "group": group}), files)
             chat = chats.create_chat(message, folder, group)
@@ -3182,9 +3401,23 @@ def send_chat(
                 if not chat_id:
                     erase_chat(chat)  # The message stays in the box, so this chat would be an empty one.
                 raise
-            chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged), **({"again": True} if again else {}))
+            # The last request goes on where it was, also in a flow: after a stop, or with an answer to the master.
+            before = open_flow(chat["id"]) if not flow and (again or chat.get("last_kind") == "ask") else None
+            event = chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged), **({"again": True} if again or before else {}), **({"flow": plan["name"]} if plan else {}))
+            if plan or before:
+                full, files = message + tags.text(tagged), tags.merge(earlier, tagged)
+                loop_id = start_loop(master, full, new_run(), files, before or flows.begin(plan, event["n"], full))
+                if before and not again:
+                    try:
+                        dispatch_loop_message(master, flows.steer_text(before, full, ""), loop_id)
+                    except AgentError as exc:
+                        stop_loop(str(exc), loop_id)
+                else:
+                    go_step(loop_id, before.get("held") or {"go": "again"} if before else {"go": "begin"})
+                return chats.get_chat(chat["id"])
+        halted = open_flow(chat["id"])
         try:
-            send_message(master, message + tags.text(tagged), source="master", files=tags.merge(earlier, tagged))
+            send_message(master, message + tags.text(tagged) + (f"\n\n{flows.paused_text(halted)}" if halted else ""), source="master", files=tags.merge(earlier, tagged))
         except AgentError as exc:
             chats.append_event(chat["id"], "stopped", "controller", str(exc), outcome="failed")
         return chats.get_chat(chat["id"])
@@ -3212,7 +3445,7 @@ def request_tags(chat_id: str | None, *, again: bool = False) -> list[dict[str, 
         return []
     found: list[dict[str, Any]] = []
     for item in reversed(events):
-        if item["kind"] in {"reply", "stopped"}:
+        if item["kind"] in {"reply", "stopped"} and not item.get("going"):
             break
         if item["kind"] in {"user", "answer"}:
             found = [*(item.get("files") or []), *found]
@@ -3538,7 +3771,7 @@ def chat_status(chat: dict[str, Any], loops: list[dict[str, Any]]) -> dict[str, 
         # Agents that ask, stopped or failed, as long as the user can still decide about them.
         if loop.get("awaiting_reply"):
             waits = [
-                {"who": require_agent(name)["alias"], "state": job["state"], "restarted": bool(job.get("restarted")),
+                {"who": require_agent(name)["alias"], "state": job["state"], "restarted": bool(job.get("restarted")), **({"flow": True} if flows.running(loop) else {}),
                  **({"text": job["question"], "options": job["options"], "asked": job["asked"]} if job["state"] == "asking" else {"provider": job["provider"]} if job["state"] == "sign" else {})}
                 for name, job in jobs.items()
                 if job["state"] in HELD | {"failed"}
@@ -3569,7 +3802,9 @@ def chat_detail(chat_id: str) -> dict[str, Any]:
         {"alias": item["alias"], "role": item["role"], "runtime": item["runtime"], "model": item["model"], "effort": item["effort"], "copy_of": item["copy_of"]}
         for item in chat_members(chat_id).values()
     ]
-    return {"chat": chat, "events": chats.read_events(chat_id), "members": members}
+    # One that went on after a stop is a new request here, and the same flow for the user.
+    plans = {loop["flow"]["n"]: flows.shown(loop["flow"], bool(loop["active"])) for loop in read_loops() if loop.get("chat") == str(chat_id) and loop.get("flow")}
+    return {"chat": chat, "events": chats.read_events(chat_id), "members": members, "flows": list(plans.values())}
 
 
 def preset_view(agent: dict[str, Any]) -> dict[str, Any]:

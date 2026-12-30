@@ -15,7 +15,7 @@ export function itemsOf(events, chat) {
     if (e.kind === "user") { request = e.text; begun = false; failed = ""; } else if (e.kind === "handoff" || e.kind === "result") begun = true;
     if (e.kind === "handoff") {
       if (!group) items.push(group = { key: `runs-${e.n}`, type: "runs", runs: [] });
-      const run = { key: `run-${e.n}`, who: e.who, task: e.text, folder: e.folder || "", runtime: e.runtime, by: e.by, returned: e.returned, batch: e.batch, at: e.at, end: "run" };
+      const run = { key: `run-${e.n}`, who: e.who, task: e.text, folder: e.folder || "", runtime: e.runtime, by: e.by, returned: e.returned, batch: e.batch, step: e.step, item: e.item, again: e.again, at: e.at, end: "run" };
       group.runs.push(run);
       open.push(run);
       continue;
@@ -31,7 +31,7 @@ export function itemsOf(events, chat) {
     }
     if (e.kind === "ask" && e.who !== "master") {
       const run = open.find((item) => item.who === e.who);
-      if (run) { Object.assign(run, { end: "ask", asked: true, until: e.at, report: e.text }); open.splice(open.indexOf(run), 1); }
+      if (run) { Object.assign(run, { end: "ask", asked: !e.decide, until: e.at, report: e.decide ? e.text.slice(e.text.indexOf("\n\n") + 2) : e.text }); open.splice(open.indexOf(run), 1); }
       // Open questions stay at the end, where they are seen, until they are answered.
       if (unanswered.has(e.n)) { cards.push({ key: `ask-${e.n}`, type: "ask", waiting: true, ...unanswered.get(e.n) }); continue; }
       group = null;
@@ -43,10 +43,10 @@ export function itemsOf(events, chat) {
       const run = items.flatMap((item) => item.runs || []).findLast((item) => item.who === e.to && item.end === "ask");
       if (run) run.end = "ok";
     }
-    const item = { key: `event-${e.n}`, type: e.kind, who: e.who, text: e.text, at: e.at, again: e.again };
+    const item = { key: `event-${e.n}`, type: e.kind, who: e.who, text: e.text, at: e.at, again: e.again, step: e.step, item: e.item, going: e.going, ok: e.ok, flow: e.flow, goesOn: e.goes_on };
     if (e.kind === "user" || e.kind === "answer") item.tags = e.files;
     if (e.kind === "ask") Object.assign(item, { question: e.question, options: e.options });
-    if (e.kind === "user" && before?.kind === "ask") item.told = before.who;
+    if (e.kind === "user" && before?.kind === "ask" && !e.flow) item.told = before.who;
     if (e.kind === "answer") item.told = e.to;
     if (e.kind !== "note") before = e;
     if (e.kind === "stopped") endAll(item.end = endOf("stopped", e.outcome, e.text), e.at);
@@ -114,7 +114,7 @@ function makeRuns(actions) {
 function makeMessage(item, { onAnswer, onOpenRun, onAct, onGive, onSwap, onHand, onShow, place }) {
   const who = (name) => el("span", { class: "sr" }, name + ": ");
   if (item.told) return el("p", { class: "said" }, icon("corner-down-right"), el("span", {}, t("ask.done", { agent: agentName(item.told), answer: item.text })), sentTags(item.tags, place().chat));
-  if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text, sentTags(item.tags, place().chat));
+  if (item.type === "user") return el("div", { class: "me" }, who(t("chat.you")), item.text, item.flow ? el("p", { class: "with" }, icon("split"), item.flow) : null, sentTags(item.tags, place().chat));
   if (item.type === "job") return jobCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "silent") return silentCard({ ...item, onAct, onGive, onOpen: () => onOpenRun(item.who) });
   if (item.type === "sign") return signCard({ ...item, onSwap, onOpen: () => onOpenRun(item.who[0]) });
