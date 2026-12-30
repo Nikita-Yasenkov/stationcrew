@@ -2082,6 +2082,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.type("same")
         await self.until("[...document.querySelectorAll('.pal li')].filter(e => /(web|api).src.same.ts/.test(e.innerText)).length === 2")
         await self.browser.press(self.tab, "Escape")
+        await self.until("!document.querySelector('.pal')")  # Only then it gives the focus back, which would take it from the text.
         # Text typed here is there in the other project as well, and saving it there is enough.
         await self.write_here("My ")
         await self.eventually(lambda: self.kept() == ["My go\n"], "the server has the unsaved text")

@@ -62,6 +62,11 @@ class FlowPageTests(DevicePageTests):
     THINGS = "[...document.querySelectorAll('.thing')].map(e => e.innerText.replace(/\\s+/g, ' ').trim() + (e.getAttribute('aria-pressed') === 'true' ? '*' : ''))"
     FLOW = "document.querySelector('.comp .tools [aria-label=\"Start a flow\"]')"
 
+    async def again(self, ready: str) -> None:
+        """Load the page again. The old one still answers for a moment, so wait for one that doesn't know the mark."""
+        await self.js("window.old = true; location.reload()")
+        await self.until(f"!window.old && {self.FLOW} && {ready}")
+
     async def pick(self) -> None:
         await self.js(f"{self.FLOW}.click()")
         await self.menu("Build a feature")
@@ -101,8 +106,7 @@ class FlowPageTests(DevicePageTests):
             self.assertIn(text, said)
         self.assertIn("rough", await self.js(f"{box}.placeholder"))
         # It is kept with the message, and can be left out again.
-        await self.js("location.reload()")
-        await self.until("document.querySelector('.starts')?.checkVisibility()")
+        await self.again("document.querySelector('.starts')?.checkVisibility()")
         await self.js("document.querySelector('.starts .ib').click()")
         await self.until("!document.querySelector('.starts').checkVisibility()")
         self.assertNotIn("rough", await self.js(f"{box}.placeholder"))
@@ -212,8 +216,7 @@ class FlowPageTests(DevicePageTests):
 
     async def test_who_does_the_steps_of_a_removed_agent(self) -> None:
         agents.remove_preset("researcher", True)
-        await self.js("location.reload()")
-        await self.until("document.querySelector('.comp textarea') && document.querySelectorAll('.cr').length")
+        await self.again("document.querySelector('.comp textarea') && document.querySelectorAll('.cr').length")
         await self.pick()
         self.assertIn("Researcher is no longer on your team. Who does Research?", await self.js("document.querySelector('.starts').innerText"))
         await self.js("document.querySelector('.comp textarea').focus()")
@@ -354,8 +357,7 @@ class FlowPageTests(DevicePageTests):
             step("Topics", "researcher", list="topic"), step("Outline", "planner"), {"each": "topic", "steps": [step("Write", "planner"), step("Check facts", "researcher", back="Write")]}, step("Read it all", "researcher", back="Outline", rounds=0),
         ]}
         agents.change_flows(flow_book.save, flow_book.check(data, {"researcher", "planner"}))
-        await self.js("location.reload()")
-        await self.until(f"document.querySelector('.comp textarea') && !{self.FLOW}.disabled")
+        await self.again(f"document.querySelector('.comp textarea') && !{self.FLOW}.disabled")
         await self.js(f"{self.FLOW}.click()")
         await self.menu("Newsletter")
         await self.until("document.querySelector('.comp textarea').placeholder === 'What is it about?'")
@@ -375,9 +377,7 @@ class FlowPageTests(DevicePageTests):
 
     async def test_without_a_project(self) -> None:
         self.default = None
-        await self.js("location.reload()")
-        await self.until("document.querySelector('.comp textarea') && document.querySelectorAll('.cr').length")
-        await self.until(f"!{self.FLOW}.disabled")
+        await self.again(f"document.querySelector('.comp textarea') && document.querySelectorAll('.cr').length && !{self.FLOW}.disabled")
         await self.js(f"{self.FLOW}.click()")
         await self.until("document.querySelector('[role=menuitemradio]')")
         self.assertEqual(await self.js("(e => [e.disabled, e.title])(document.querySelector('[role=menuitemradio]'))"), [True, "This flow needs a project"])
