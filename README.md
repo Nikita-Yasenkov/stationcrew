@@ -33,7 +33,7 @@ You only need to open the access link once in each browser; after that, [http://
 
 ### The workspace
 
-The main page shows your chats, grouped by project, next to the chat you have open. **Files**, **Browser**, **Terminal** and **Crew** open in panes beside it. **Team** (agents, skills, commands, memory), **Connections** (providers, MCP servers) and **Settings** are below the chat list. Press Ctrl+K (⌘K on macOS) to search for anything, and Ctrl+/ for the other shortcuts.
+The main page shows your chats, grouped by project, next to the chat you have open. **Files**, **Browser**, **Terminal** and **Crew** open in panes beside it, also in a new chat before your first message. What you open there stays open when you send it. **Team** (agents, skills, commands, memory), **Connections** (providers, MCP servers) and **Settings** are below the chat list. Press Ctrl+K (⌘K on macOS) to search for anything, and Ctrl+/ for the other shortcuts.
 
 If stationcrew stops, the page shows the command that starts it again and reconnects by itself. The previous page is at [http://127.0.0.1:8765/old](http://127.0.0.1:8765/old) for now, with the same chats and settings, and the original UI at [http://127.0.0.1:8765/classic](http://127.0.0.1:8765/classic).
 

@@ -1,6 +1,7 @@
 // Open panes and unsent messages. The server keeps them; this browser holds a copy for when it can't be reached.
 import { api, load, save } from "./util.js";
 
+export const NEW = "new";   // the chat that is not sent yet
 const drafts = load("drafts") || {}, tags = load("draftTags") || {}, unsaved = new Set(load("unsaved") || []);
 const layouts = {}, moved = new Set();
 let loaded = false, timer = 0, sending = false;

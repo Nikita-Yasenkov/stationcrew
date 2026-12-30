@@ -1,7 +1,7 @@
 // The work side: up to two panes with tabs. Each chat has its own arrangement.
 import { t, el, icon, iconButton, setText, setAttr, arrange, agentName, leaf, load, save } from "./util.js";
 import { openMenu } from "./menu.js";
-import { layoutOf, setLayout } from "./views.js";
+import { layoutOf, setLayout, NEW } from "./views.js";
 import { crewView } from "./crew.js";
 import { runView } from "./run-view.js";
 import { filesView, fileView } from "./files.js";
@@ -22,6 +22,7 @@ function infoOf(tab) {
   return kindOf(tab) === "web" ? { icon: "globe", label: t("top.browser"), scope: chat } : { icon: "activity", label: t("top.crew"), scope: chat };
 }
 const FIRST = { crew: "crew", web: "web", file: "file:" };   // what a tool button opens
+const KINDS = ["file", "web", "term", "crew"];
 let tabCount = 0;
 
 // A line that resizes what is beside it: dragged, or moved with the arrow keys.
@@ -67,7 +68,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   /* changing the arrangement */
   function change(next, focus) {
     const kept = next.panes.filter((pane) => pane.tabs.length).map((pane) => ({ tabs: pane.tabs, on: Math.max(0, Math.min(pane.on, pane.tabs.length - 1)) }));
-    layout = { wide: kept.length > 0 && next.wide, panes: kept, root: project };
+    layout = { wide: kept.length > 0 && next.wide, panes: kept, root: project, others: layout.others };
     setLayout(id, layout);
     onChange();
     if (!kept.length) onEmpty(); else if (focus) panes[Math.min(focus.pane, kept.length - 1)].focus();
@@ -101,6 +102,20 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     if (movable(from)) for (const tab of [...views.keys()]) if (isFile(tab)) drop(tab);   // the same name now means another file
     layout = { ...layout, root: project, panes: movable(from) ? layout.panes.map((pane) => ({ ...pane, tabs: pane.tabs.map((tab) => moveTab(tab, from)) })) : layout.panes };
     setLayout(id, layout);
+  }
+  // The chat that isn't sent yet can still change its project. Each project keeps its own files and terminals there.
+  function changeProject() {
+    const from = layout.root ?? project;
+    if (from === project || movable(from)) return false;
+    const others = { ...layout.others }, shared = (tab) => !isFile(tab) && kindOf(tab) !== "term";
+    const panes = others[project] || layout.panes.map((pane) => { const tabs = pane.tabs.filter(shared); return { tabs, on: Math.max(0, tabs.indexOf(pane.tabs[pane.on])) }; }).filter((pane) => pane.tabs.length);
+    delete others[project];
+    if (layout.panes.length) others[from] = layout.panes;
+    for (const tab of [...views.keys()]) drop(tab);
+    for (const kind of KINDS) away.delete(`${id} ${kind}`);
+    layout = { wide: layout.wide && panes.length > 0, panes, root: project, others };
+    setLayout(id, layout);
+    return true;
   }
   // A file with unsaved text asks first. Resolves to false when it stays open.
   async function mayClose(tab) {
@@ -314,9 +329,20 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
       project = folders[0]?.path || "";
       const other = next !== id;
       if (other) { for (const tab of [...views.keys()]) drop(tab); id = next; layout = layoutOf(id); }
+      const moved = id === NEW && changeProject();
       followMain();
       keepOnly(exists);
-      return other;
+      return other || moved;
+    },
+    // The new chat was sent and has an id now. It keeps what was open, and the next new chat starts empty.
+    adopt(next, root) {
+      const from = layoutOf(NEW), mine = (from.root ?? root) === root, others = { ...from.others };
+      const panes = mine ? from.panes : others[root] || [];
+      if (!mine) delete others[root];
+      setLayout(next, { wide: mine && from.wide, panes, root });
+      setLayout(NEW, mine ? { wide: false, panes: [], root, others } : { ...from, others });
+      for (const kind of mine ? KINDS : []) if (away.has(`${NEW} ${kind}`)) { away.set(`${next} ${kind}`, away.get(`${NEW} ${kind}`)); away.delete(`${NEW} ${kind}`); }
+      if (mine && id === NEW) { id = next; layout = layoutOf(next); }   // its panes stay as they are on screen
     },
     files: () => layout.panes.flatMap((pane) => pane.tabs).filter(isFile).map(restOf),
     dropFiles(chat, gone) { if (chat === id && keepOnly((tab) => kindOf(tab) !== "file" || !gone.includes(restOf(tab)))) onChange(); },

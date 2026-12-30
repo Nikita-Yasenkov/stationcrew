@@ -2267,6 +2267,117 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await self.until(f"document.documentElement.dataset.docked === '{str(width < 1000).lower()}' && document.documentElement.scrollWidth <= innerWidth")
 
 
+    async def test_a_new_chat_has_its_tools_before_the_first_message(self) -> None:
+        class Site(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<title>Orders</title>")
+
+            def log_message(self, *_: Any) -> None:
+                pass
+
+        site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        shared = server.app.state.browser
+        root, other = self.shop(), self.home / "other"
+        other.mkdir()
+        (other / "one.txt").write_text("Another one\n", encoding="utf-8")
+        self.folders.append({"path": str(other), "pinned": False, "exists": True})
+        self.set_default(str(root))
+        tool = "document.querySelector('.tooling [aria-label={}]').click()"
+        names = "[...document.querySelectorAll('.tooling button')].filter(e => e.offsetParent).map(e => e.ariaLabel)"
+        for width in (390, 1440):
+            await self.size(width)
+            await self.js("location.hash = '#/new'")
+            await self.until("document.querySelector('.start h1')?.innerText.endsWith('my shop?')")
+            self.assertEqual((await self.js(names))[-4:], ["Files", "Browser", "Terminal", "Crew"])
+        # Files: a file is tagged in the tree, and another one opened.
+        await self.js(tool.format("Files"))
+        row = "[...document.querySelectorAll('[role=treeitem]')].find(e => e.offsetParent && e.textContent.trim() === 'one.txt')"
+        await self.until(row)
+        self.assertTrue(await self.js("!!document.querySelector('.start h1').offsetParent"))
+        await self.js(f"{row}.querySelector('.add').dispatchEvent(new MouseEvent('click', {{ bubbles: true }}))")
+        await self.until(f"{self.LABELS}.join() === 'one.txt'")
+        await self.row("one.txt")
+        await self.until(f"{self.TEXT}.includes('One <b>1</b>')")
+        # The crew is the team that can help. Nobody has a run to open yet.
+        await self.js(tool.format("Crew"))
+        await self.until("document.querySelectorAll('.work .list .li').length > 1")
+        self.assertEqual(await self.js("[...document.querySelectorAll('.work .list .open')].filter(e => !e.disabled).length"), 0)
+        # A page opened now is there for the agents later.
+        await self.js(tool.format("Browser"))
+        await self.until("document.querySelector('.web')?.innerText.includes('Enter a web address')")
+        await self.js("document.querySelector('.addr input').focus()")
+        await self.type(f"127.0.0.1:{site.server_address[1]}/")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('canvas')?.getAttribute('aria-label') === 'Page: Orders'", 30)
+        # With the full width, only the message box is left of the chat.
+        await self.js("document.querySelector('[aria-label=\"Full width, chat below\"]').click()")
+        await self.until("document.documentElement.dataset.docked === 'true'")
+        self.assertFalse(await self.js("!!document.querySelector('.start h1')?.offsetParent"))
+        await self.js("document.querySelector('[aria-label=\"Chat beside the work\"]').click()")
+        await self.until("document.querySelector('.start h1').offsetParent")
+        # Another project never shows this one's files, and they are back with it.
+        tabs = await self.js(self.TABS)
+        self.assertEqual(tabs, ["one.txt", "Crew", "Browser*"])
+        self.set_default(str(other))
+        await self.until(f"{self.TABS}.join() === 'Crew,Browser*'")
+        await self.js(tool.format("Files"))
+        await self.row("one.txt")
+        await self.until(f"{self.TEXT}.includes('Another one')")
+        self.set_default(str(root))
+        await self.until(f"{self.TABS}.join() === {json.dumps(','.join(tabs))}")
+        # A reload brings it all back.
+        await asyncio.sleep(0.6)
+        await self.browser.navigate(self.tab, "about:blank")
+        await self.browser.navigate(self.tab, self.address)
+        await self.until(f"{self.TABS}.join() === {json.dumps(','.join(tabs))} && {self.LABELS}.join() === 'one.txt'")
+        await self.until("document.querySelector('canvas')?.getAttribute('aria-label') === 'Page: Orders'")
+        # The first message takes everything along to the chat it makes.
+        await self.js("window.kept = document.querySelector('.web'); document.querySelector('textarea').focus()")
+        await self.type("Look at this")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("/^#.chat/.test(location.hash) && document.querySelector('.me')")
+        number = await self.js("location.hash.split('/').at(-1)")
+        self.assertEqual(self.tagged, [[str(root / "one.txt")]])
+        await self.until(f"{self.TABS}.join() === {json.dumps(','.join(tabs))}")
+        self.assertTrue(await self.js("kept === document.querySelector('.web')"))
+        self.assertEqual({key for key, space in shared.spaces.items() if space.pages}, {(number, "You")})
+        await self.until("document.querySelector('canvas').offsetParent && document.querySelector('canvas').getAttribute('aria-label') === 'Page: Orders'")
+        # The next new chat starts empty.
+        await self.js("location.hash = '#/new'")
+        await self.until("document.querySelector('.start h1').offsetParent && !document.querySelector('.work').offsetParent")
+        self.assertEqual(await self.js(self.LABELS), [])
+        await self.open(number)
+        await self.until(f"{self.TABS}.join() === {json.dumps(','.join(tabs))}")
+
+    async def test_a_terminal_in_a_new_chat(self) -> None:
+        root = self.shop()
+        self.set_default(str(root))
+        shell = [shutil.which("powershell"), "-NoLogo", "-NoProfile"] if sys.platform == "win32" else ["/bin/sh"]
+        patch = mock.patch.object(terminals, "shell", return_value=shell)
+        patch.start()
+        self.addCleanup(patch.stop)
+        await self.size(390)
+        await self.until("document.querySelector('.start h1')?.innerText.endsWith('my shop?')")
+        await self.browser.press(self.tab, "Control+j")
+        await self.until(f"{self.TABS}.join() === 'Terminal*' && document.querySelector('.screen')?.offsetParent", 20)
+        self.assertEqual([item["root"] for item in server.app.state.terminals.listed()], [str(root)])
+        self.assertTrue(await self.js("document.documentElement.scrollWidth <= innerWidth"))
+        # Back to the start screen, and the message goes to a chat that has the terminal.
+        await self.js("document.querySelector('.tooling button').click()")
+        await self.until("document.querySelector('.start h1').offsetParent")
+        await self.type("Run the tests")
+        await self.browser.press(self.tab, "Enter")
+        await self.until("document.querySelector('.me')?.offsetParent")
+        await self.browser.press(self.tab, "Control+j")
+        await self.until(f"{self.TABS}.join() === 'Terminal*' && document.querySelector('.screen')?.offsetParent")
+        self.assertEqual(len(server.app.state.terminals.listed()), 1)
+
     async def test_tabs_and_taking_over(self) -> None:
         class Site(BaseHTTPRequestHandler):
             def do_GET(self) -> None:

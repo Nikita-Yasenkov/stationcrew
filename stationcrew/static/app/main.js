@@ -9,7 +9,7 @@ import { downScreen } from "./down.js";
 import { loadModels, presets, NAMES } from "./models.js";
 import { crewOf } from "./crew.js";
 import { dock } from "./dock.js";
-import { loadViews, sendViews, forgetView } from "./views.js";
+import { loadViews, sendViews, forgetView, NEW } from "./views.js";
 import { loadTerminals, terminalsOf, watchTerminals, appKey } from "./terminal.js";
 import { workArea, grip } from "./work.js";
 import { manageArea, PAGES } from "./manage.js";
@@ -37,6 +37,10 @@ let down, startCommand = "stationcrew", places = { folders: [], nearby: [], proj
 
 const openId = () => decodeURIComponent(location.hash.match(/^#\/chat\/([^/]+)$/)?.[1] || "");
 const openChat = () => chats.find((chat) => chat.id === openId());
+// The chat on screen. A new one isn't saved before its first message, but it has a project and its tools already.
+const chatHere = () => openChat() || { id: NEW, title: t("list.new"), project: folder || "", group, count: 0, jobs: [], last_text: "" };
+const isHere = (chat) => (openId() || NEW) === chat.id;
+const talkHere = () => openChat() ? talk : { chat: chatHere(), events: [], members: [] };
 const project = () => { const chat = openChat(); return chat ? chat.project : folder; };
 // A project someone made has a name and an id. Any other is just its folder.
 const several = (id) => projects.find((item) => item.id === id);
@@ -90,7 +94,7 @@ function foldList(show, focus = true) {
 }
 
 /* ---------- chat and work, side by side or one at a time ---------- */
-const talkReady = () => !!talk && talk.chat.id === openChat()?.id;
+const talkReady = () => openChat() ? talk?.chat.id === openId() : loaded && !openId();
 // Team, Connections and Settings take the place of the work, with or without an open chat.
 const hasWork = () => !!manage.area() || (talkReady() && work.has());
 const workShown = () => hasWork() && (wide.matches || side === "work");
@@ -110,7 +114,7 @@ async function openTool(kind) {
   if (!talkReady() || !await manage.close()) return;
   side = "work";
   work.bring(kind);
-  dropGone(openChat());
+  dropGone(chatHere());
 }
 function toggleTool(kind) {
   if (!workShown() || manage.area() || !work.showing(kind)) { openTool(kind); return; }
@@ -121,14 +125,14 @@ function toggleTool(kind) {
 // Those with unsaved text stay.
 async function dropGone(chat) {
   await edits;
-  if (openId() !== chat.id) return;
+  if (!isHere(chat)) return;
   const paths = work.files().filter((path) => !unsaved(chat.project, path));
   if (!paths.length || !chat.project) return;
   try { work.dropFiles(chat.id, (await api("files/missing", { root: chat.project, paths })).missing); } catch { /* the tab says what is wrong */ }
 }
 // Opens a path as an agent wrote it, such as src/export.ts:12 or only export.ts. near is the folder of the page it was in.
 async function openPath(text, near = "") {
-  const chat = openChat(), [, path, line] = text.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/s);
+  const chat = chatHere(), [, path, line] = text.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/s);
   if (!talkReady()) return;
   if (!chat.project) { toast(t("file.noProject")); return; }
   const read = (wanted) => api(`files/open?${new URLSearchParams({ root: chat.project, path: wanted, group: several(chat.group) ? chat.group : "" })}`);
@@ -138,13 +142,13 @@ async function openPath(text, near = "") {
     got ||= await read(path);
     if (got.kind === "choose") {
       const { files, more } = got;
-      if (openId() !== chat.id || dialogOpen()) return;
+      if (!isHere(chat) || dialogOpen()) return;
       const picked = await choose({ title: t("file.which", { file: leaf(path) }), body: more ? t("file.whichMore", { n: files.length }) : "", items: files.map((file) => ({ icon: file.dir ? "folder" : "file-code", label: foldersOf(chat).length > 1 ? `${file.folder}/${file.path}` : file.path, title: file.full, full: file.full })) });
       if (!picked) return;
       got = await read(picked.full);
     }
   } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); return; }
-  if (openId() !== chat.id) return;
+  if (!isHere(chat)) return;
   const place = got.inside ? got.path : got.full;
   if (got.kind === "dir" && !placeIn(foldersOf(chat), place).folder) { toast(t("file.outside")); return; }
   if (!await manage.close()) return;
@@ -153,14 +157,14 @@ async function openPath(text, near = "") {
 }
 // From the Files pane or an open file. The label appears above the message, and the keyboard stays where it is.
 function addTag(path, more) {
-  const tag = tagOf(foldersOf(openChat()), path, more);
+  const tag = tagOf(foldersOf(chatHere()), path, more);
   if (!tag) { toast(t("tag.outside", { file: leaf(path) })); return; }
   box.tag(tag);
   say(t("tag.added", { file: leaf(tag.name) }));
 }
 async function findFiles(text) {
-  const chat = openChat();
-  if (!chat?.project) return [];
+  const chat = chatHere();
+  if (!chat.project) return [];
   const { files } = await searchAll(foldersOf(chat), text);
   return files.slice(0, 20).map((file) => ({ icon: "file-code", label: leaf(file.inner), hint: file.label, run: () => openPath(file.full) }));
 }
@@ -170,7 +174,7 @@ function toChat() {
   box.focus(true);
 }
 const TOOL_KEYS = { file: () => keys("E", true), term: () => keys("J") };
-const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(foldersOf(openChat())).includes(tab.slice(5)) || !terminalsLoaded) : ["crew", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
+const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(foldersOf(chatHere())).includes(tab.slice(5)) || !terminalsLoaded) : ["crew", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && !!openChat() && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
 
 /* ---------- menus ---------- */
 let sideBefore = "chat";   // where a narrow window goes back to
@@ -343,9 +347,12 @@ async function send(text, files) {
   return run(async () => {
     if (chat) await api(`chats/${chat.id}/send`, { message: text, files });
     else {
-      const made = (await api("chats", { message: text, files, project: folder, group: groupNow(), models: newModels })).chat;
+      const from = foldersOf(chatHere())[0]?.path || "", made = (await api("chats", { message: text, files, project: folder, group: groupNow(), models: newModels })).chat;
       newModels = {};
-      if (!openId()) { await tick(true); location.hash = `#/chat/${made.id}`; }
+      await tick(true);
+      const first = await api(`chats/${made.id}`).catch(() => null);
+      work.adopt(made.id, from);   // what was open beside the new chat stays open
+      if (!openId()) { talk = first; location.hash = `#/chat/${made.id}`; }
     }
     await tick(true);
     log.toEnd();
@@ -424,7 +431,7 @@ async function showPage(who, chat = openChat()) {
   await openTool("web");
   draw();
 }
-const membersNow = () => talkReady() ? talk.members : [];
+const membersNow = () => talkReady() ? talkHere().members : [];
 function getModel(who) {
   const chat = openChat(), saved = (chat ? chat.models : newModels)?.[who];
   return { choice: typeof saved === "string" ? { model: saved } : saved, own: membersNow().find((member) => member.alias === who) };
@@ -484,15 +491,13 @@ function draw() {
   setText(bar.chatName, chat ? chat.title : t("list.new"));
   setAttr(bar.chat, "aria-label", t("top.chat", { chat: chat ? chat.title : t("list.new") }));
   bar.chat.disabled = !chat;
-  view.start.draw(!chat, where, name);
-  const ready = talkReady();
-  if (ready && work.use(chat.id, tabExists, foldersOf(chat))) dropGone(chat);
+  const ready = talkReady(), here = chatHere();
+  if (ready && work.use(here.id, tabExists, foldersOf(here))) dropGone(here);
   const dockIt = isDocked();
+  view.start.draw(!chat && !dockIt, where, name);
   work.node.hidden = !workShown() || !!manage.area();
   manage.node.hidden = !workShown() || !manage.area();
   for (const button of document.querySelectorAll(".mg")) setAttr(button, "aria-pressed", workShown() && manage.area() === button.area);
-  bar.tools.hidden = !chat && !(manage.area() && !wide.matches);
-  for (const button of bar.toolButtons) button.hidden = !chat;
   bar.back.hidden = wide.matches || !hasWork();
   setAttr(bar.back, "aria-pressed", side === "chat");
   for (const button of bar.toolButtons) setAttr(button, "aria-pressed", workShown() && !manage.area() && work.showing(button.kind));
@@ -503,8 +508,8 @@ function draw() {
   if (chat) log.draw(chat, ready ? talk.events : null);
   docked.draw(chat, dockIt);
   place();
-  if (workShown() && !manage.area()) work.draw({ chat, talk, folders: foldersOf(chat), crew: crewOf(chat, talk, presets()) }); else work.rest();
-  box.open(chat ? chat.id : "new");
+  if (workShown() && !manage.area()) work.draw({ chat: here, talk: talkHere(), folders: foldersOf(here), crew: crewOf(here, talkHere(), presets()) }); else work.rest();
+  box.open(here.id);
   box.draw(!!chat && busy(chat));
   const unread = chats.reduce((sum, item) => sum + (item.archived ? 0 : item.unread), 0);
   document.title = `${unread ? `(${unread}) ` : ""}${chat ? chat.title : t("list.new")} – stationcrew`;

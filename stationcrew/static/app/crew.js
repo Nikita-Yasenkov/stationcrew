@@ -14,7 +14,7 @@ export function crewOf(chat, talk, presets) {
   const jobs = new Map((chat.jobs || []).map((job) => [job.who, job]));
   const state = held(chat) ? "idle" : chat.working ? "run" : chatStatus(chat), working = notes.get("master");
   const master = {
-    who: "master", role: roles.get("master") || "", runs: [], text: plain(chat.jobs?.length || working ? "" : questions(chat)[0]?.text || chat.last_text),
+    who: "master", role: roles.get("master") || "", runs: [], fresh: !talk.events.length, text: plain(chat.jobs?.length || working ? "" : questions(chat)[0]?.text || chat.last_text),
     silent: working?.silent, kind: signs(chat).some((sign) => sign.who.includes("master")) ? "sign" : working ? working.silent ? "ask" : "run" : ["ask", "fail", "stop"].includes(state) ? state : !chat.working && chat.last_who === "master" ? "ok" : "idle", since: working?.since,
   };
   const others = [...new Set([...last.keys(), ...roles.keys()])].filter((who) => who !== "master").map((who) => {
@@ -41,7 +41,7 @@ function makeRow(who, { onOpen, onStop, onAct, onGive, onQuestion }) {
     const idle = agent.kind === "idle";
     showStatus(status, agent.kind);
     setAttr(this, "class", `li ${idle ? "slim" : ""}`);
-    open.disabled = idle && who !== "master";
+    open.disabled = idle && (who !== "master" || agent.fresh);
     setText(name, agentName(who));
     setText(text, idle ? agent.role : agent.kind === "sign" ? t("st.sign") : agent.silent ? t("job.silentFor", { n: Math.floor(agent.silent / 60) }) : agent.text || t("st." + agent.kind));
     setAttr(text, "class", `el ${["ask", "sign"].includes(agent.kind) ? "asked" : ""}`);

@@ -175,6 +175,7 @@ class LayoutBody(BaseModel):
     wide: bool = False
     panes: list[PaneBody] = Field([], max_length=2)
     root: str | None = None  # The folder that the paths in the tabs start from.
+    others: dict[str, Annotated[list[PaneBody], Field(max_length=2)]] | None = None  # In a new chat: the panes of the projects it was in before, by folder.
 
 
 class TagItem(BaseModel):
@@ -318,8 +319,15 @@ def get_start() -> dict:
 
 
 @app.post("/api/chats")
-def post_chat(body: NewChatBody) -> dict:
-    return {"chat": agents.send_chat(None, body.message, body.project, body.models, body.group, files=tagged(body.files))}
+async def post_chat(body: NewChatBody) -> dict:
+    chat = await asyncio.to_thread(agents.send_chat, None, body.message, body.project, body.models, body.group, files=tagged(body.files))
+    shared = getattr(app.state, "browser", None)
+    # Pages the user opened before the first message belong to the chat now, and its agents can go on in them.
+    space = shared and shared.spaces.pop((views.NEW_CHAT, browser.USER), None)
+    if space:
+        space.chat = chat["id"]
+        shared.spaces[(space.chat, space.who)] = space
+    return {"chat": chat}
 
 
 @app.get("/api/folders")
@@ -1005,7 +1013,8 @@ async def live_browser(socket: WebSocket, chat_id: str) -> None:
         await socket.close(1008)
         return
     try:
-        chats.get_chat(chat_id)
+        if chat_id != views.NEW_CHAT:
+            chats.get_chat(chat_id)
     except chats.ChatError:
         await socket.close(1008)
         return
