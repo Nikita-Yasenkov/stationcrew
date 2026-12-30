@@ -217,7 +217,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         server.app.state.browser.user_agent = self.browser.user_agent
         self.address = f"http://127.0.0.1:{port}/"
         await self.browser.navigate(self.tab, f"{self.address}?token={security.token()}")
-        await self.until("document.querySelectorAll('.cr').length === 4")
+        await self.opened()
         await self.painted()  # Until then the rows of the list have no text.
 
     @property
@@ -315,6 +315,14 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
                 return
             await asyncio.sleep(0.05)
         self.fail(f"never true: {code}\n{await self.js('document.body.innerText')}")
+
+    async def opened(self, seconds: float = 30) -> None:
+        """Wait for the first look at the page. It loads many files, and four browsers at once on a slow computer have needed more than 8 seconds."""
+        try:
+            await self.until("document.querySelectorAll('.cr').length === 4", seconds)
+        except AssertionError:
+            files = await self.js("performance.getEntriesByType('resource').map(e => `${e.name.split('/').pop()} ${e.responseStatus} ${Math.round(e.startTime)}-${Math.round(e.responseEnd)} ms`).slice(-12).join(', ')")
+            self.fail(f"The page did not open in {seconds} seconds: {await self.js('document.readyState')}. Its last files: {files}")
 
     async def wait_for(self, done: Any, seconds: float = 8) -> None:
         end = time.monotonic() + seconds
