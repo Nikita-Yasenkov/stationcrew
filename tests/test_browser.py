@@ -28,6 +28,7 @@ from stationcrew import browser  # noqa: E402
 from stationcrew import chats  # noqa: E402
 from stationcrew import security  # noqa: E402
 from stationcrew import server  # noqa: E402
+from tests import shared_chrome  # noqa: E402
 
 HERE = "http://127.0.0.1:8765"
 AGENT = {"name": "tester-c1", "alias": "tester", "chat": "1", "runtime": "claude", "cwd": "x"}
@@ -364,11 +365,10 @@ def browsers_using(profile: Path) -> list[str]:
 @unittest.skipUnless(has_browser(), "needs Chrome or Edge")
 class RealPageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.files = Path(tmp.name) / "project"  # The only folder files can be uploaded from.
+        home = shared_chrome.folder(self)
+        self.files = home / "project"  # The only folder files can be uploaded from.
         self.files.mkdir()
-        for patch in (mock.patch.object(agents, "STATE_DIR", Path(tmp.name) / "state"), mock.patch.object(browser, "working_folders", return_value=[self.files])):
+        for patch in (mock.patch.object(agents, "STATE_DIR", home / "state"), mock.patch.object(browser, "working_folders", return_value=[self.files])):
             patch.start()
             self.addCleanup(patch.stop)
         site = ThreadingHTTPServer(("127.0.0.1", 0), Site)

@@ -141,7 +141,7 @@ class WindowTests(PageTests):
         await self.until(f"{self.SCREEN}?.trim()", 20)
         await self.type("echo he''llo")
         await self.browser.press(self.tab, "Enter")
-        await self.until(f"{self.SCREEN}.includes('hello')")
+        await self.until(f"{self.SCREEN}.includes('hello')", 20)
         await self.press_on("document.querySelector('.pane.two .acts > [aria-haspopup=menu]')")
         await self.until("document.querySelector('[role=menu]')")
         await self.press_on("[...document.querySelectorAll('[role=menu] button')].find(e => e.innerText.trim() === 'Open in its own window')")

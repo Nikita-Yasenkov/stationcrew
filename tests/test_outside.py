@@ -1206,7 +1206,7 @@ class DevicePageTests(PageTests):
             await self.wait_for(lambda: send.called)
         # What the browser does when the signal arrives.
         workers: dict[str, str] = {}
-        await cdp.send("Browser.grantPermissions", {"permissions": ["notifications"], "origin": address, **({"browserContextId": phone.context} if getattr(phone, "context", None) else {})})
+        await cdp.send("Browser.grantPermissions", {"permissions": ["notifications"], "origin": address, "browserContextId": self.browser.context})
         for text, title, body in (("Which one?", "Shop", "Tester asks: Which one?"), (None, "stationcrew", "Nothing waits for you any more.")):
             news = {"items": [{"chat": "2", "title": "Shop", "text": f"Tester asks: {text}", "needed": True}] if text else [], "count": 1 if text else 0}
             with mock.patch.object(notices.notices, "news", return_value=news):
