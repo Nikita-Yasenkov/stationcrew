@@ -2367,13 +2367,16 @@ def task_folder(chat_id: str, name: str) -> dict[str, str] | None:
     return {"name": found["name"], "path": found["path"]}
 
 
-def shown_folder(job: dict[str, Any]) -> dict[str, str]:
-    """What the chat's events keep about the folder of a task."""
-    return {"folder": job["folder"]["name"]} if job.get("folder") else {}
+def shown_job(name: str, job: dict[str, Any]) -> dict[str, str]:
+    """What the chat's events keep about a task: the provider that does it, and its folder."""
+    return {"runtime": with_model(require_agent(name))["runtime"], **({"folder": job["folder"]["name"]} if job.get("folder") else {})}
 
 
-def start_jobs(loop_id: str, work: list[tuple[str, str, str, dict[str, str] | None]]) -> None:
-    """Give each agent its task: (agent, what the chat shows, the full message, its folder in a project with several)."""
+def start_jobs(loop_id: str, work: list[tuple[str, str, str, dict[str, str] | None]], **more: Any) -> None:
+    """Give each agent its task: (agent, what the chat shows, the full message, its folder in a project with several).
+
+    more is saved with the chat's events, such as by: the agent this comes from, and returned: that one sent it back.
+    """
     with LOOP_LOCK:
         loop = find_loop(loop_id)
         if not loop or not loop.get("active"):
@@ -2387,7 +2390,7 @@ def start_jobs(loop_id: str, work: list[tuple[str, str, str, dict[str, str] | No
         save_loop(loop)
         together = {"batch": len(jobs)} if len(jobs) > 1 else {}
         for name, job in jobs.items():
-            chats.append_event(loop["chat"], "handoff", require_agent(name)["alias"], job["shown"], **together, **shown_folder(job))
+            chats.append_event(loop["chat"], "handoff", require_agent(name)["alias"], job["shown"], **together, **more, **shown_job(name, job))
     for name, job in jobs.items():
         if not is_current(name, job["run"]):
             continue  # stopped by the user meanwhile
@@ -2537,7 +2540,8 @@ def advance(loop_id: str, name: str, *, force: bool = False) -> None:
             next_alias = team.next_cycle_target(require_agent(only)["alias"], status, chat_roster(loop["chat"]))
             if next_alias:
                 target = resolve_chat_target(loop["chat"], next_alias)
-                start_jobs(loop_id, [(target, *cycle_task(only, target, status, job["result"]), job.get("folder"))])
+                came = {"by": require_agent(only)["alias"], **({"returned": True} if status == "fix_requested" else {})}
+                start_jobs(loop_id, [(target, *cycle_task(only, target, status, job["result"]), job.get("folder"))], **came)
                 return
         ending = "" if len(jobs) == 1 else f"All {len(jobs)} agents are done. "
         log_loop(orchestrator, f"RESULT from {', '.join(jobs)}")
@@ -2653,7 +2657,7 @@ def resume_job(chat_id: str, alias: str, *, restart: bool = False) -> None:
         why = HUNG if restart else SIGNED_OUT if job["state"] == "sign" else "You were stopped before you finished this task." if job["state"] == "stopped" else f"Your last run ended with a problem: {job['result']}"
         job.update(state="working", run=new_run(), result=None, restarted=False, partial="", question="")
         save_loop(loop)
-        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_folder(job))
+        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_job(name, job))
     if restart and agent_is_busy(name):
         stop_agent(name)
     begin_again(loop, name, f"{why}\n\nCheck what is already done, then go on with it. The task:\n{job['task']}")
@@ -2751,7 +2755,7 @@ def answer_job(chat_id: str, alias: str, text: str, asked: int, files: list[str 
         loop["files"] = tags.merge(loop.get("files"), tagged)
         save_loop(loop)
         chats.append_event(chat_id, "answer", "you", text, to=alias, **shown_tags(tagged))
-        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_folder(job))
+        chats.append_event(chat_id, "handoff", alias, job["shown"], again=True, **shown_job(name, job))
         chats.mark_read(chat_id, asked)
     begin_again(loop, name, f"The user answered your question.\n\n{told}\n\nGo on with your task:\n{task}")
 
@@ -2777,7 +2781,7 @@ def give_job(chat_id: str, alias: str, to: str) -> str:
         loop["jobs"] = {(target if key == name else key): (new if key == name else job) for key, job in loop["jobs"].items()}
         save_loop(loop)
         chats.append_event(chat_id, "note", "controller", f"You gave {alias}'s task to {label}.", left=alias)
-        chats.append_event(chat_id, "handoff", label, old["shown"], again=True, **shown_folder(old))
+        chats.append_event(chat_id, "handoff", label, old["shown"], again=True, **shown_job(target, new))
     if working and agent_is_busy(name):
         stop_agent(name)
     wrote = old.get("partial") or old["result"]
@@ -3178,7 +3182,7 @@ def send_chat(
                 if not chat_id:
                     erase_chat(chat)  # The message stays in the box, so this chat would be an empty one.
                 raise
-            chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged))
+            chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged), **({"again": True} if again else {}))
         try:
             send_message(master, message + tags.text(tagged), source="master", files=tags.merge(earlier, tagged))
         except AgentError as exc:

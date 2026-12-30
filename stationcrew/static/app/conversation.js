@@ -15,7 +15,7 @@ export function itemsOf(events, chat) {
     if (e.kind === "user") { request = e.text; begun = false; failed = ""; } else if (e.kind === "handoff" || e.kind === "result") begun = true;
     if (e.kind === "handoff") {
       if (!group) items.push(group = { key: `runs-${e.n}`, type: "runs", runs: [] });
-      const run = { key: `run-${e.n}`, who: e.who, task: e.text, folder: e.folder || "", at: e.at, end: "run" };
+      const run = { key: `run-${e.n}`, who: e.who, task: e.text, folder: e.folder || "", runtime: e.runtime, by: e.by, returned: e.returned, batch: e.batch, at: e.at, end: "run" };
       group.runs.push(run);
       open.push(run);
       continue;
@@ -31,7 +31,7 @@ export function itemsOf(events, chat) {
     }
     if (e.kind === "ask" && e.who !== "master") {
       const run = open.find((item) => item.who === e.who);
-      if (run) { Object.assign(run, { end: "ask", until: e.at, report: e.text }); open.splice(open.indexOf(run), 1); }
+      if (run) { Object.assign(run, { end: "ask", asked: true, until: e.at, report: e.text }); open.splice(open.indexOf(run), 1); }
       // Open questions stay at the end, where they are seen, until they are answered.
       if (unanswered.has(e.n)) { cards.push({ key: `ask-${e.n}`, type: "ask", waiting: true, ...unanswered.get(e.n) }); continue; }
       group = null;
@@ -43,7 +43,7 @@ export function itemsOf(events, chat) {
       const run = items.flatMap((item) => item.runs || []).findLast((item) => item.who === e.to && item.end === "ask");
       if (run) run.end = "ok";
     }
-    const item = { key: `event-${e.n}`, type: e.kind, who: e.who, text: e.text };
+    const item = { key: `event-${e.n}`, type: e.kind, who: e.who, text: e.text, at: e.at, again: e.again };
     if (e.kind === "user" || e.kind === "answer") item.tags = e.files;
     if (e.kind === "ask") Object.assign(item, { question: e.question, options: e.options });
     if (e.kind === "user" && before?.kind === "ask") item.told = before.who;

@@ -1020,6 +1020,23 @@ class DevicePageTests(PageTests):
         await self.browser.cdp.send("Runtime.evaluate", {"expression": "delete visualViewport.height; delete visualViewport.offsetTop; visualViewport.dispatchEvent(new Event('resize'))"}, phone.session)
         self.assertEqual(await phone.do("document.body.getBoundingClientRect().bottom"), 844)
 
+    async def test_the_flow_on_the_phone(self) -> None:
+        self.working.pop("1")
+        self.flow()
+        phone = await self.phone(320, 640)
+        await phone.do("location.hash = '#/chat/1'")
+        await phone.until("document.querySelector('.log')?.childElementCount")
+        await phone.do("document.querySelector('.tooling button[aria-label=Flow]').click()")
+        await phone.until("document.querySelectorAll('.flow .step').length === 8")
+        await phone.do("document.querySelectorAll('.did-head')[2].click()")
+        for width, height in ((320, 640), (390, 844), (844, 390)):
+            await phone.size(width, height)
+            self.assertEqual(await phone.do("[...document.querySelectorAll('.flowing *')].filter(e => e.checkVisibility() && (e.getBoundingClientRect().right > innerWidth + 1 || e.getBoundingClientRect().left < 0)).length"), 0, width)
+            self.assertGreaterEqual(await phone.do("Math.min(...[...document.querySelectorAll('.did-head, .in-out .tb')].filter(e => e.checkVisibility()).map(e => e.getBoundingClientRect().height))"), 40)
+        # From there it goes on to everything the agent did.
+        await phone.do("document.querySelector('.in-out:not([hidden]) button').click()")
+        await phone.until("document.querySelector('.tab[aria-selected=true]')?.innerText.includes('Tester')")
+
     async def test_messages_wait_for_the_computer(self) -> None:
         phone = await self.phone()
         await phone.until("navigator.serviceWorker.controller")

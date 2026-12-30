@@ -189,7 +189,7 @@ function place() {
   drawList();
 }
 async function openRun(who, back) { if (await manage.close()) { side = "work"; work.openRun(who, back); } }
-const TOOLS = { ...(AWAY ? {} : { file: ["files", "top.files"], web: ["globe", "top.browser"], term: ["terminal", "top.terminal"] }), crew: ["activity", "top.crew"] };
+const TOOLS = { ...(AWAY ? {} : { file: ["files", "top.files"], web: ["globe", "top.browser"], term: ["terminal", "top.terminal"] }), crew: ["activity", "top.crew"], flow: ["split", "top.flow"] };
 async function openTool(kind, seek = "") {
   if (!TOOLS[kind]) { toast(t("away.only")); return; }
   if (!talkReady() || !await manage.close()) return;
@@ -269,7 +269,7 @@ function toChat() {
 }
 let chosen = null;   // the project picked on another device
 const TOOL_KEYS = { file: () => keys("E", true), term: () => keys("J") };
-const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(foldersOf(chatHere())).includes(tab.slice(5)) || !terminalsLoaded) : ["crew", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && !!openChat() && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
+const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(foldersOf(chatHere())).includes(tab.slice(5)) || !terminalsLoaded) : ["crew", "flow", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && !!openChat() && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
 
 /* ---------- menus ---------- */
 let sideBefore = "chat";   // where a narrow window goes back to

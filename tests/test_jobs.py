@@ -545,6 +545,21 @@ class JobTests(unittest.TestCase):
         self.end(self.turn("researcher"), "", True)
         self.assertEqual(next(event for event in chats.read_events(chat) if event["kind"] == "result")["files"], [os.path.join("src", "a b.ts"), "one.py", "two.py"])
 
+    def test_the_chat_keeps_who_sent_a_task_back(self) -> None:
+        agents.create_agent("tester", "claude", "tester")
+        agents.create_agent("implementer", "claude", "implementer")
+        chat = self.begin("HANDOFF tester\nTASK: Test it")
+        chats.update_chat(chat, models={"implementer": {"runtime": "codex", "model": "", "effort": ""}})
+        for who, reply in (("tester", "Broken.\nSTATUS: fix_requested"), ("implementer", "Fixed.\nSTATUS: fix_done")):
+            self.end(self.turn(who), reply, False)
+            self.settle()
+        found = [[event["who"], event["runtime"], event.get("by"), event.get("returned")] for event in chats.read_events(chat) if event["kind"] == "handoff"]
+        self.assertEqual(found, [["tester", "claude", None, None], ["implementer", "codex", "tester", True], ["tester", "claude", "implementer", None]])
+        # Going on after a stop is marked too, so that it still counts as the same request.
+        agents.stop_chat(chat)
+        agents.send_chat(chat, "Go on", again=True)
+        self.assertEqual([event.get("again") for event in chats.read_events(chat) if event["kind"] == "user"], [None, True])
+
     def test_random_steps_lose_nothing_and_never_hang(self) -> None:
         self.guard, self.open = threading.Lock(), []
         agents.create_agent("tester", "claude", "tester")
@@ -564,7 +579,7 @@ class JobTests(unittest.TestCase):
             if not turn[0].startswith("master"):
                 if dice.random() < 0.25:
                     return f"found-{number}.\nASK: Which?\nOPTION: A", failed
-                return f"found-{number}. {dice.choice(['', '', 'STATUS: fix_requested', 'STATUS: fix_done', 'STATUS: passed'])}", failed
+                return f"found-{number}.\n{dice.choice(['', '', 'STATUS: fix_requested', 'STATUS: fix_done', 'STATUS: passed'])}", failed
             many = "\n\n".join(f"HANDOFF researcher\nTASK: Look {n}" for n in range(dice.randint(2, 4)))
             one = f"HANDOFF {dice.choice(['tester', 'implementer', 'researcher', 'nobody'])}\nTASK: Do it"
             return dice.choice([many, many, one, one, "UPDATE tester\nROLE: tester", "DONE: Fine.", "ASK: Which?\nOPTION: A", "Plain answer"]), failed

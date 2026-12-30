@@ -1427,6 +1427,98 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelector('.tooling button').click()")
         await self.until("!document.querySelector('.work').offsetParent && document.querySelector('.log').offsetParent")
 
+    STEPS = "[...document.querySelectorAll('.flow .step')].map(e => [e.querySelector('b').innerText, e.className.split(' ')[1]].join(' '))"
+
+    def flow(self) -> None:
+        """A request with a task that is sent back, two agents at once, and a question."""
+        done = {"outcome": "finished"}
+        self.write("1", [
+            ("user", "you", "Export invoices as a PDF"),
+            ("handoff", "researcher", "Compare the PDF libraries\nand their size", {"runtime": "claude"}), ("result", "researcher", "## Three libraries\nThe small one is enough.", done),
+            ("handoff", "implementer", "Write the export", {"runtime": "codex"}), ("result", "implementer", "Written.\nSTATUS: fix_done", done),
+            ("handoff", "tester", "Test the export", {"runtime": "claude", "by": "implementer"}), ("result", "tester", "December lands in January.\nSTATUS: fix_requested", done),
+            ("handoff", "implementer", "Fix the reported bugs", {"runtime": "codex", "by": "tester", "returned": True}), ("result", "implementer", "Fixed.", done),
+            ("handoff", "tester", "Look at the page", {"batch": 2}), ("handoff", "researcher", "Read the old code", {"batch": 2, "folder": "api"}),
+            ("result", "researcher", "Nothing old is left.", done), ("ask", "tester", "Which month?", {"question": "Which month?", "options": []}),
+            ("answer", "you", "June", {"to": "tester"}), ("handoff", "tester", "Look at the page", {"again": True}), ("result", "tester", "June works.", done),
+            ("reply", "master", "The export **works**."),
+        ])
+
+    async def open_flow(self) -> None:
+        await self.js("document.querySelector('.tooling button[aria-label=Flow]').click()")
+        await self.until("document.querySelector('.flowing')")
+
+    async def test_the_flow_of_a_request(self) -> None:
+        self.working.pop("1")
+        self.flow()
+        await self.size(1440)
+        await self.open("1")
+        await self.open_flow()
+        self.assertEqual(await self.js(self.STEPS), [f"{who} ok" for who in ("Researcher", "Implementer", "Tester", "Implementer", "Tester", "Researcher", "Tester", "Master")])
+        said = await self.js("document.querySelector('.flow').innerText")
+        for text in ("Compare the PDF libraries", "Three libraries", "Codex", "Tester sent it back", "At the same time", "api", "You answered: June", "The export works."):
+            self.assertIn(text, said)
+        self.assertNotIn("STATUS", said)
+        self.assertEqual(await self.js("document.querySelectorAll('.flow .atonce .step').length"), 2)
+        self.assertIn("7 steps", await self.js("document.querySelector('.flowing').parentNode.innerText"))
+        # A step shows what went in and what came out, and stays open while the page is updated.
+        head = "document.querySelectorAll('.did-head')[2]"
+        await self.js(f"{head}.click()")
+        self.assertEqual(await self.js(f"[...{head}.nextSibling.querySelectorAll('h3')].map(e => e.innerText)"), ["Task", "Result"])
+        with chats.LOCK:
+            chats.append_event("1", "user", "you", "Thanks")
+            chats.append_event("1", "reply", "master", "You are welcome")
+        # The newest request is shown by itself, and an older one can be picked.
+        await self.until("document.querySelector('.flowing select')?.checkVisibility() && document.querySelector('.about').innerText === 'Thanks'")
+        self.assertEqual(await self.js(self.STEPS), ["Master ok"])
+        await self.js("(() => { const s = document.querySelector('.flowing select'); s.value = s.options[1].value; s.dispatchEvent(new Event('change')); })()")
+        self.assertEqual(await self.js("document.querySelector('.about').innerText"), "Export invoices as a PDF")
+        # The first run of the implementer is the one before its last.
+        await self.js("document.querySelectorAll('.did-head')[1].click()")
+        await self.js("document.querySelectorAll('.did-head')[1].nextSibling.querySelector('button').click()")
+        await self.until("document.querySelector('.tab[aria-selected=true]').innerText.includes('Implementer')")
+
+    async def test_the_flow_grows_while_agents_work(self) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self.write("1", [("user", "you", "Go"), ("handoff", "tester", "Test it")])
+        self.working["1"] = {"who": "tester", "since": now, "note": "", "queued": False, "all": [{"who": "tester", "since": now}]}
+        await self.size(1440)
+        await self.open("1")
+        await self.open_flow()
+        self.assertEqual(await self.js(self.STEPS), ["Tester run"])
+        await self.js("document.querySelector('.did-head').click()")
+        self.assertTrue(await self.js("!!document.querySelector('.step.run .num').dataset.since"))
+        with chats.LOCK:
+            chats.append_event("1", "result", "tester", "Broken", outcome="finished")
+            self.working["1"] = {"who": "master", "since": now, "note": "", "queued": False, "all": [{"who": "master", "since": now}]}
+        await self.until(f"{self.STEPS}.join() === 'Tester ok,Master run'")
+        self.assertIn("Decides what comes next", await self.js("document.querySelector('.flow').innerText"))
+        self.assertEqual(await self.js("document.querySelector('.did-head').getAttribute('aria-expanded')"), "true")
+        self.assertIn("Broken", await self.js("document.querySelector('.in-out').innerText"))
+        with chats.LOCK:
+            chats.append_event("1", "stopped", "controller", "You stopped this.", outcome="stopped")
+            self.working.pop("1")
+        await self.until(f"{self.STEPS}.join() === 'Tester ok,stationcrew stop'")
+        # Going on after a stop is still the same request, and a new message is a new one.
+        with chats.LOCK:
+            chats.append_event("1", "user", "you", "Go on", again=True)
+            chats.append_event("1", "handoff", "tester", "Test again")
+            chats.append_event("1", "result", "tester", "tester failed: no connection", outcome="failed")
+            chats.append_event("1", "reply", "master", "Not tested")
+        await self.until(f"{self.STEPS}.join() === 'Tester ok,stationcrew stop,Tester fail,Master ok'")
+        self.assertIn("You: Go on", await self.js("document.querySelector('.flow').innerText"))
+        with chats.LOCK:
+            chats.append_event("1", "user", "you", "Something else")
+        await self.until("document.querySelector('.about').innerText === 'Something else'")
+        self.assertEqual(await self.js("document.querySelector('.flow').children.length"), 0)
+
+    async def test_a_chat_without_a_flow(self) -> None:
+        await self.js("location.hash = '#/new'")
+        await self.until("location.hash === '#/new' && !document.querySelector('[aria-current]')")
+        await self.open_flow()
+        self.assertIn("Nothing here yet", await self.js("document.querySelector('.work').innerText"))
+        self.assertFalse(await self.js("document.querySelector('.flowing').checkVisibility()"))
+
     def shop(self) -> Path:
         """Give chat 1 a project folder that really exists."""
         root = self.home / "my shop"

@@ -680,6 +680,45 @@ p.bad { color: var(--bad); }
 .tl .tp:not(.now) .num { color: var(--icon); }
 .tl i { flex: 0 1 0; }
 
+/* the flow of a request: one step below the other, on a line */
+.flowing { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 16px; }
+.flowing:focus-visible { outline-offset: -2px; }
+.flowing > select { width: 100%; margin-bottom: 10px; }
+.about { margin-bottom: 14px; padding: 8px 12px; border-radius: 8px; background: var(--on); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+.flow, .atonce ul { margin: 0; padding: 0; list-style: none; }
+.flow > li, .atonce li { position: relative; padding-bottom: 12px; }
+.flow > li:not(:last-child)::before, .atonce li:not(:last-child)::before { content: ""; position: absolute; left: 14px; top: 0; bottom: 0; width: 2px; background: var(--line); }
+.flow > li:first-child::before { top: 20px; }
+.step { position: relative; display: flex; align-items: flex-start; gap: 10px; }
+.step > .st { width: 30px; height: 34px; margin-top: 4px; align-items: center; justify-content: center; background: var(--bg); }
+.step > .st svg { width: 24px; height: 24px; stroke-width: 1.7; }
+.did-box { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--raise); overflow: hidden; }
+.step.run .did-box { border-color: var(--run); background: var(--mark); }
+.step.ask .did-box, .step.sign .did-box { border-color: var(--ask); }
+.step.fail .did-box { border-color: var(--bad); }
+.did-box .did-head { width: 100%; min-height: 44px; padding: 8px 12px; display: flex; flex-direction: column; justify-content: center; gap: 2px; border: 0; background: none; text-align: left; }
+.did-box .did-head:hover { background: var(--hover); }
+.did-box .did-head:focus-visible { outline-offset: -2px; }
+.did-box .did-head > * { max-width: 100%; }
+.did-box .did-head > .row { align-self: stretch; gap: 8px; }
+.did-box .did-head b { font-weight: 600; }
+.did-box .did-head .row > svg { flex: none; width: 15px; height: 15px; color: var(--mute); }
+.did-box .did-head[aria-expanded=true] .row > svg { transform: rotate(180deg); }
+.did-box .where { flex: 0 1 auto; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border: 1px solid var(--line); border-radius: 5px; font-size: 12px; color: var(--mute); }
+.in-out { padding: 10px 12px 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; border-top: 1px solid var(--line); }
+.in-out > section { width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.in-out h3 { margin-bottom: 4px; font-size: 13px; font-weight: 600; color: var(--icon); }
+.in-out ul.files { padding-left: 18px; }
+.passed { position: relative; display: flex; align-items: flex-start; gap: 18px; padding: 0 0 12px 7px; color: var(--mute); overflow-wrap: anywhere; }
+.flow > li > .passed:only-child { padding-bottom: 0; }
+.passed svg { flex: none; width: 16px; height: 16px; margin-top: 2px; background: var(--bg); box-shadow: 0 0 0 4px var(--bg); }
+.passed.sent { color: var(--ask); }
+.flow > li.atonce { margin: 0 0 12px; padding: 10px 10px 0; border: 1px dashed var(--edge); border-radius: 8px; background: var(--bg); }
+.flow > li.atonce::before { content: none; }
+.atonce > p { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.atonce > p svg { width: 15px; height: 15px; }
+.atonce li::before { content: none !important; }   /* they don't follow one another */
+
 /* a window of its own */
 [data-window] .chats, [data-window] .veil { display: none !important; }
 [data-window=tabs][data-docked=true] .chat { display: none; }
@@ -691,6 +730,7 @@ p.bad { color: var(--bad); }
   html { touch-action: manipulation; }   /* two quick taps are two taps, not a zoom */
   :is(.in, .seek, .pal input, .comp textarea, input, textarea, select) { font-size: 16px; }   /* below that, an iPhone zooms in on a field and stays there */
   .dlg, .dlg.wide, .dlg.pal { margin: auto; max-height: calc(100% - 24px - var(--up) - var(--low)); overflow: auto; }
+  .in-out .tb { height: 40px; }   /* also when the phone is held sideways */
 }
 /* Installed on an iPhone with round corners, the space at the bottom is not always reported. */
 @media (pointer: coarse) and (display-mode: standalone) { :root { --low: max(env(safe-area-inset-bottom, 0px), 14px); } }

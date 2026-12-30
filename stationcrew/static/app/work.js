@@ -5,6 +5,7 @@ import { layoutOf as savedLayout, setLayout as saveLayout, NEW } from "./views.j
 import { windowId, windows, windowOf, setWindow, holder, showWindow, newWindow, takeOver, putBack, tabsOf, placeIn as homeOf } from "./windows.js";
 import { tell, hear } from "./link.js";
 import { crewView } from "./crew.js";
+import { flowView } from "./flow.js";
 import { runView } from "./run-view.js";
 import { filesView, fileView } from "./files.js";
 import { webView } from "./web.js";
@@ -15,16 +16,17 @@ import { docOf, readDoc, saveDoc, discard, unsaved, fileMarks, flushDocs } from 
 import { apart, fileKey, join, placeIn, same, tabPath } from "./paths.js";
 
 const kindOf = (tab) => tab.split(":")[0], restOf = (tab) => tab.slice(kindOf(tab).length + 1);
-// A tab is its kind and what it shows: "crew", "web", "run:tester", "file:src/export.ts", "file:/work/api/main.go" for a file outside the main folder, or "file:" for the folder tree.
+// A tab is its kind and what it shows: "crew", "flow", "web", "run:tester", "file:src/export.ts", "file:/work/api/main.go" for a file outside the main folder, or "file:" for the folder tree.
 function infoOf(tab) {
   const rest = restOf(tab), chat = t("app.thisChat");
   if (kindOf(tab) === "run") return { icon: "scroll-text", label: agentName(rest), scope: chat };
   if (kindOf(tab) === "file") return { icon: rest ? "file-code" : "files", label: rest ? leaf(rest) : t("top.files"), scope: t("app.project") };
   if (kindOf(tab) === "term") return { icon: "terminal", label: terminalName(rest), scope: t("app.project") };
+  if (kindOf(tab) === "flow") return { icon: "split", label: t("top.flow"), scope: chat };
   return kindOf(tab) === "web" ? { icon: "globe", label: t("top.browser"), scope: chat } : { icon: "activity", label: t("top.crew"), scope: chat };
 }
-const FIRST = { crew: "crew", web: "web", file: "file:" };   // what a tool button opens
-const KINDS = ["file", "web", "term", "crew"];
+const FIRST = { crew: "crew", flow: "flow", web: "web", file: "file:" };   // what a tool button opens
+const KINDS = ["file", "web", "term", "crew", "flow"];
 let tabCount = 0;
 // A window of its own has its own arrangement.
 const layoutOf = (id) => windowId ? windowOf()?.layout || { wide: false, panes: [] } : savedLayout(id);
@@ -335,7 +337,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   /* drawing */
   function viewOf(tab) {
     const kind = kindOf(tab), rest = restOf(tab);
-    if (!views.has(tab)) views.set(tab, kind === "run" ? runView(rest) : kind === "web" ? webView() : kind === "term" ? terminalView(rest, { onNew: addTerminal, onGone: loadTerminals }) : kind === "file" ? (rest ? fileView(rest, { ...explore, onOpen: onFile }) : filesView({ ...explore, onOpen: onFile })) : crewView({ onOpen: (who) => open(`run:${who}`), onStop, onAct, onGive, onQuestion }));
+    if (!views.has(tab)) views.set(tab, kind === "run" ? runView(rest) : kind === "web" ? webView() : kind === "term" ? terminalView(rest, { onNew: addTerminal, onGone: loadTerminals }) : kind === "file" ? (rest ? fileView(rest, { ...explore, onOpen: onFile }) : filesView({ ...explore, onOpen: onFile })) : kind === "flow" ? flowView({ onOpen: (who, back) => { open(`run:${who}`); viewOf(`run:${who}`).show(back || 1); } }) : crewView({ onOpen: (who) => open(`run:${who}`), onStop, onAct, onGive, onQuestion }));
     return views.get(tab);
   }
   function drop(tab) { views.get(tab)?.end?.(); views.delete(tab); }
