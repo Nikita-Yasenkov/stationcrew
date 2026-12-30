@@ -98,8 +98,13 @@ class RunTests(unittest.TestCase):
         self.assertEqual(send(self.chat, {"draft": "Half"}), 200)
         self.assertEqual(send("new", {"draft": "Other"}), 200)
         self.assertIn(send("99", {"draft": "x"}), {400, 404})
-        self.assertEqual(send(self.chat, {"layout": {"panes": [{"tabs": []}] * 3}}), 422)
+        self.assertEqual(send(self.chat, {"layout": {"panes": [{"tabs": []}] * 51}}), 422)
+        self.assertEqual(send(self.chat, {"layout": {"panes": [{"tabs": ["crew"], "box": {"x": -1, "y": 0, "w": 300, "h": 200}}]}}), 422)
         self.assertEqual(client.get("/api/views").json()["views"], {self.chat: {"layout": layout, "draft": "Half"}, "new": {"draft": "Other"}})
+        # Panes that stand on the canvas keep their places.
+        placed = {"wide": False, "panes": [{"tabs": [name], "on": 0, "box": {"x": 8 + 300 * i, "y": 8, "w": 290, "h": 200, "z": i + 1}} for i, name in enumerate(("crew", "flow", "web"))]}
+        self.assertEqual(send(self.chat, {"layout": placed}), 200)
+        self.assertEqual(views.load()[self.chat]["layout"], placed)
         agents.delete_chat(self.chat)
         self.assertEqual(views.load(), {"new": {"draft": "Other"}})
         views._path().write_text("{broken", encoding="utf-8")

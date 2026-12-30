@@ -14,6 +14,7 @@ If stationcrew stops, the page shows the command that starts it again and reconn
 - [Parallel work](#parallel-work)
 - [Stopping, waiting and questions](#stopping-waiting-and-questions)
 - [Tags and attachments](#tags-and-attachments)
+- [Arranging the panes](#arranging-the-panes)
 - [Files](#files)
 - [Browser](#browser)
 - [Terminal](#terminal)
@@ -93,6 +94,18 @@ Projects are saved on this computer only, as `projects` in `~/.stationcrew/agent
 - Your agents' providers can read what you attach.
 - There is no size limit, but agents may read only a part of a large file.
 - Moving a chat to another project takes its attachments along, and deleting it deletes them. Your own files stay as they are.
+
+## Arranging the panes
+
+What you open fills the space beside the chat. Drag a tab and that space becomes a canvas, where every pane stays where you put it.
+
+- Let go of a tab anywhere on the canvas to give it a pane there, on the tabs of another pane to add it to them, or outside the window to open it in its own window. Esc gives up.
+- Drag a pane by the dots or the empty part of its tab bar, and resize it at any edge or corner. Edges that come close to another pane line up with it.
+- Past the right or lower edge the canvas gets larger. Scroll, or drag its background, to look around.
+- With the keyboard, focus the dots: the arrow keys move the pane, and with Shift they resize it. **Move tab to its own pane** in the pane's **More** menu does the rest.
+- **Tidy up** in the same menu makes the panes fill the space again. **Full width, chat below** gives the canvas the whole window.
+
+Each chat keeps its own arrangement. Windows narrower than 600 pixels, such as on a phone, show the panes below each other instead.
 
 ## Files
 

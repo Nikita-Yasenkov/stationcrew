@@ -192,16 +192,30 @@ class CommandItem(BaseModel):
     enabled: bool = True
 
 
+class BoxBody(BaseModel):
+    """Where a pane is on the canvas, in pixels. The highest z is in front."""
+
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    w: int = Field(gt=0)
+    h: int = Field(gt=0)
+    z: int = Field(0, ge=0)
+
+
 class PaneBody(BaseModel):
     tabs: list[Annotated[str, Field(min_length=1, max_length=2000)]]
     on: int = Field(0, ge=0)
+    box: BoxBody | None = None  # Without one, the panes fill the work side.
+
+
+PANES = 50  # Far more than anyone can use at once.
 
 
 class LayoutBody(BaseModel):
     wide: bool = False
-    panes: list[PaneBody] = Field([], max_length=2)
+    panes: list[PaneBody] = Field([], max_length=PANES)
     root: str | None = None  # The folder that the paths in the tabs start from.
-    others: dict[str, Annotated[list[PaneBody], Field(max_length=2)]] | None = None  # In a new chat: the panes of the projects it was in before, by folder.
+    others: dict[str, Annotated[list[PaneBody], Field(max_length=PANES)]] | None = None  # In a new chat: the panes of the projects it was in before, by folder.
 
 
 class TagItem(BaseModel):
