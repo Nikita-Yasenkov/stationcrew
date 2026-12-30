@@ -1,6 +1,7 @@
 // The pages of a PDF: scrolling, zoom, search and copying. PDF.js draws them; it is loaded when the first PDF is opened.
-import { t, el, iconButton, setText, setAttr } from "./util.js";
+import { t, el, icon, iconButton, keys, setText, setAttr } from "./util.js";
 import { cover } from "./cover.js";
+import { toast } from "./toast.js";
 
 const LIB = new URL("./lib/pdfjs/", import.meta.url).href;
 const WHOLE = 20 * 1048576;   // Up to this size the whole file is read at once, so its pages stay readable when it changes.
@@ -18,8 +19,9 @@ const loadLib = () => loading ||= (async () => {
   } catch (error) { css.remove(); loading = null; throw error; }
 })();
 
-// show({url, key, size}) shows a file, and with another key its next version at the same place.
-export function pdfView({ label, extra }) {
+// show({url, key, v, size, signed}) shows a file, and with another key its next version at the same place.
+// save(make, v) writes the filled in form over version v; make gives the new file.
+export function pdfView({ label, extra, save }) {
   const pages = el("div", { class: "pdfViewer" }), box = el("div", { class: "pages", tabindex: 0, role: "region", "aria-label": label }, pages);
   const page = el("input", { class: "in num", type: "text", inputmode: "numeric", "aria-label": t("pdf.page"), title: t("pdf.page"), autocomplete: "off" }), count = el("span", { class: "mute" });
   const less = el("button", { type: "button", class: "ib", "aria-label": t("pdf.smaller"), title: t("pdf.smaller"), onclick: () => zoom(1 / STEP) }, "−");
@@ -29,10 +31,13 @@ export function pdfView({ label, extra }) {
   const found = el("span", { class: "mute", role: "status" }), before = iconButton("chevron-up", t("pdf.before"), () => search(true)), after = iconButton("chevron-down", t("pdf.after"), () => search(false));
   const tools = el("div", { class: "pdf-tools", role: "group", "aria-label": t("pdf.tools") },
     el("div", { class: "row tight" }, page, count), el("div", { class: "row tight" }, less, fit, more), el("div", { class: "row tight pdf-find" }, find, found, before, after), extra);
-  const cape = cover(() => box.focus()), node = el("div", { class: "doc-view pdf" }, tools, cape.line, el("div", { class: "stage" }, box, cape.over));
+  const cape = cover(() => box.focus()), about = el("p", { class: "mute sheet-about", hidden: true });
+  const says = el("span", { class: "grow", role: "status" }), saveButton = el("button", { type: "button", class: "tb small pri", title: `${t("file.save")} (${keys("S")})`, onclick: () => commit() }, t("file.save"));
+  const filled = el("div", { class: "note", hidden: true }, icon("pencil"), says, el("div", { class: "row tight" }, el("button", { type: "button", class: "tb small", onclick: discard }, t("pdf.discard")), saveButton));
+  const node = el("div", { class: "doc-view pdf" }, tools, filled, cape.line, about, el("div", { class: "stage" }, box, cape.over));
   const controls = [page, less, more, fit, find, before, after];
   // wanted is the file to show, shown the one on the screen, task the one being opened.
-  let lib = null, viewer = null, links = null, bus = null, finder = null, shown = null, task = null, wanted = null, failedAt = 0, password = "", broken = "", place = null, sought = "", ended = false;
+  let lib = null, viewer = null, links = null, bus = null, finder = null, shown = null, task = null, wanted = null, failedAt = 0, password = "", broken = "", place = null, sought = "", ended = false, dirty = false, job = null;   // dirty: fields were filled in, and are not saved
   const stop = new AbortController();
 
   function askPassword(answer, wrong) {
@@ -44,7 +49,7 @@ export function pdfView({ label, extra }) {
   /* ---------- opening ---------- */
   const visible = () => box.clientWidth > 0;
   async function load() {
-    if (ended || task || !wanted || wanted.key === shown?.key || !visible() || Date.now() - failedAt < AGAIN) return;
+    if (ended || task || !wanted || wanted.key === shown?.key || !visible() || dirty || Date.now() - failedAt < AGAIN) return;
     const file = wanted, mine = task = { key: file.key };
     if (!shown) cape.message(t("web.loading"));
     try {
@@ -63,7 +68,8 @@ export function pdfView({ label, extra }) {
       };
       const doc = await mine.loading.promise;
       if (ended || task !== mine) return;
-      put(doc, mine);
+      if (dirty) { mine.loading.destroy(); return; }   // something was filled in meanwhile
+      put(doc, mine, file);
       failedAt = 0;
     } catch (error) {
       mine.loading?.destroy();
@@ -71,18 +77,19 @@ export function pdfView({ label, extra }) {
       // A damaged file is read again when it changes, everything else after a moment.
       const damaged = ["InvalidPDFException", "FormatError"].includes(error?.name);
       if (damaged) broken = file.key; else { failedAt = Date.now(); console.error(error); }
+      pages.inert = false;
       if (shown) { cape.hide(); cape.warn(t("pdf.old")); } else cape.message(t(damaged ? "pdf.broken" : lib ? "pdf.failed" : "pdf.noViewer"));
     } finally { if (task === mine) task = null; }
     next();
   }
-  const next = () => { if (wanted && wanted.key !== broken) load(); };
+  const next = () => { drawFilled(); if (wanted && wanted.key !== broken) load(); };
   function build() {
     const { AnnotationMode } = lib.pdf, { EventBus, PDFLinkService, PDFFindController, PDFViewer, LinkTarget } = lib.viewer;
     bus = new EventBus();
     links = new PDFLinkService({ eventBus: bus, externalLinkTarget: LinkTarget.BLANK, externalLinkRel: "noopener noreferrer nofollow" });
     finder = new PDFFindController({ eventBus: bus, linkService: links });
-    // Without a scripting manager, scripts in a PDF have nothing to run in. Forms are only shown.
-    viewer = new PDFViewer({ container: box, viewer: pages, eventBus: bus, linkService: links, findController: finder, annotationMode: AnnotationMode.ENABLE, imageResourcesPath: `${LIB}images/`, maxCanvasPixels: 2 ** 25, maxCanvasDim: 32767, abortSignal: stop.signal });
+    // Without a scripting manager, scripts in a PDF have nothing to run in.
+    viewer = new PDFViewer({ container: box, viewer: pages, eventBus: bus, linkService: links, findController: finder, annotationMode: AnnotationMode.ENABLE_FORMS, imageResourcesPath: `${LIB}images/`, maxCanvasPixels: 2 ** 25, maxCanvasDim: 32767, abortSignal: stop.signal });
     links.setViewer(viewer);
     bus.on("pagesinit", () => {
       const back = place;
@@ -92,6 +99,7 @@ export function pdfView({ label, extra }) {
       drawPage();
     });
     bus.on("pagechanging", drawPage);
+    bus.on("annotationlayerrendered", ({ source }) => { if (shown?.signed) for (const field of source.div.querySelectorAll(".annotationLayer :is(input, select, textarea)")) field.disabled = true; });
     bus.on("scalechanging", () => {
       setText(fit, `${Math.round(viewer.currentScale * 100)}%`);
       setAttr(fit, "aria-label", `${fit.textContent}, ${t("pdf.fit")}`);
@@ -100,10 +108,12 @@ export function pdfView({ label, extra }) {
     bus.on("updatefindmatchescount", ({ matchesCount }) => drawFound(matchesCount));
     bus.on("updatefindcontrolstate", ({ state, matchesCount }) => drawFound(matchesCount, state));
   }
-  function put(doc, { key, loading: from }) {
+  function put(doc, { key, loading: from }, { v, signed }) {
     const last = shown;
     keep();
-    shown = { key, loading: from };
+    shown = { key, loading: from, doc, v, signed };
+    explain(shown);
+    pages.inert = false;
     sought = "";
     setText(found, "");
     viewer.setDocument(doc);
@@ -113,6 +123,36 @@ export function pdfView({ label, extra }) {
     cape.hide();
     for (const control of controls) control.disabled = false;
   }
+
+  /* ---------- filling in a form ---------- */
+  async function explain(one) {
+    const fields = await one.doc.getFieldObjects().catch(() => null), scripts = fields && await one.doc.hasJSActions().catch(() => false);
+    if (one !== shown || ended) return;
+    const text = fields && one.signed ? t("pdf.signed") : scripts ? t("pdf.scripts") : "";
+    about.hidden = !text;
+    setText(about, text);
+  }
+  function drawFilled() {
+    const late = dirty && !job && wanted && wanted.key !== shown.key;
+    filled.hidden = !dirty;
+    saveButton.hidden = late;
+    if (dirty) setText(says, t(late ? "pdf.late" : "pdf.filled"));
+  }
+  const typed = (e) => { if (e.target.closest?.(".annotationLayer") && e.target.matches("input, select, textarea") && !dirty && !job) { dirty = true; drawFilled(); } };
+  for (const kind of ["input", "change", "resetform"]) pages.addEventListener(kind, typed, true);
+  const commit = () => job ||= Promise.resolve().then(saveForm).finally(() => { job = null; if (!ended) next(); });
+  async function saveForm() {
+    if (!dirty || (wanted.key !== shown.key)) return;
+    const { doc, v } = shown, inside = pages.contains(document.activeElement);
+    document.activeElement?.closest(".annotationLayer") && document.activeElement.blur();   // the last field hands over its value when it is left
+    pages.inert = true;
+    // Until the new version is shown, nothing can be filled in: it would be lost.
+    try { const now = await save(() => doc.saveDocument(), v); dirty = false; pages.inert = now !== v; } catch (problem) { pages.inert = false; toast(problem instanceof TypeError ? t("file.notSaved") : problem.message); }
+    if (inside && !ended) box.focus();
+  }
+  function discard() { if (job) return; box.focus(); dirty = false; shown.key = ""; next(); }   // leaving the field counts as a change, so that comes first
+  // Going on to something else in stationcrew saves, as in tables. Another window doesn't.
+  node.addEventListener("focusout", (e) => { if (dirty && !job && !node.contains(e.relatedTarget) && document.hasFocus() && !ended && node.isConnected) commit(); });
 
   /* ---------- the place: which page is on top, and how far down in it ---------- */
   function keep() {
@@ -176,6 +216,7 @@ export function pdfView({ label, extra }) {
   });
   node.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f" && shown) { e.preventDefault(); find.focus(); find.select(); }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s" && dirty) { e.preventDefault(); commit(); }
   });
   const focus = () => (cape.over.querySelector("input") || box).focus();
 
@@ -185,8 +226,9 @@ export function pdfView({ label, extra }) {
     show(file) { wanted = file; next(); },
     // The browser forgets the scrolling of what is moved to another pane.
     scrollBack() { if (shown && place && visible()) go(place); },
-    end() {
+    async end() {
       ended = true;
+      await job;   // a form that is being saved still needs its file
       stop.abort();
       viewer?.setDocument(null);
       links?.setDocument(null);

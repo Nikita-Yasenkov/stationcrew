@@ -249,28 +249,44 @@ export function fileView(path, { onOpen, onTag }) {
   }
   const launchButton = (small) => el("button", { type: "button", class: `tb ${small || ""}`, onclick: launch }, t("file.launch"));
   // Changes to a document are saved right away. The version it was made from goes along, so nobody's newer one is lost.
-  async function sendChange(to, body) {
-    const got = await api(`files/${to}`, { ...at(doc.info), v: doc.info.modified, ...body });
-    Object.assign(doc.info, got);   // the next change starts from this version, even before it is read again
-    read();
+  async function sendChange(to, body, from = doc) {
+    const got = await api(`files/${to}`, { ...at(from.info), v: from.info.modified, ...body });
+    Object.assign(from.info, got);   // the next change starts from this version, even before it is read again
+    if (doc === from) read();
+    return got.modified;
   }
   async function change(cell) {
-    await sendChange("cell", cell);
-    toast(t("sheet.saved", { cell: cell.cell }), () => back("last"));
-  }
-  async function back(which) {
     const from = doc;
-    try { await sendChange("back", { which }); } catch (problem) { failed(problem); return; }
-    toast(t(which === "first" ? "toast.original" : "toast.undone"), () => { if (doc === from) back("last"); });
-    focus();
+    await sendChange("cell", cell);
+    toast(t("sheet.saved", { cell: cell.cell }), () => back("last", from));
+  }
+  async function rewrite(paragraph) {
+    const from = doc, version = await sendChange("paragraph", paragraph);
+    toast(t("word.saved"), () => back("last", from));
+    return version;
+  }
+  // The filled in form becomes the file. make can take a moment, and this tab may be closed by then.
+  async function fill(make, v) {
+    const from = doc, to = query({ ...at(from.info), v });
+    const got = await api(`files/form?${to}`, null, { headers: { "Content-Type": "application/pdf" }, body: await make() });
+    Object.assign(from.info, got);
+    if (doc === from) read();
+    toast(t("pdf.saved"), () => back("last", from));
+    return got.modified;
+  }
+  // Also works from the message about a change when the tab was closed by it.
+  async function back(which, from = doc) {
+    try { await sendChange("back", { which }, from); } catch (problem) { failed(problem); return; }
+    toast(t(which === "first" ? "toast.original" : "toast.undone"), () => back("last", from));
+    if (doc === from) focus();
   }
   // A PDF, a Word file or a table, in a viewer of its own. A table shows text that isn't saved yet too.
   function showPaper(got) {
-    const kind = { pdf: pdfView, word: wordView }[got.kind] || sheetView;
-    if (paper?.kind !== kind) { dropPaper(); paper = { kind, ...kind({ label: path, extra: launchButton("small"), save: change, undo: () => back("last") }) }; main.append(paper.node); }
+    const kind = { pdf: pdfView, word: wordView }[got.kind] || sheetView, words = got.kind === "word";
+    if (paper?.kind !== kind) { dropPaper(); paper = { kind, ...kind({ label: path, extra: launchButton("small"), save: words ? rewrite : got.kind === "pdf" ? fill : change, read: (n, v) => api(`files/paragraph?${query({ ...at(doc.info), v, n })}`), undo: () => back("last") }) }; main.append(paper.node); }
     paper.node.hidden = false;
     if (doc.dirty && doc.state.doc !== paper.typed) { paper.typed = doc.state.doc; texts += 1; }
-    paper.show(doc.dirty ? { text: textOf(doc), key: `text ${texts}`, table: true } : { url: `/api/files/document?${query({ ...at(got), v: got.modified })}`, key: `${got.full} ${got.modified}`, size: got.size, table: isTable(path), old: /\.xls$/i.test(path), edit: got.kind === "sheet" && /\.xls[xm]$/i.test(got.name) });
+    paper.show(doc.dirty ? { text: textOf(doc), key: `text ${texts}`, table: true } : { url: `/api/files/document?${query({ ...at(got), v: got.modified })}`, key: `${got.full} ${got.modified}`, v: got.modified, size: got.size, table: isTable(path), old: /\.xls$/i.test(path), signed: got.signed, edit: words || got.kind === "sheet" && /\.xls[xm]$/i.test(got.name) });
     if (place !== node.parentNode) { paper.scrollBack(); place = node.parentNode; }
   }
   function dropPaper() { paper?.end(); paper?.node.remove(); paper = null; }

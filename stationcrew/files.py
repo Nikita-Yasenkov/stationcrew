@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+import mmap
 import os
 import threading
 import time
@@ -16,6 +17,8 @@ from . import agents
 from . import cells
 from . import copies
 from . import edits
+from . import office
+from . import paragraphs
 from . import programs
 from . import team
 from . import unpack
@@ -365,7 +368,7 @@ def open_path(root: str, path: str, seen: float = 0, exact: bool = False, group:
         if full.suffix.lower() in IMAGES:
             return {**out, "kind": "image"}
         if full.suffix.lower() == ".pdf":
-            return {**out, "kind": "pdf", "original": copies.original(full, stat.st_mtime)}
+            return {**out, "kind": "pdf", "original": copies.original(full, stat.st_mtime), "signed": signed(full, stat.st_mtime)}
         if full.suffix.lower() in SHEETS:
             return {**out, "kind": "sheet", "original": copies.original(full, stat.st_mtime)}
         if full.suffix.lower() in WORDS:
@@ -383,6 +386,7 @@ def open_path(root: str, path: str, seen: float = 0, exact: bool = False, group:
 
 
 _measured: dict[tuple[str, float], bool] = {}
+_signed: dict[tuple[str, float], bool] = {}
 
 
 def document(root: str, path: str, seen: float) -> tuple[Path, str]:
@@ -466,6 +470,60 @@ def change_cell(root: str, path: str, seen: float, sheet: str, cell: str, kind: 
             return cells.change(old, sheet, cell, kind, value)
         except cells.CellError as exc:
             raise FileError(str(exc)) from exc
+
+    return change_document(root, path, seen, make)
+
+
+def _words_only(full: Path) -> None:
+    if full.suffix.lower() not in WORDS:
+        raise FileError("Only .docx and .docm files can be changed here.")
+
+
+def paragraph(root: str, path: str, seen: float, number: int) -> dict[str, Any]:
+    """The words of one paragraph of a Word file, as they can be changed."""
+    full = document(root, path, seen)[0]
+    _words_only(full)
+    try:
+        return paragraphs.read(full.read_bytes(), number)
+    except office.OfficeError as exc:
+        raise FileError(str(exc)) from exc
+
+
+def change_paragraph(root: str, path: str, seen: float, number: int, text: str, was: str) -> dict[str, Any]:
+    def make(full: Path, old: bytes) -> bytes:
+        _words_only(full)
+        try:
+            return paragraphs.change(old, number, text, was)
+        except office.OfficeError as exc:
+            raise FileError(str(exc)) from exc
+
+    return change_document(root, path, seen, make)
+
+
+def signed(full: Path, modified: float) -> bool:
+    """Whether a PDF has a digital signature. Any change would make it count as changed after signing."""
+    key = str(full), modified
+    if key not in _signed:
+        if len(_signed) > 100:
+            _signed.clear()
+        with full.open("rb") as fh:
+            if not os.fstat(fh.fileno()).st_size:
+                return False
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                _signed[key] = data.find(b"/ByteRange") >= 0
+    return _signed[key]
+
+
+def change_form(root: str, path: str, seen: float, new: bytes) -> dict[str, Any]:
+    """Save a PDF whose form was filled in. The page makes the new file, and it may only add to the end of the old one."""
+    def make(full: Path, old: bytes) -> bytes:
+        if full.suffix.lower() != ".pdf":
+            raise FileError("Only PDF files have forms that can be filled in here.")
+        if signed(full, seen):
+            raise FileError("This PDF is signed. A change would break the signature.")
+        if not new.startswith(old) or (new != old and b"%%EOF" not in new[len(old) :]):
+            raise FileError("The form could not be saved without changing the rest of the file, so nothing was saved.")
+        return new
 
     return change_document(root, path, seen, make)
 

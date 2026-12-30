@@ -586,6 +586,9 @@ def get_document(root: str, path: str, v: float) -> FileResponse:
     return FileResponse(full, media_type=kind, headers=SANDBOX)
 
 
+FORM_BYTES = 200_000_000
+
+
 class DocumentBody(BaseModel):
     root: str
     path: str = Field(min_length=1)
@@ -597,6 +600,12 @@ class CellBody(DocumentBody):
     cell: str = Field(max_length=10)
     kind: Literal["number", "text", "bool", "formula", "empty"]
     value: bool | float | str = ""
+
+
+class ParagraphBody(DocumentBody):
+    n: int = Field(ge=0)  # which paragraph
+    text: str
+    was: str
 
 
 class BackBody(DocumentBody):
@@ -611,6 +620,27 @@ def handle_changed(_request: Request, exc: files.Changed) -> JSONResponse:
 @app.post("/api/files/cell")
 def post_cell(body: CellBody) -> dict:
     return files.change_cell(body.root, body.path, body.v, body.sheet, body.cell, body.kind, body.value)
+
+
+@app.get("/api/files/paragraph")
+def get_paragraph(root: str, path: str, v: float, n: int) -> dict:
+    return files.paragraph(root, path, v, n)
+
+
+@app.post("/api/files/paragraph")
+def post_paragraph(body: ParagraphBody) -> dict:
+    return files.change_paragraph(body.root, body.path, body.v, body.n, body.text, body.was)
+
+
+@app.post("/api/files/form")
+async def post_form(root: str, path: str, v: float, request: Request) -> dict:
+    """The body is the PDF with the filled in form."""
+    data = bytearray()
+    async for part in request.stream():
+        data += part
+        if len(data) > FORM_BYTES:
+            raise HTTPException(413, "This PDF is too large to be filled in here.")
+    return await asyncio.to_thread(files.change_form, root, path, v, bytes(data))
 
 
 @app.post("/api/files/back")

@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import struct
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -132,6 +134,54 @@ class DocumentTests(unittest.TestCase):
         _, now = self.cell("a.xlsx", 2000, "A1", 51)
         self.back("a.xlsx", now["modified"], "first")
         self.assertEqual(full.read_bytes(), theirs)
+
+    def test_changing_a_paragraph_and_going_back(self) -> None:
+        full = self.shop / "a.docx"
+        first = words.make(words.p("One"), words.p("Two"))
+        full.write_bytes(first)
+        got = self.open("a.docx")
+        ask = lambda v, n: self.client.get("/api/files/paragraph", params={"root": str(self.shop), "path": "a.docx", "v": v, "n": n})  # noqa: E731
+        put = lambda v, n, text, was, path="a.docx": self.client.post("/api/files/paragraph", json={"root": str(self.shop), "path": path, "v": v, "n": n, "text": text, "was": was})  # noqa: E731
+        self.assertEqual(ask(got["modified"], 1).json(), {"text": "Two", "tracked": False, "things": False})
+        self.assertEqual((ask(got["modified"] - 1, 1).status_code, ask(got["modified"], 7).status_code), (400, 400))
+        made = put(got["modified"], 1, "Three", "Two")
+        self.assertEqual(made.status_code, 200)
+        self.assertEqual(ask(made.json()["modified"], 1).json()["text"], "Three")
+        # Not over a newer version, nor over another paragraph that has this number now.
+        os.utime(full, (3000, 3000))
+        self.assertEqual(put(made.json()["modified"], 0, "x", "One").status_code, 409)
+        self.assertEqual(put(3000, 0, "x", "Not this").status_code, 400)
+        (self.shop / "a.xlsx").write_bytes(sheets.make({"One": ({1: ""}, "")}))
+        os.utime(self.shop / "a.xlsx", (3000, 3000))
+        self.assertEqual(put(3000, 0, "x", "", "a.xlsx").status_code, 400)
+        os.utime(full, (made.json()["modified"],) * 2)
+        self.assertEqual(self.back("a.docx", full.stat().st_mtime, "first")[0], 200)
+        self.assertEqual(full.read_bytes(), first)
+
+    def test_a_form_only_adds_to_its_file(self) -> None:
+        full = self.shop / "form.pdf"
+        first = pdfs.make(["Form"], form=True)
+        full.write_bytes(first)
+        got = self.open("form.pdf")
+        self.assertFalse(got["signed"])
+        send = lambda v, data, path="form.pdf": self.client.post("/api/files/form", params={"root": str(self.shop), "path": path, "v": v}, content=data)  # noqa: E731
+        for bad in (b"", first[:-20] + b"9 0 obj 1 endobj %%EOF", b"x" + first, first + b"half"):
+            self.assertEqual(send(got["modified"], bad).status_code, 400)
+        self.assertEqual(send(got["modified"] - 1, first + b"more %%EOF").status_code, 409)
+        self.assertEqual(full.read_bytes(), first)
+        made = send(got["modified"], first + b"more\n%%EOF\n")
+        self.assertEqual((made.status_code, full.read_bytes()), (200, first + b"more\n%%EOF\n"))
+        self.assertEqual(self.back("form.pdf", made.json()["modified"], "first")[0], 200)
+        self.assertEqual(full.read_bytes(), first)
+        with mock.patch.object(server, "FORM_BYTES", 10):
+            self.assertEqual(send(got["modified"], first).status_code, 413)
+        signed = pdfs.make(["Form"], signed=True)
+        (self.shop / "signed.pdf").write_bytes(signed)
+        got = self.open("signed.pdf")
+        self.assertTrue(got["signed"])
+        self.assertIn("signed", send(got["modified"], signed + b"%%EOF", "signed.pdf").json()["detail"])
+        (self.shop / "empty.pdf").write_bytes(b"")
+        self.assertFalse(self.open("empty.pdf")["signed"])
 
     def test_what_can_not_be_changed(self) -> None:
         full = self.shop / "a.xlsx"
@@ -343,6 +393,61 @@ class PdfPageTests(PageTests):
         await self.until(f"document.querySelector('.pdf .page').offsetWidth < {wide} && document.querySelector('.pdf .page').offsetWidth <= 390", 12)
         self.assertEqual(await self.js(self.PAGE), page)
         self.assertLessEqual(await self.js("document.documentElement.scrollWidth"), 390)
+
+    async def test_filling_in_a_form(self) -> None:
+        name, box, colors = ("document.querySelector('.annotationLayer " + what + "')" for what in ("input[type=text]", "input[type=checkbox]", "select"))
+        note = "[...document.querySelectorAll('.pdf .note')].filter(e => e.offsetParent).map(e => e.innerText).join()"
+        first = pdfs.make(["Page number 1", "Page number 2"], form=True)
+        path = await self.show(first)
+        await self.until(f"{name}?.value === 'Ann'", 15)
+        self.assertEqual(await self.js(f"[{box}.checked, {colors}.value, {note}, document.querySelector('.pdf .sheet-about').hidden]"), [False, "red", "", True])
+        # Typing and ticking, then the button.
+        await self.js(f"{name}.focus(); {name}.select()")
+        await self.type("Zoë 漢")
+        await self.until(f"{note}.includes('saved yet')")
+        self.assertEqual(path.read_bytes(), first)
+        await self.js(f"{box}.click()")
+        await self.js(f"{colors}.value = 'blue'; {colors}.dispatchEvent(new Event('input', {{bubbles: true}}))")
+        await self.js("[...document.querySelectorAll('.pdf .note button')].find(e => e.innerText === 'Save').click()")
+        await self.until("[...document.querySelectorAll('.toast')].some(e => e.innerText.includes('Form saved'))", 12)
+        second = path.read_bytes()
+        self.assertTrue(second.startswith(first) and len(second) > len(first))
+        self.assertIn("Zoë 漢".encode("utf-16-be"), second.replace(b"\\", b""))
+        await self.until(f"document.querySelector('.bars').innerText.includes('You changed this file here') && {name}?.value === 'Zoë 漢' && {box}.checked && {colors}.value === 'blue' && !{note} && !document.querySelector('.pdfViewer').inert", 15)
+        # Discarding shows the file again.
+        await self.js(f"{name}.focus(); {name}.select()")
+        await self.type("Nobody")
+        await self.until(f"{note}.includes('saved yet')")
+        await self.js("[...document.querySelectorAll('.pdf .note button')].find(e => e.innerText === 'Discard').click()")
+        await self.until(f"{name}?.value === 'Zoë 漢' && !{note}", 15)
+        self.assertEqual(path.read_bytes(), second)
+        # Going elsewhere saves.
+        await self.js(f"{name}.focus(); {name}.select()")
+        await self.type("Bea")
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.until("[...document.querySelectorAll('.pdf .annotationLayer input')].some(e => e.value === 'Bea') && !document.querySelector('.pdfViewer').inert", 15)
+        end = time.monotonic() + 10
+        while path.read_bytes() == second and time.monotonic() < end:
+            await asyncio.sleep(0.1)
+        self.assertIn(b"Bea", path.read_bytes()[len(second):])
+        await self.until(f"{name}?.value === 'Bea' && !{note} && !document.querySelector('.pdfViewer').inert", 15)
+        # Someone else was faster: nothing of theirs is lost, and what was typed stays on the screen until it is discarded.
+        await asyncio.sleep(1)
+        await self.js(f"{name}.focus(); {name}.select()")
+        await self.type("Mine")
+        path.write_bytes(first + b"\n")
+        await self.until(f"{note}.includes('changed by someone else')", 12)
+        self.assertEqual(await self.js(f"{name}.value"), "Mine")
+        await self.js("[...document.querySelectorAll('.pdf .note button')].find(e => e.innerText === 'Discard').click()")
+        await self.until(f"{name}?.value === 'Ann'", 15)
+        self.assertEqual(path.read_bytes(), first + b"\n")
+
+    async def test_forms_that_are_signed_or_calculate(self) -> None:
+        about = "document.querySelector('.pdf .sheet-about').innerText"
+        path = await self.show(pdfs.make(["Page number 1"], signed=True))
+        await self.until(f"{about}.includes('signed') && [...document.querySelectorAll('.annotationLayer :is(input, select)')].length === 3 && [...document.querySelectorAll('.annotationLayer :is(input, select)')].every(e => e.disabled)", 15)
+        path.write_bytes(pdfs.make(["Page number 1"], form=True, sums=True))
+        await self.until(f"{about}.includes('scripts') && document.querySelector('.annotationLayer input:enabled')", 15)
 
     async def test_a_password(self) -> None:
         path = await self.show(pdfs.make(["Top secret"], password="abc"))
@@ -752,6 +857,76 @@ class WordPageTests(PdfPageTests):
         self.assertIn("Line 399", await self.js(self.TEXT))
         path.write_bytes(whole)
         await self.until("![...document.querySelectorAll('.doc-view .note')].some(e => e.offsetParent)", 15)
+
+    async def test_changing_paragraphs(self) -> None:
+        d = words
+        field, line, toast = "document.querySelector('.word-bar textarea')", f"[...{self.FRAME}.querySelectorAll('article p')]", "[...document.querySelectorAll('.toast')].some(e => e.innerText.includes({}))".format
+        text = lambda: " ".join(re.findall(r"<w:t[^>]*>([^<]*)<", zipfile.ZipFile(path).read("word/document.xml").decode()))  # noqa: E731
+        path = await self.word(d.make(d.p("The ", d.run("quick", "<w:b/>"), " fox"), d.p("Second"), "<w:p/>", d.BREAK, d.table([["Cell", "Other"]]), d.p("See ", d.picture()), *(d.p(f"Line {n}") for n in range(60)), header="On top"))
+        await self.until(f"{self.TEXT}?.includes('Line 59')", 20)
+        self.assertEqual(await self.js(f"{self.FRAME}.querySelectorAll('span[id^=stationcrew]').length"), 0)
+
+        async def pick(words: str, kind: str = "click") -> None:
+            await self.js(f"{line}.find(e => e.innerText.trim() === {json.dumps(words)}).dispatchEvent(new MouseEvent('{kind}', {{bubbles: true}}))")
+
+        # A double click opens the words of a paragraph, and Enter saves them.
+        self.assertTrue(await self.js("document.querySelector('.word-bar').hidden"))
+        await pick("The quick fox", "dblclick")
+        await self.until(f"{field}.value === 'The quick fox' && document.activeElement === {field}")
+        self.assertEqual(await self.js(f"{self.FRAME}.querySelector('.edited').innerText"), "The quick fox")
+        await self.js(f"{field}.value = 'The slow fox'")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{toast(json.dumps('Paragraph saved'))} && document.querySelector('.word-bar').hidden")
+        self.assertTrue(text().startswith("The  slow  fox"), text())
+        await self.until(f"{self.TEXT}?.includes('The slow fox')")
+        self.assertEqual(await self.js(f"getComputedStyle({line}[0].querySelectorAll('span')[1]).fontWeight"), "700")
+        self.assertIn("You changed this file here", await self.js("document.querySelector('.bars').innerText"))
+        # With the button, for the keyboard and phones. The arrows go on to the next paragraph and save on the way.
+        await self.js("[...document.querySelectorAll('.pdf-tools .tb')].find(e => e.innerText === 'Change text').click()")
+        await self.until(f"{field}.value === 'The slow fox'")
+        await self.js("document.querySelector('.word-bar [name=after]').click()")
+        await self.until(f"{field}.value === 'Second'")
+        await self.js(f"{field}.value = 'Third'")
+        await self.js("document.querySelector('.word-bar [name=after]').click()")
+        await self.until(f"{field}.value === '' && {self.FRAME}.querySelector('.edited')?.dataset.n === '2'")
+        self.assertIn("Third", text())
+        # While the bar is open, one click is enough. A cell of a table is a paragraph too.
+        await self.until(f"{self.TEXT}?.includes('Third')")
+        await pick("Cell")
+        await self.until(f"{field}.value === 'Cell'")
+        await self.browser.press(self.tab, "Escape")
+        self.assertTrue(await self.js("document.querySelector('.word-bar').hidden"))
+        # A picture stays. What can't be saved is still in the field.
+        await pick("See", "dblclick")
+        await self.until(f"{field}.value === 'See \ufffc' && document.querySelector('.word-bar p').innerText.includes('picture')")
+        await self.js(f"{field}.value = 'See'")
+        await self.js("document.querySelector('.word-bar [name=save]').click()")
+        await self.until(toast(json.dumps("has to stay")))
+        self.assertEqual(await self.js(f"[{field}.value, document.querySelector('.word-bar').hidden]"), ["See", False])
+        await self.js("document.querySelector('.word-bar [name=cancel]').click()")
+        self.assertIn("See ", text())
+        # An agent was faster, and this number is another paragraph now.
+        await pick("Line 3", "dblclick")
+        await self.until(f"{field}.value === 'Line 3'")
+        newer = d.make(d.p("New at the top"), *(d.p(f"Line {n}") for n in range(60)))
+        path.write_bytes(newer)
+        await self.until(f"{self.TEXT}?.includes('New at the top')", 12)
+        await self.js(f"{field}.value = 'Mine'")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(toast(json.dumps("moved or changed")))
+        self.assertEqual((path.read_bytes(), await self.js(f"{field}.value")), (newer, "Mine"))
+        await self.browser.press(self.tab, "Escape")
+        # Going elsewhere saves, and Ctrl+Z in the pages takes it back.
+        await pick("Line 3", "dblclick")
+        await self.until(f"{field}.value === 'Line 3'")
+        await self.js(f"{field}.value = 'Line three'")
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.until(f"{self.TEXT}?.includes('Line three')", 12)
+        await self.js(f"{self.FRAME}.dispatchEvent(new KeyboardEvent('keydown', {{key: 'z', ctrlKey: true, bubbles: true, cancelable: true}}))")
+        await self.until(f"{self.TEXT}?.includes('Line 3 ')", 12)
+        self.assertEqual(path.read_bytes(), newer)
+        await self.js("document.querySelector('.word-bar [name=cancel]').click()")
+        self.assertFalse(await self.js(f"!!{self.FRAME}.querySelector('.edited')"))
 
     async def test_locked_damaged_and_large_files(self) -> None:
         path = await self.word(b"\xd0\xcf\x11\xe0" + b"\0" * 600)

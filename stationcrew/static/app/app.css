@@ -428,6 +428,9 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 /* PDF.js counts the edge of a page outside of its width. */
 :where(.pdfViewer, .pdfViewer *) { box-sizing: content-box; }
 .doc-over { position: absolute; z-index: 5; inset: 0; overflow: auto; background: var(--bg); }
+.word-bar { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.word-bar .in { field-sizing: content; min-height: 60px; max-height: 32vh; resize: none; }
+.word-bar.saving .in { opacity: .6; }
 .cell-bar { flex: none; display: flex; align-items: center; gap: 12px; min-height: 39px; padding: 5px 12px 5px 16px; border-bottom: 1px solid var(--line); }
 .spot { flex: none; min-width: 48px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .formula { flex: 1; max-height: 63px; overflow: auto; font-family: var(--mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }

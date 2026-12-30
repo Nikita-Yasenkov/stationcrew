@@ -37,8 +37,8 @@ def _stream(data: bytes, head: bytes = b"") -> bytes:
     return b"<< /Length %d %s >>\nstream\n%s\nendstream" % (len(data), head, data)
 
 
-def make(pages: list[str], *, password: str = "", asian: bool = False, scan: bool = False, links: tuple[str, ...] = (), script: str = "", size: tuple[int, int] = (595, 842), filler: int = 0) -> bytes:
-    """A page for each text. asian writes it with a font that isn't in the file, scan makes it a picture."""
+def make(pages: list[str], *, password: str = "", asian: bool = False, scan: bool = False, links: tuple[str, ...] = (), script: str = "", size: tuple[int, int] = (595, 842), filler: int = 0, form: bool = False, signed: bool = False, sums: bool = False) -> bytes:
+    """A page for each text. asian writes it with a font that isn't in the file, scan makes it a picture. form puts a text field, a box to tick and a list on the first page."""
     key, trailer = b"", b""
     if password:
         padded = (password.encode() + _PAD)[:32]
@@ -62,6 +62,7 @@ def make(pages: list[str], *, password: str = "", asian: bool = False, scan: boo
     else:
         font = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
     bodies = []
+    fields: list[int] = []
     for index, text in enumerate(pages):
         more = b""
         if scan:
@@ -78,9 +79,22 @@ def make(pages: list[str], *, password: str = "", asian: bool = False, scan: boo
         if not index:
             for row, link in enumerate(links):
                 notes.append(add(b"<< /Type /Annot /Subtype /Link /Rect [60 %d 300 %d] /Border [0 0 1] /A << /S /URI /URI (%s) >> >>" % (600 - row * 40, 630 - row * 40, link.encode())))
+            if form or signed:
+                look = b"/BBox [0 0 20 20] /Type /XObject /Subtype /Form"
+                yes, no = stream(b"4 4 12 12 re f", look), stream(b"", look)
+                action = b"/AA << /K << /S /JavaScript /JS (x = 1) >> >>" if sums else b""
+                fields += [
+                    add(b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /TU (Your name) /V (Ann) /DA (/F 12 Tf 0 g) /F 4 /Rect [60 660 300 684] %s >>" % action),
+                    add(b"<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /TU (I agree) /V /Off /AS /Off /F 4 /Rect [60 620 80 640] /AP << /N << /Yes %d 0 R /Off %d 0 R >> >> >>" % (yes, no)),
+                    add(b"<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (color) /TU (Color) /V (red) /Opt [(red) (blue)] /DA (/F 12 Tf 0 g) /F 4 /Rect [60 580 200 604] >>"),
+                ]
+                notes += fields
+                if signed:
+                    fields.append(add(b"<< /FT /Sig /T (sign) /V << /Type /Sig /Filter /Adobe.PPKLite /ByteRange [0 10 20 10] /Contents <00> >> >>"))
         bodies.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Resources << /Font << /F %d 0 R >> %s >> /Contents %d 0 R /Annots [%s] >>" % (*size, font, more, body, b" ".join(b"%d 0 R" % note for note in notes)))
     kids = [add(body) for body in bodies]  # together, as in most real files, so finding a page doesn't mean reading all
-    objects[0] = b"<< /Type /Catalog /Pages 2 0 R %s >>" % (b"/OpenAction << /S /JavaScript /JS (%s) >>" % script.encode() if script else b"")
+    acro = b"/AcroForm << /Fields [%s] /DA (/F 12 Tf 0 g) /DR << /Font << /F %d 0 R >> >> >>" % (b" ".join(b"%d 0 R" % one for one in fields), font) if fields else b""
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R %s %s >>" % (acro, b"/OpenAction << /S /JavaScript /JS (%s) >>" % script.encode() if script else b"")
     objects[1] = b"<< /Type /Pages /Count %d /Kids [%s] >>" % (len(kids), b" ".join(b"%d 0 R" % kid for kid in kids))
     if key:
         lock = add(b"<< /Filter /Standard /V 1 /R 2 /Length 40 /P -4 /O <%s> /U <%s> >>" % (owner.hex().encode(), _rc4(key, _PAD).hex().encode()))

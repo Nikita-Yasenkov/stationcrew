@@ -19,6 +19,17 @@ function rename(node, name) {
   return made;
 }
 
+// The library shows a bookmark as an empty place with this name, so every paragraph can be found again by its number in the file.
+export const MARK = "stationcrew-p-";
+function number(xml) {
+  all(xml, "p").filter((node) => /wordprocessingml/.test(node.namespaceURI)).forEach((node, n) => {
+    if (within(node, "txbxContent")) return;
+    const mark = xml.createElementNS(node.namespaceURI, `${node.prefix ? `${node.prefix}:` : ""}bookmarkStart`), first = [...node.children].find((child) => child.localName === "pPr");
+    mark.setAttributeNS(node.namespaceURI, `${node.prefix || "w"}:name`, MARK + n);
+    if (first) first.after(mark); else node.prepend(mark);
+  });
+}
+
 // Moved text is shown as removed there and added here, and what the library doesn't know is opened up. True when something changed.
 function prepare(xml, missing) {
   let changed = false;
@@ -58,7 +69,8 @@ export async function readWord(bytes) {
     const text = await read(name);
     if (text.length > MOST) throw new Error("large");
     const xml = parse(text);
-    if (prepare(xml, missing)) zip.file(name, new XMLSerializer().serializeToString(xml));
+    if (name === path) number(xml);
+    if (prepare(xml, missing) || name === path) zip.file(name, new XMLSerializer().serializeToString(xml));
     if (name === path) texts = [...all(xml, "t"), ...all(xml, "delText")].filter((node) => !within(node, "oMath")).map((node) => node.textContent).filter((words) => words.trim());
     changes ||= all(xml, "ins").length + all(xml, "del").length > 0;
   }
