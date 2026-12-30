@@ -1,4 +1,4 @@
-// The work side: panes with tabs. They fill it by themselves, or stand on a canvas where the user put them. Each chat has its own arrangement.
+// The work side: panes with tabs. They are side by side and fill it, or float on a canvas if the user wants that. Each chat has its own arrangement.
 import { t, el, icon, iconButton, setText, setAttr, arrange, agentName, leaf, load, save } from "./util.js";
 import { openMenu } from "./menu.js";
 import { layoutOf as savedLayout, setLayout as saveLayout, NEW } from "./views.js";
@@ -15,7 +15,8 @@ import { ask, choose } from "./dialog.js";
 import { docOf, readDoc, saveDoc, discard, unsaved, fileMarks, flushDocs } from "./docs.js";
 import { apart, fileKey, join, placeIn, same, tabPath } from "./paths.js";
 import { say } from "./say.js";
-import { isFree, front, visible, pointOn, usual, landAt, freeSpot, makeRoom, moveTo, resizeBy, reveal, outside, follow, GAP } from "./canvas.js";
+import { front, visible, pointOn, usual, landAt, freeSpot, moveTo, resizeBy, reveal, outside, follow, GAP } from "./canvas.js";
+import { FULL, LOW, grid, inOrder, tiled, put, leaveOut, moveBeside, placeNow, comeBack, nextTo, fillsSide, lines, limits, moveLine } from "./tiles.js";
 
 const kindOf = (tab) => tab.split(":")[0], restOf = (tab) => tab.slice(kindOf(tab).length + 1);
 // A tab is its kind and what it shows: "crew", "flow", "web", "run:tester", "file:src/export.ts", "file:/work/api/main.go" for a file outside the main folder, or "file:" for the folder tree.
@@ -30,16 +31,20 @@ function infoOf(tab) {
 const FIRST = { crew: "crew", flow: "flow", web: "web", file: "file:" };   // what a tool button opens
 const KINDS = ["file", "web", "term", "crew", "flow"];
 const SIDES = ["n", "s", "w", "e", "nw", "ne", "sw", "se"];
-const large = matchMedia("(min-width: 600px)");   // a phone has no room for a canvas
+// Ready-made arrangements: icon, name, columns, and how many panes at most.
+const GRIDS = [["columns-2", "tile.beside", 2, 2], ["rows-2", "tile.below", 1, 2], ["columns-3", "tile.three", 3, 3], ["grid-2x2", "tile.four", 2, 4], ["grid-3x2", "tile.six", 3, 6]];
+const WAYS = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "above", ArrowDown: "below" };
+const LEAST = { x: 160, y: 100 }, EDGE = 24, SNAP = 8;   // in pixels: the smallest tile, how close to the edge of the work side counts as all of it, and how close a line jumps to another
+const large = matchMedia("(min-width: 600px)");   // on a phone, panes are only below each other
 let tabCount = 0;
 // A window of its own has its own arrangement.
 const layoutOf = (id) => windowId ? windowOf()?.layout || { wide: false, panes: [] } : savedLayout(id);
 const setLayout = (id, layout) => { if (windowId) setWindow(windowId, { layout }); else saveLayout(id, layout); };
 
-// A line that resizes what is beside it: dragged, or moved with the arrow keys.
-export function grip({ vertical, label, key, normal, limits, apply }) {
+// The line beside the chat, which resizes it: dragged, or moved with the arrow keys.
+export function grip({ label, key, normal, limits, apply }) {
   let wanted = load(key) || normal;
-  const node = el("div", { class: `grip ${vertical ? "v" : "h"}`, role: "separator", tabindex: 0, "aria-label": label, title: label, "aria-orientation": vertical ? "vertical" : "horizontal" });
+  const node = el("div", { class: "grip v", role: "separator", tabindex: 0, "aria-label": label, title: label, "aria-orientation": "vertical" });
   function place() {
     const [least, most] = limits(), now = Math.round(Math.max(least, Math.min(wanted, most)));
     apply(now);
@@ -52,14 +57,14 @@ export function grip({ vertical, label, key, normal, limits, apply }) {
     e.preventDefault();
     node.focus();
     node.setPointerCapture(e.pointerId);
-    const start = vertical ? e.clientX : e.clientY, size = place();
-    const drag = (m) => move(size + ((vertical ? m.clientX : m.clientY) - start) * (vertical ? 1 : -1));
+    const start = e.clientX, size = place();
+    const drag = (m) => move(size + m.clientX - start);
     const end = () => { node.removeEventListener("pointermove", drag); save(key, wanted); };
     node.addEventListener("pointermove", drag);
     node.addEventListener("lostpointercapture", end, { once: true });
   });
   node.addEventListener("keydown", (e) => {
-    const step = (vertical ? { ArrowLeft: -20, ArrowRight: 20 } : { ArrowUp: 20, ArrowDown: -20 })[e.key];
+    const step = { ArrowLeft: -20, ArrowRight: 20 }[e.key];
     if (!step) return;
     e.preventDefault();
     move(place() + step);
@@ -73,17 +78,20 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   const away = new Map();   // the tabs a tool button put away, for each chat and tool
   const node = el("section", { class: "work", "aria-label": t("app.work") });
   let shown = [];   // the panes on screen, in the order of the arrangement
+  let recent = null;   // the one that was used last
   const scrolled = new Map();   // how far each chat's canvas is scrolled
   let backTo = null;
-  const lower = grip({ vertical: false, label: t("pane.lower"), key: "paneHeight", normal: 270, limits: () => [120, Math.max(120, node.clientHeight - 200)], apply: (size) => node.style.setProperty("--lower", size + "px") });
   const landing = el("div", { class: "landing", hidden: true, "aria-hidden": "true" });   // where the dragged tab will be
   const room = el("i", { class: "room", "aria-hidden": "true" });
-  node.append(lower.node, landing, room);
+  node.append(landing, room);
 
   /* changing the arrangement */
+  const isEmpty = (pane) => !pane.tabs.length;
+  // Every arrangement goes through here before it is used: panes that float all have a place, and the others cover everything.
+  const arranged = (next) => ({ ...next, panes: next.free ? allPlaced(next.panes) : tiled(next.panes) });
   function change(next, focus) {
-    const kept = next.panes.filter((pane) => pane.tabs.length).map((pane) => ({ ...pane, on: Math.max(0, Math.min(pane.on, pane.tabs.length - 1)) }));
-    layout = { wide: kept.length > 0 && next.wide, panes: allPlaced(kept), root: project, others: layout.others };
+    const kept = leaveOut(next.panes, isEmpty).map((pane) => ({ ...pane, on: Math.max(0, Math.min(pane.on, pane.tabs.length - 1)) }));
+    layout = arranged({ wide: kept.length > 0 && next.wide, free: next.free, panes: kept, root: project, others: layout.others });
     setLayout(id, layout);
     onChange();
     if (!kept.length) onEmpty(); else if (focus) show(Math.min(focus.pane, kept.length - 1));
@@ -110,26 +118,29 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   }
   node.addEventListener("scroll", () => keepRoom());
   new ResizeObserver(() => keepRoom()).observe(node);
-  const isOpen = () => large.matches && isFree(layout.panes);
+  const isOpen = () => large.matches && !!layout.free;
   const boxesBut = (panes, but) => panes.filter((pane) => pane !== but && pane.box).map((pane) => pane.box);
-  // Once one pane has a place, all have. The one put down last is in front.
+  // The one put down last is in front.
   function allPlaced(panes) {
-    if (!isFree(panes)) return panes;
     const done = panes.map((pane) => ({ ...pane }));
     for (const pane of done) pane.box ||= { ...freeSpot(boxesBut(done, pane), visible(node)).box, z: front(done) + 1 };
     [...done].sort((a, b) => a.box.z - b.box.z).forEach((pane, i) => { pane.box = { ...pane.box, z: i + 1 }; });
     return done;
   }
-  // Panes that fill the work side get the place they have on screen, so that one of them can move.
-  function settle(next) {
-    if (isFree(next.panes)) return;
-    const at = node.getBoundingClientRect(), half = GAP / 2;
+  // The other way to arrange panes: they float, overlap, and can be anywhere. They start where they are.
+  function float() {
+    const next = edit(), at = node.getBoundingClientRect(), half = GAP / 2;
+    next.free = true;
     next.panes.forEach((pane, i) => {
       const box = shown[i].node.getBoundingClientRect(), x = Math.max(GAP, Math.round(box.left - at.left) + half), y = Math.max(GAP, Math.round(box.top - at.top) + half);
       pane.box = { x, y, w: Math.min(node.clientWidth - GAP, Math.round(box.right - at.left) - half) - x, h: Math.min(node.clientHeight - GAP, Math.round(box.bottom - at.top) - half) - y, z: 1 };
+      delete pane.tile;
     });
+    if (next.panes.length === 1) Object.assign(next.panes[0].box, usual(visible(node)));   // or it would look as before
+    change(next, { pane: 0 });
   }
   function raise(i) {
+    recent = shown[i];
     const box = isOpen() && layout.panes[i]?.box;
     if (!box || layout.panes.every((pane, j) => j === i || pane.box.z < box.z)) return;
     const next = edit();
@@ -140,26 +151,14 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   }
   // A press inside a frame, such as a Word document, only shows as the focus going there.
   addEventListener("blur", () => setTimeout(() => { const i = shown.findIndex((pane) => pane.node.contains(document.activeElement)); if (i >= 0 && document.activeElement.localName === "iframe") raise(i); }));
-  // A pane that fills everything gets smaller when it is moved, or it could only go off the screen. at: the pointer, which keeps hold of it.
-  function loosen(i, at) {
-    const next = edit(), alone = !isFree(next.panes) && next.panes.length === 1;
-    settle(next);
-    const { box } = next.panes[i];
-    if (alone) {
-      const size = usual(visible(node));
-      next.panes[i].box = { ...box, ...size, x: at ? Math.max(GAP, Math.round(at.x - (at.x - box.x) * size.w / box.w)) : box.x };
-    }
-    change(next);
-    raise(i);
-  }
   const scroller = () => isOpen() && node;
   // While a pane is moved or resized it is only drawn there. The place is kept when the pointer lets go.
-  function dragPane(pane, e, held, { least, start, to }) {
+  function dragPane(pane, e, held, least, to) {
     const at = pointOn(node, e);
-    let from = null, filled = false;
+    let from = null;
     follow(e, held, {
       scroller, least,
-      start() { filled = !isOpen(); start?.(at); from = layout.panes[pane.index].box; keepRoom(true); node.classList.add("busy"); },
+      start() { from = layout.panes[pane.index].box; keepRoom(true); node.classList.add("busy"); },
       move(m) {
         if (!shown.includes(pane) || !isOpen()) return;   // its last tab was closed meanwhile
         const now = pointOn(node, m);
@@ -172,12 +171,15 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
         node.classList.remove("busy");
         keepRoom();
         if (!shown.includes(pane) || !isOpen()) return;
-        if (kept && box) place(pane.index, box); else if (filled) fill(); else pane.stand();
+        if (kept && box) place(pane.index, box); else pane.stand();
       },
     });
   }
-  const movePane = (pane, e, held) => dragPane(pane, e, held, { least: 4, start: (at) => { if (!isOpen()) loosen(pane.index, at); }, to: (box, by, others, view) => moveTo({ ...box, x: box.x + by.x, y: box.y + by.y }, others, view) });
-  const sizePane = (pane, e, sides) => dragPane(pane, e, e.currentTarget, { least: 1, to: (box, by, others, view) => resizeBy(box, sides, by, others, view) });
+  function movePane(pane, e, held) {
+    if (isOpen()) dragPane(pane, e, held, 4, (box, by, others, view) => moveTo({ ...box, x: box.x + by.x, y: box.y + by.y }, others, view));
+    else if (layout.panes.length > 1) carry(e, held, () => shown.indexOf(pane));
+  }
+  const sizePane = (pane, e, sides) => dragPane(pane, e, e.currentTarget, 1, (box, by, others, view) => resizeBy(box, sides, by, others, view));
   function place(i, { x, y, w, h }) {
     const next = edit();
     Object.assign(next.panes[i].box, { x, y, w, h });
@@ -185,52 +187,159 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   }
   // The arrow keys move a pane, and with Shift they change its size.
   function keyPane(i, e) {
-    const by = { ArrowLeft: [-20, 0], ArrowRight: [20, 0], ArrowUp: [0, -20], ArrowDown: [0, 20] }[e.key];
-    if (!by || e.ctrlKey || e.altKey || e.metaKey) return;
+    const side = WAYS[e.key], way = side === "left" || side === "above" ? -1 : 1, by = side === "left" || side === "right" ? { x: way * 20, y: 0 } : { x: 0, y: way * 20 };
+    if (!side || e.ctrlKey || e.altKey || e.metaKey) return;
     e.preventDefault();
-    if (!isOpen()) loosen(i);
-    const { box } = layout.panes[i], view = { x: -1e6, y: -1e6, w: 0, h: 0 };   // no edges to stop at
-    place(i, e.shiftKey ? resizeBy(box, "se", { x: by[0], y: by[1] }, [], view) : moveTo({ ...box, x: box.x + by[0], y: box.y + by[1] }, [], view));
-    reveal(node, layout.panes[i].box);
-    say(t("canvas.now", layout.panes[i].box));
+    if (isOpen()) {
+      const { box } = layout.panes[i], view = { x: -1e6, y: -1e6, w: 0, h: 0 };   // no edges to stop at
+      place(i, e.shiftKey ? resizeBy(box, "se", by, [], view) : moveTo({ ...box, x: box.x + by.x, y: box.y + by.y }, [], view));
+      reveal(node, layout.panes[i].box);
+      say(t("canvas.now", layout.panes[i].box));
+      return;
+    }
+    const at = by.x ? "x" : "y", all = lines(tilesNow()).filter((line) => line.at === at), line = all.find((one) => one.before.includes(i)) || all.find((one) => one.after.includes(i)), k = nextTo(tilesNow(), i, side);
+    if (e.shiftKey) { if (line) setTiles(slide(tilesNow(), line, by[at])); }
+    else if (k >= 0) swap(i, k);
+    else if (!fillsSide(layout.panes[i].tile, side)) change(beside(i, "", -1, side).next);
+    const { x, y, w, h } = Object.fromEntries(Object.entries(layout.panes[i].tile).map(([key, value]) => [key, Math.round(value * 100 / FULL)]));
+    say(t("tile.now", { x, y, w, h }));
   }
-  // A tab of its own, at this place on the canvas.
+  // A floating tab of its own, at this place on the canvas.
   function putTab(tab, box) {
-    const next = edit(), [i, j] = placeOf(tab), filled = !isFree(next.panes);
-    settle(next);
+    const next = edit(), [i, j] = placeOf(tab);
     let pane = next.panes[i];
     if (pane.tabs.length > 1) { takeOut(pane, j); pane = { tabs: [tab], on: 0 }; next.panes.push(pane); }
-    // Nobody chose where the others are yet, so they make room.
-    if (filled) for (const other of next.panes) if (other !== pane) other.box = { ...makeRoom(other.box, box), z: 1 };
     pane.box = { ...box, z: front(next.panes) + 1 };
     change(next, { pane: next.panes.indexOf(pane) });
   }
-  // Into the tabs of a pane, or to another place among its own.
-  function joinTab(tab, k, at) {
-    const next = edit(), [i, j] = placeOf(tab), to = next.panes[k];
+  // Into the tabs of a pane, or to another place among its own. Without a tab, all of pane i goes there.
+  function joinTabs(i, tab, k, at) {
+    const next = edit(), from = next.panes[i], to = next.panes[k], top = tab || from.tabs[from.on], j = from.tabs.indexOf(tab);
     if (i === k && (at === j || at === j + 1)) return;
-    takeOut(next.panes[i], j);
-    to.tabs.splice(i === k && at > j ? at - 1 : at, 0, tab);
-    to.on = to.tabs.indexOf(tab);
+    const tabs = tab ? [takeOut(from, j)] : from.tabs.splice(0);
+    to.tabs.splice(i === k && at > j ? at - 1 : at, 0, ...tabs);
+    to.on = to.tabs.indexOf(top);
     change(next, { pane: next.panes.filter((pane) => pane.tabs.length).indexOf(to) });
   }
-  function ownPane(i) {
-    const next = edit();
-    settle(next);
-    const pane = next.panes[i], tab = pane.tabs[pane.on];
-    putTab(tab, freeSpot(boxesBut(next.panes), visible(node)).box);
-  }
-  // Without places, the panes fill the work side again.
-  function fill(focus) {
-    const next = edit();
-    for (const pane of next.panes) delete pane.box;
-    change(next, focus);
-  }
+  const ownPane = (i) => putTab(layout.panes[i].tabs[layout.panes[i].on], freeSpot(boxesBut(layout.panes), visible(node)).box);
+  // Panes that float fill the work side again, about where they are.
   function tidy() {
     const before = layout, chat = id;
-    fill({ pane: 0 });
+    change({ ...edit(), free: undefined }, { pane: 0 });
     toast(t("canvas.tidied"), () => { if (id === chat) change(before); else setLayout(chat, before); });
   }
+
+  /* side by side */
+  const tilesNow = () => layout.panes.map((pane) => pane.tile);
+  function setTiles(tiles) { const next = edit(); next.panes.forEach((pane, i) => { pane.tile = tiles[i]; }); change(next); }
+  function swap(i, k) { const tiles = tilesNow(); [tiles[i], tiles[k]] = [tiles[k], tiles[i]]; setTiles(tiles); }
+  // The arrangement after a tab of pane i, or all of it, went to this side of pane k, or of everything when k is -1.
+  function beside(i, tab, k, side) {
+    const next = edit(), from = next.panes[i], target = next.panes[k];
+    if (!tab || from.tabs.length === 1) { moveBeside(next.panes, from, target, side); return { next, pane: i }; }
+    const made = { tabs: [takeOut(from, from.tabs.indexOf(tab))], on: 0, tile: {} };
+    put(next.panes.map((pane) => pane.tile), made.tile, target?.tile, side);
+    return { next, pane: next.panes.push(made) - 1 };
+  }
+  // What happens when a tab of pane i, or all of it, is let go here: near a side of a pane it goes beside it, and in the middle it joins its tabs or trades places.
+  function aim(m, i, tab) {
+    const { panes } = layout, own = !tab || panes[i].tabs.length === 1, at = node.getBoundingClientRect(), under = document.elementFromPoint(m.clientX, m.clientY);
+    const nearest = (off) => Object.keys(off).reduce((a, b) => off[b] < off[a] ? b : a);
+    function place(k, side) {
+      const got = { kind: "place", ...beside(i, tab, k, side) }, { w, h } = got.tile = got.next.panes[got.pane].tile;
+      return w * at.width >= LEAST.x * FULL && h * at.height >= LEAST.y * FULL ? got : null;   // or it would be too small to use
+    }
+    // At the edge of the work side it gets all of that side. Above, only a little of that is over the tabs.
+    const off = { left: m.clientX - at.left, right: at.right - m.clientX, above: m.clientY - at.top, below: at.bottom - m.clientY }, edge = nearest({ ...off, above: off.above + EDGE - 5 });
+    if (panes.length > (own ? 2 : 1) && Math.min(...Object.values(off)) > -EDGE && off[edge] < (edge === "above" ? 5 : EDGE) && !(own && fillsSide(panes[i].tile, edge))) {
+      const got = place(-1, edge);
+      if (got) return got;
+    }
+    const k = under ? shown.findIndex((pane) => pane.node.contains(under)) : -1;
+    if (k < 0 || (own && k === i && !(tab && shown[k].bar.contains(under)))) return null;
+    if (shown[k].bar.contains(under)) return { kind: "join", k, ...shown[k].gap(m.clientX) };
+    const box = shown[k].node.getBoundingClientRect(), x = (m.clientX - box.left) / box.width, y = (m.clientY - box.top) / box.height, far = { left: x, right: 1 - x, above: y, below: 1 - y }, side = nearest(far);
+    const got = far[side] < .3 && place(k, side);
+    if (got || k === i) return got || null;
+    return { kind: tab ? "join" : "swap", k, at: panes[k].tabs.length, tile: panes[k].tile };
+  }
+  // A ready-made arrangement. Tabs get panes of their own until it is full, and what is too much joins the last pane.
+  function arrangeIn(columns, most) {
+    const next = edit(), order = inOrder(next.panes), count = Math.min(most, next.panes.flatMap((pane) => pane.tabs).length);
+    while (order.length > count) order.at(-2).tabs.push(...order.pop().tabs.splice(0));
+    while (order.length < count) {
+      const from = order.reduce((a, b) => b.tabs.length > a.tabs.length ? b : a), made = { tabs: [takeOut(from, from.tabs.length - 1)], on: 0 };
+      order.splice(order.indexOf(from) + 1, 0, made);
+      next.panes.push(made);
+    }
+    next.panes = next.panes.filter((pane) => pane.tabs.length);
+    grid(columns, count).forEach((tile, i) => { order[i].tile = tile; });
+    change(next, { pane: next.panes.indexOf(order[0]) });
+  }
+  function arrangeMenu(button) {
+    const many = layout.panes.flatMap((pane) => pane.tabs).length;
+    openMenu(button, [...GRIDS.map(([name, label, columns, most]) => {
+      const least = most > columns ? most - columns + 1 : most;   // the last row may have fewer, which are wider
+      return { icon: name, label: many < least ? t("tile.needs", { what: t(label), n: least }) : t(label), off: many < least, run: () => arrangeIn(columns, most) };
+    }), "-", { icon: "layers", label: t("tile.float"), run: float }], t("tile.arrange"));
+  }
+
+  /* the lines between them */
+  let seams = [], sliding = false;
+  // The tiles after a line moved by so many pixels. It stops at the smallest size, and jumps to a half, a third or another line when it is close.
+  function slide(tiles, line, by, snap = 0) {
+    const { at } = line, long = Math.max(1, at === "x" ? node.clientWidth : node.clientHeight), [low, high] = limits(tiles, line, LEAST[at] * FULL / long), wanted = line.place + by * FULL / long;
+    const near = [FULL / 3, FULL / 2, FULL * 2 / 3, ...tiles.filter((_, i) => !line.after.includes(i)).map((tile) => tile[at])].filter((place) => Math.abs(place - wanted) <= snap * FULL / long).sort((a, b) => Math.abs(a - wanted) - Math.abs(b - wanted));
+    return moveLine(tiles, line, Math.round(Math.max(low, Math.min(near[0] ?? wanted, high))));
+  }
+  function makeSeam() {
+    const self = { node: el("div", { class: "seam", role: "separator", tabindex: 0, "aria-label": t("tile.edge"), title: t("tile.edgeHow") }), line: null };
+    self.show = (line) => {
+      self.line = line;
+      const stands = line.at === "x", part = (value) => `${value * 100 / FULL}%`, [low, high] = limits(tilesNow(), line, 0);
+      self.node.classList.toggle("x", stands);
+      Object.assign(self.node.style, { left: part(stands ? line.place : line.from), top: part(stands ? line.from : line.place), width: stands ? "" : part(line.to - line.from), height: stands ? part(line.to - line.from) : "" });
+      for (const [name, value] of [["orientation", stands ? "vertical" : "horizontal"], ["valuenow", Math.round(line.place * 100 / FULL)], ["valuemin", Math.round(low * 100 / FULL)], ["valuemax", Math.round(high * 100 / FULL)]]) setAttr(self.node, `aria-${name}`, value);
+    };
+    self.node.addEventListener("pointerdown", (e) => {
+      if (e.button) return;
+      e.preventDefault();
+      self.node.focus();
+      const before = layout, tiles = tilesNow(), { at, place } = self.line, start = pointOn(node, e), along = at === "x" ? start.y * FULL / node.clientHeight : start.x * FULL / node.clientWidth;
+      const line = (e.shiftKey && lines(tiles, true).find((one) => one.at === at && one.place === place && along >= one.from && along <= one.to)) || self.line;
+      let now = null;
+      follow(e, self.node, {
+        least: 1,
+        start() { sliding = true; node.classList.add("busy"); },
+        move(m) {
+          if (layout !== before) return;   // something was opened or closed meanwhile
+          now = slide(tiles, line, pointOn(node, m)[at] - start[at], SNAP);
+          shown.forEach((pane, i) => { pane.live = now[i]; pane.stand(); });
+          const [i] = line.after;
+          self.show({ ...line, place: now[i][at] });
+        },
+        end(kept) {
+          sliding = false;
+          node.classList.remove("busy");
+          for (const pane of shown) pane.live = null;
+          if (kept && now && layout === before) setTiles(now); else onChange();
+        },
+      });
+    });
+    self.node.addEventListener("keydown", (e) => {
+      const by = (self.line.at === "x" ? { ArrowLeft: -20, ArrowRight: 20 } : { ArrowUp: -20, ArrowDown: 20 })[e.key];
+      if (!by) return;
+      e.preventDefault();
+      setTiles(slide(tilesNow(), self.line, by));
+    });
+    return self;
+  }
+  function drawSeams() {
+    if (sliding) return;
+    const all = node.dataset.form === "tiled" ? lines(tilesNow()) : [];
+    seams = all.map((line, i) => { const seam = seams[i] || makeSeam(); seam.show(line); return seam; });
+  }
+
   // The empty canvas is dragged to look at another part of it.
   node.addEventListener("pointerdown", (e) => {
     const at = node.getBoundingClientRect();
@@ -241,21 +350,29 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   });
   const edit = () => structuredClone(layout);
   const placeOf = (tab) => { for (const [i, pane] of layout.panes.entries()) if (pane.tabs.includes(tab)) return [i, pane.tabs.indexOf(tab)]; return null; };
-  // Terminals open in the lower pane and everything else above, once there is both and room for it.
-  // On the canvas, a tab joins others of its kind, or gets a pane where there is room.
+  // A tab joins others of its kind, or comes back to the place it had. Terminals open below everything else, once there is both and room for it.
+  // On the canvas, a new pane goes where there is room.
   function paneFor(next, tab) {
-    if (isFree(next.panes) || next.panes.length > 2) {
-      const alike = next.panes.filter((pane) => pane.tabs.some((item) => kindOf(item) === kindOf(tab))), byFront = (panes) => [...panes].sort((a, b) => (b.box?.z || 0) - (a.box?.z || 0))[0];
-      if (alike.length) return next.panes.indexOf(byFront(alike));
-      const spot = isOpen() && freeSpot(boxesBut(next.panes), visible(node));
-      if (spot && spot.covers < .25) return next.panes.push({ tabs: [], on: 0, box: { ...spot.box, z: front(next.panes) + 1 } }) - 1;
-      return next.panes.indexOf(byFront(next.panes));
+    const { panes: all } = next, isTerm = (item) => kindOf(item) === "term", term = isTerm(tab), used = shown.includes(recent) ? all[recent.index] : null;
+    const alike = all.filter((pane) => pane.tabs.some((item) => kindOf(item) === kindOf(tab)));
+    if (next.free) {
+      const byFront = (panes) => [...panes].sort((a, b) => (b.box?.z || 0) - (a.box?.z || 0))[0];
+      if (alike.length) return all.indexOf(byFront(alike));
+      const spot = isOpen() && freeSpot(boxesBut(all), visible(node));
+      if (!all.length || (spot && spot.covers < .25)) return all.push({ tabs: [], on: 0, box: spot ? { ...spot.box, z: front(all) + 1 } : undefined }) - 1;
+      return all.indexOf(byFront(all));
     }
-    const term = kindOf(tab) === "term", { panes: all } = next, one = all.length === 1 && !narrow();
-    if (!all.length) all.push({ tabs: [], on: 0 });
-    else if (one && term && all[0].tabs.some((item) => kindOf(item) !== "term")) all.push({ tabs: [], on: 0 });
-    else if (one && !term && all[0].tabs.every((item) => kindOf(item) === "term")) all.unshift({ tabs: [], on: 0 });
-    return term ? all.length - 1 : 0;
+    const made = { tabs: [], on: 0, tile: {} }, old = away.get(`${id} ${kindOf(tab)}`);
+    if (!all.length) return all.push(made) - 1;
+    if (alike.length) return all.indexOf(alike.includes(used) ? used : alike[0]);
+    if (old?.was && !narrow()) { comeBack(all, made, old.was); old.was = null; return all.push(made) - 1; }
+    if (all.length === 1 && !narrow() && term !== all[0].tabs.every(isTerm)) {
+      put([all[0].tile], made.tile, all[0].tile, term ? "below" : "above", term ? LOW : 1 - LOW);
+      if (term) all.push(made); else all.unshift(made);
+      return all.indexOf(made);
+    }
+    const fit = all.filter((pane) => term || !pane.tabs.every(isTerm));
+    return all.indexOf(fit.includes(used) ? used : term ? all.at(-1) : fit[0] || all[0]);
   }
   function open(tab) {
     if (!placeOf(tab)) {
@@ -287,12 +404,12 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     const from = layout.root ?? project;
     if (from === project || movable(from)) return false;
     const others = { ...layout.others }, shared = (tab) => !isFile(tab) && kindOf(tab) !== "term";
-    const panes = others[project] || layout.panes.map((pane) => { const tabs = pane.tabs.filter(shared); return { ...pane, tabs, on: Math.max(0, tabs.indexOf(pane.tabs[pane.on])) }; }).filter((pane) => pane.tabs.length);
+    const panes = others[project] || leaveOut(layout.panes.map((pane) => { const tabs = pane.tabs.filter(shared); return { ...pane, tabs, on: Math.max(0, tabs.indexOf(pane.tabs[pane.on])) }; }), isEmpty);
     delete others[project];
     if (layout.panes.length) others[from] = layout.panes;
     for (const tab of [...views.keys()]) drop(tab);
     for (const kind of KINDS) away.delete(`${id} ${kind}`);
-    layout = { wide: layout.wide && panes.length > 0, panes, root: project, others };
+    layout = arranged({ wide: layout.wide && panes.length > 0, free: layout.free, panes, root: project, others });
     setLayout(id, layout);
     return true;
   }
@@ -380,7 +497,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   }
   // Something else changed the arrangement, such as a window that closed.
   function reload() {
-    layout = layoutOf(id);
+    layout = arranged(layoutOf(id));
     for (const tab of [...views.keys()]) if (!placeOf(tab)) drop(tab);
     onChange();
   }
@@ -398,36 +515,35 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     for (const tab of tabs) if (!placeOf(tab)) open(tab);
     showTerminal(tabs.includes(last) ? last : tabs.at(-1));
   }
-  function split(i) {
-    const next = edit(), pane = next.panes[i], [tab] = pane.tabs.splice(pane.on, 1);
-    next.panes.push({ tabs: [tab], on: 0 });
-    change(next, { pane: 1 });
+  function split(i, side) {
+    const { next, pane } = beside(i, layout.panes[i].tabs[layout.panes[i].on], i, side);
+    change(next, { pane });
   }
-  // All tabs in one pane, which fills the work side again.
+  // All tabs in one pane.
   function joinPanes() {
     const next = edit(), last = next.panes.at(-1), tabs = next.panes.flatMap((pane) => pane.tabs);
-    change({ ...next, panes: [{ tabs, on: tabs.indexOf(last.tabs[last.on]) }] }, { pane: 0 });
+    change({ ...next, panes: [{ tabs, on: tabs.indexOf(last.tabs[last.on]), box: last.box }] }, { pane: 0 });
   }
   // A tool button puts its tabs away, and the next press brings them back.
   function putAway(kind) {
     const next = edit(), key = `${id} ${kind}`, tabs = new Set(away.get(key)?.tabs), seen = next.panes.map((pane) => pane.tabs[pane.on]);
-    const box = next.panes.find((pane) => pane.box && pane.tabs.every((tab) => kindOf(tab) === kind))?.box;   // it comes back to the same place
+    const own = next.panes.find((pane) => pane.tabs.every((tab) => kindOf(tab) === kind)), was = placeNow(next.panes, own);   // it comes back to the same place
     for (const [i, pane] of next.panes.entries()) {
       for (const tab of pane.tabs) if (kindOf(tab) === kind) tabs.add(tab);
       pane.tabs = pane.tabs.filter((tab) => kindOf(tab) !== kind);
       pane.on = pane.tabs.includes(seen[i]) ? pane.tabs.indexOf(seen[i]) : 0;
     }
-    away.set(key, { root: project, tabs: [...tabs], on: seen.find((tab) => tab && kindOf(tab) === kind), box });
+    away.set(key, { root: project, tabs: [...tabs], on: seen.find((tab) => tab && kindOf(tab) === kind), box: own?.box, was });
     change(next);
   }
   function bring(kind) {
     if (kind === "term") { bringTerminals(); return; }
     const key = `${id} ${kind}`, old = away.get(key), here = layout.panes.flatMap((pane) => pane.tabs).filter((tab) => kindOf(tab) === kind);
     if (here.length || !old) { open(here.at(-1) || FIRST[kind]); return; }
-    away.delete(key);
     if (movable(old.root)) Object.assign(old, { tabs: old.tabs.map((tab) => moveTab(tab, old.root)), on: old.on && moveTab(old.on, old.root) });
     const next = edit();
-    const own = old.box && (isFree(next.panes) || !next.panes.length), i = own ? next.panes.push({ tabs: [], on: 0, box: { ...old.box, z: front(next.panes) + 1 } }) - 1 : paneFor(next, old.tabs[0]);
+    const i = next.free && old.box ? next.panes.push({ tabs: [], on: 0, box: { ...old.box, z: front(next.panes) + 1 } }) - 1 : paneFor(next, old.tabs[0]);
+    away.delete(key);
     next.panes[i].tabs.push(...old.tabs);
     next.panes[i].on = next.panes[i].tabs.indexOf(old.on);
     change(next, { pane: i });
@@ -435,13 +551,13 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   // Leaves out tabs without showing it as a change the user made.
   function keepOnly(exists) {
     if (!layout.panes.some((pane) => pane.tabs.some((tab) => !exists(tab)))) return false;
-    layout = { ...layout, panes: layout.panes.map((pane) => { const now = pane.tabs[pane.on], tabs = pane.tabs.filter(exists); return { ...pane, tabs, on: Math.max(0, tabs.indexOf(now)) }; }).filter((pane) => pane.tabs.length) };
+    layout = arranged({ ...layout, panes: leaveOut(layout.panes.map((pane) => { const now = pane.tabs[pane.on], tabs = pane.tabs.filter(exists); return { ...pane, tabs, on: Math.max(0, tabs.indexOf(now)) }; }), isEmpty) });
     setLayout(id, layout);
     return true;
   }
   function closePane(i) {
     const before = layout, chat = id, next = edit();
-    next.panes.splice(i, 1);
+    next.panes[i].tabs = [];
     change(next, { pane: 0 });
     toast(t("toast.pane"), () => { if (id === chat) change(before, { pane: i }); else setLayout(chat, before); });
   }
@@ -451,8 +567,9 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     openMenu(button, [
       ...own, ...(own.length ? ["-"] : []),
       { icon: "x", label: t("pane.closeTab"), run: () => close(i, tab) },
-      ...(layout.panes.length < 2 && pane.tabs.length > 1 && !isOpen() ? [{ icon: "rows-2", label: t("pane.split"), run: () => split(i) }] : []),
-      ...(large.matches && pane.tabs.length > 1 && (isOpen() || layout.panes.length > 1) ? [{ icon: "rows-2", label: t("canvas.own"), run: () => ownPane(i) }] : []),
+      ...(pane.tabs.length > 1 && large.matches && !isOpen() ? [{ icon: "columns-2", label: t("tile.right"), run: () => split(i, "right") }] : []),
+      ...(pane.tabs.length > 1 && !isOpen() && (large.matches || layout.panes.length < 2) ? [{ icon: "rows-2", label: t("pane.split"), run: () => split(i, "below") }] : []),
+      ...(pane.tabs.length > 1 && isOpen() ? [{ icon: "rows-2", label: t("canvas.own"), run: () => ownPane(i) }] : []),
       ...(isOpen() ? [{ icon: "layout-grid", label: t("canvas.tidy"), run: tidy }] : []),
       ...(isOpen() && !narrow() ? [{ icon: layout.wide ? "minimize-2" : "maximize-2", label: t(layout.wide ? "pane.beside" : "pane.wide"), run: () => change({ ...edit(), wide: !layout.wide }) }] : []),
       ...(layout.panes.length > 1 ? [{ icon: "square", label: t("pane.join"), run: joinPanes }] : []),
@@ -465,47 +582,65 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
 
   // The only tab of a window has one already.
   const movesOut = () => !windowId || layout.panes.length > 1 || layout.panes[0].tabs.length > 1;
-  // Dragging a tab with the mouse: to any place on the canvas, to the tabs of another pane, or out of the window. Touch scrolls the tabs instead, and the menu does the same.
+  // Dragging a tab, or a whole pane when there is no tab: beside another pane, into its tabs, or, for a tab, out of the window. where() is the number of the pane it is in now.
+  function carry(e, held, where, tab = "") {
+    const state = layout.panes[where()], info = infoOf(tab || state.tabs[state.on]), more = tab ? 0 : state.tabs.length - 1, hint = el("span", { class: "mute" });
+    const ghost = el("div", { class: "pop ghost", "aria-hidden": "true" }, icon(info.icon), el("b", {}, more ? `${info.label} +${more}` : info.label), hint);
+    let to = null;
+    function look(m) {
+      const i = where();
+      if (i < 0) return null;   // it was closed meanwhile
+      if (outside(m)) return tab && movesOut() ? { kind: "out" } : null;
+      if (!large.matches) return null;
+      if (!isOpen()) return aim(m, i, tab);
+      const under = document.elementFromPoint(m.clientX, m.clientY);
+      if (!tab || !under || !node.contains(under)) return null;
+      const k = shown.findIndex((pane) => pane.bar.contains(under));
+      if (k >= 0) return { kind: "join", k, ...shown[k].gap(m.clientX) };
+      const mine = layout.panes[i], view = visible(node), point = pointOn(node, m);
+      const box = mine.tabs.length === 1 ? { ...mine.box, x: point.x - 40, y: point.y - 19, z: 0 } : landAt(point, view);
+      return { kind: "place", box: moveTo(box, boxesBut(layout.panes, mine.tabs.length === 1 ? mine : null), view) };
+    }
+    follow(e, held, {
+      scroller,
+      start() { document.getElementById("layer").append(ghost); held.classList.add("dragged"); node.classList.add("busy"); },
+      move(m) {
+        to = look(m);
+        setText(hint, t(to ? `drag.${to.kind}` : !large.matches ? "win.drag" : tab && movesOut() ? "drag.none" : "drag.noneHere"));
+        landing.hidden = !to?.tile && !to?.box;
+        if (to?.tile) lay(landing, to.tile); else if (to?.box) standAt(landing, to.box);
+        shown.forEach((pane, k) => pane.mark(to?.kind === "join" && !to.tile && to.k === k ? to.left : null));
+        ghost.style.left = Math.max(8, Math.min(m.clientX + 12, innerWidth - ghost.offsetWidth - 8)) + "px";
+        ghost.style.top = Math.max(8, Math.min(m.clientY + 16, innerHeight - ghost.offsetHeight - 8)) + "px";
+      },
+      end() {
+        ghost.remove();
+        landing.hidden = true;
+        for (const pane of shown) pane.mark(null);
+        held.classList.remove("dragged");
+        node.classList.remove("busy");
+      },
+      drop(m) {
+        to = look(m);   // the panes can be others than at the last move
+        if (!to) return;
+        if (to.kind === "out") detach(tab, [m.screenX, m.screenY]);
+        else if (to.kind === "join") joinTabs(where(), tab, to.k, to.at);
+        else if (to.kind === "swap") swap(where(), to.k);
+        else if (to.box) putTab(tab, to.box);
+        else change(to.next, { pane: to.pane });
+      },
+    });
+  }
+  // Touch scrolls the tabs instead, and the menu does the same.
   function draggable(part, tab) {
     part.addEventListener("pointerdown", (e) => {
       if (e.button || e.pointerType === "touch" || e.target.closest(".tx") || !(large.matches || movesOut())) return;
-      const info = infoOf(tab), hint = el("span", { class: "mute" }), ghost = el("div", { class: "pop ghost", "aria-hidden": "true" }, icon(info.icon), el("b", {}, info.label), hint);
-      let to = null;
-      function look(m) {
-        if (outside(m)) return movesOut() ? { kind: "out" } : null;
-        const under = large.matches && document.elementFromPoint(m.clientX, m.clientY);
-        if (!under || !node.contains(under)) return null;
-        const k = shown.findIndex((pane) => pane.bar.contains(under));
-        if (k >= 0) return { kind: "join", k, ...shown[k].gap(m.clientX) };
-        const [i] = placeOf(tab), mine = layout.panes[i], view = visible(node), point = pointOn(node, m);
-        const box = mine.box && mine.tabs.length === 1 ? { ...mine.box, x: point.x - 40, y: point.y - 19, z: 0 } : landAt(point, view);
-        return { kind: "place", box: moveTo(box, boxesBut(layout.panes, mine.tabs.length === 1 ? mine : null), view) };
-      }
-      follow(e, part, {
-        scroller,
-        start() { document.getElementById("layer").append(ghost); part.classList.add("dragged"); node.classList.add("busy"); },
-        move(m) {
-          to = placeOf(tab) && look(m);   // it may have been closed meanwhile
-          setText(hint, t(to ? `drag.${to.kind}` : large.matches ? movesOut() ? "drag.none" : "drag.noneHere" : "win.drag"));
-          landing.hidden = to?.kind !== "place";
-          if (!landing.hidden) standAt(landing, to.box);
-          shown.forEach((pane, k) => pane.mark(to?.kind === "join" && to.k === k ? to.left : null));
-          ghost.style.left = Math.max(8, Math.min(m.clientX + 12, innerWidth - ghost.offsetWidth - 8)) + "px";
-          ghost.style.top = Math.max(8, Math.min(m.clientY + 16, innerHeight - ghost.offsetHeight - 8)) + "px";
-        },
-        end() {
-          ghost.remove();
-          landing.hidden = true;
-          for (const pane of shown) pane.mark(null);
-          part.classList.remove("dragged");
-          node.classList.remove("busy");
-        },
-        drop(m) {
-          if (!to || !placeOf(tab)) return;
-          if (to.kind === "out") detach(tab, [m.screenX, m.screenY]); else if (to.kind === "join") joinTab(tab, to.k, to.at); else putTab(tab, to.box);
-        },
-      });
+      carry(e, part, () => placeOf(tab)?.[0] ?? -1, tab);
     });
+  }
+  function lay(part, tile) {
+    for (const [name, value] of [["left", tile.x], ["top", tile.y], ["width", tile.w], ["height", tile.h]]) part.style[name] = `${value * 100 / FULL}%`;
+    part.style.zIndex = "";
   }
   function standAt(part, box) {
     for (const [name, value] of [["left", box.x], ["top", box.y], ["width", box.w], ["height", box.h]]) part.style[name] = `${value}px`;
@@ -529,12 +664,12 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   }
   function makePane() {
     const self = { index: 0, live: null }, tabs = new Map(), list = el("div", { class: "tabl", role: "tablist", "aria-label": t("app.tabs") });
-    const splitButton = iconButton("rows-2", t("pane.split"), () => split(self.index));
+    const arrangeButton = iconButton("layout-grid", t("tile.arrange"), () => arrangeMenu(arrangeButton), { "aria-haspopup": "menu", "aria-expanded": "false" });
     const wideButton = iconButton("maximize-2", "", () => { change({ ...edit(), wide: !layout.wide }); wideButton.focus(); });
     const more = iconButton("ellipsis", t("pane.more"), () => paneMenu(self.index, more), { "aria-haspopup": "menu", "aria-expanded": "false" });
     const own = el("div", { class: "row own" }), panel = el("div", { class: "panel", role: "tabpanel" });
-    const mover = iconButton("grip-vertical", t("canvas.move"), () => {}, { class: "ib mover", title: t("canvas.moveHow"), onkeydown: (e) => keyPane(self.index, e) });
-    const slot = el("i", { class: "slot", hidden: true }), bar = el("div", { class: "tabs" }, mover, list, el("div", { class: "acts" }, own, splitButton, wideButton, more), slot);
+    const mover = iconButton("grip-vertical", t("canvas.move"), () => {}, { class: "ib mover", onkeydown: (e) => keyPane(self.index, e) });
+    const slot = el("i", { class: "slot", hidden: true }), bar = el("div", { class: "tabs" }, mover, list, el("div", { class: "acts" }, own, arrangeButton, wideButton, more), slot);
     // The empty part of the bar moves the pane too.
     bar.addEventListener("pointerdown", (e) => {
       if (e.button || !large.matches || !(mover.contains(e.target) || (e.pointerType !== "touch" && [bar, own, own.parentNode].includes(e.target)))) return;
@@ -574,7 +709,14 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     return Object.assign(self, {
       node: pane, bar,
       has: (tab) => tabs.has(tab),
-      stand() { const box = self.live || layout.panes[self.index]?.box; if (box && isOpen()) standAt(pane, box); else pane.removeAttribute("style"); pane.classList.toggle("front", isOpen() && box.z === front(layout.panes)); },
+      // live: its place while it is dragged.
+      stand() {
+        const state = layout.panes[self.index], open = isOpen(), tile = !open && large.matches && (self.live || state.tile);
+        if (open) standAt(pane, self.live || state.box); else if (tile) lay(pane, tile); else pane.removeAttribute("style");
+        pane.classList.toggle("front", open && state.box.z === front(layout.panes));
+        pane.classList.toggle("low", !!tile && tile.y > 0);
+        pane.classList.toggle("next", !!tile && tile.x > 0);
+      },
       // Between which tabs something is let go at x.
       gap(x) {
         const all = [...list.children].map((part) => part.getBoundingClientRect()), after = all.findIndex((box) => x < box.left + box.width / 2), at = after < 0 ? all.length : after, start = bar.getBoundingClientRect().left;
@@ -585,9 +727,9 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
       // Coming from another area goes straight into a terminal.
       enter() { const pane = layout.panes[self.index], view = viewOf(pane.tabs[pane.on]); if (kindOf(pane.tabs[pane.on]) === "term") view.focus(); else this.focus(); },
       draw() {
-        const i = self.index, state = layout.panes[i];
-        pane.classList.toggle("two", i === 1 && node.dataset.form === "stack");
+        const state = layout.panes[self.index], form = node.dataset.form, corner = form === "tiled" && !state.tile.y && state.tile.x + state.tile.w === FULL;   // at the top right
         self.stand();
+        setAttr(mover, "title", t(form === "free" ? "canvas.moveHow" : "tile.moveHow"));
         for (const tab of tabs.keys()) if (!state.tabs.includes(tab)) tabs.delete(tab);
         arrange(list, state.tabs.map((tab, j) => {
           if (!tabs.has(tab)) tabs.set(tab, makeTab(tab));
@@ -598,8 +740,8 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
           setAttr(part.button, "tabindex", on ? 0 : -1);
           return part;
         }));
-        splitButton.hidden = layout.panes.length > 1 || state.tabs.length < 2 || isOpen();
-        wideButton.hidden = i > 0 || narrow() || isOpen();   // on the canvas, any pane can be first: the menu has it
+        arrangeButton.hidden = !corner || layout.panes.flatMap((one) => one.tabs).length < 2;
+        wideButton.hidden = !corner || narrow();   // on the canvas no pane has a fixed place: the menu has it
         const label = t(layout.wide ? "pane.beside" : "pane.wide");
         for (const name of ["aria-label", "title"]) setAttr(wideButton, name, label);
         if (wideButton.wide !== layout.wide) { wideButton.wide = layout.wide; wideButton.replaceChildren(icon(layout.wide ? "minimize-2" : "maximize-2")); }
@@ -637,9 +779,9 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
       folders = all;
       project = folders[0]?.path || "";
       // The files of a window belong to the project the chat had. When that changes, they come back first.
-      if (!windowId) for (const item of windows()) if (item.chat === next && item.root !== project) { putBack(item.id); if (next === id) layout = layoutOf(id); }
+      if (!windowId) for (const item of windows()) if (item.chat === next && item.root !== project) { putBack(item.id); if (next === id) layout = arranged(layoutOf(id)); }
       const other = next !== id;
-      if (other) { scrolled.set(id, [node.scrollLeft, node.scrollTop]); for (const tab of [...views.keys()]) drop(tab); id = next; layout = layoutOf(id); backTo = scrolled.get(id) || [0, 0]; }
+      if (other) { scrolled.set(id, [node.scrollLeft, node.scrollTop]); for (const tab of [...views.keys()]) drop(tab); id = next; layout = arranged(layoutOf(id)); backTo = scrolled.get(id) || [0, 0]; }
       const moved = id === NEW && changeProject();
       followMain();
       keepOnly(exists);
@@ -650,11 +792,11 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
       const from = layoutOf(NEW), mine = (from.root ?? root) === root, others = { ...from.others };
       const panes = mine ? from.panes : others[root] || [];
       if (!mine) delete others[root];
-      setLayout(next, { wide: mine && from.wide, panes, root });
+      setLayout(next, { wide: mine && from.wide, free: from.free, panes, root });
       if (mine) for (const item of windows()) if (item.chat === NEW) setWindow(item.id, { chat: next });
       setLayout(NEW, mine ? { wide: false, panes: [], root, others } : { ...from, others });
       for (const kind of mine ? KINDS : []) if (away.has(`${NEW} ${kind}`)) { away.set(`${next} ${kind}`, away.get(`${NEW} ${kind}`)); away.delete(`${NEW} ${kind}`); }
-      if (mine && id === NEW) { id = next; layout = layoutOf(next); }   // its panes stay as they are on screen
+      if (mine && id === NEW) { id = next; layout = arranged(layoutOf(next)); }   // its panes stay as they are on screen
     },
     files: () => layout.panes.flatMap((pane) => pane.tabs).filter(isFile).map(restOf),
     dropFiles(chat, gone) { if (chat === id && keepOnly((tab) => kindOf(tab) !== "file" || !gone.includes(restOf(tab)))) onChange(); },
@@ -669,25 +811,22 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     addTerminal,
     wide: () => layout.wide,
     showing: (kind) => layout.panes.some((pane) => kindOf(pane.tabs[pane.on]) === kind),
-    areas: () => shown.filter((pane) => pane.node.offsetParent),
+    areas: () => (node.dataset.form === "tiled" ? inOrder(layout.panes).map((pane) => shown[layout.panes.indexOf(pane)]) : shown).filter((pane) => pane.node.offsetParent),
     draw(next) {
       context = next;
       for (const tab of [...views.keys()]) if (!placeOf(tab)) drop(tab);
       labels = apart(folders, layout.panes.flatMap((pane) => pane.tabs).filter(isFile).map(restOf));
-      if (isFree(layout.panes) && !layout.panes.every((pane) => pane.box)) layout = { ...layout, panes: allPlaced(layout.panes) };
       const count = layout.panes.length;
-      node.dataset.form = isOpen() ? "free" : count < 3 ? "stack" : large.matches ? "tiled" : "column";
-      const columns = Math.ceil(Math.sqrt(count)) || 1;
-      node.style.setProperty("--columns", columns);
-      node.style.setProperty("--rest", columns - (count - 1) % columns);
+      node.dataset.form = isOpen() ? "free" : large.matches ? "tiled" : "column";
+      node.classList.toggle("solo", !isOpen() && count < 2);
+      node.style.setProperty("--part", count < 3 ? `${100 / Math.max(1, count)}%` : "70%");
       matchPanes();
-      // The line between two panes comes first, so that a pane never moves in the page and starts again. The style sheet puts it between them.
-      arrange(node, [lower.node, landing, room, ...shown.map((pane) => pane.node)]);
+      drawSeams();
+      // The lines come first, so that a pane never moves in the page and starts again.
+      arrange(node, [landing, room, ...seams.map((seam) => seam.node), ...shown.map((pane) => pane.node)]);
       for (const pane of shown) pane.draw();
       if (backTo) { room.hidden = true; node.scrollTo(...backTo); backTo = null; }
       keepRoom();
-      lower.node.hidden = node.dataset.form !== "stack" || count < 2;
-      if (!lower.node.hidden) lower.place();
     },
   };
 }

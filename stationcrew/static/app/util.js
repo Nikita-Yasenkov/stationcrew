@@ -40,7 +40,7 @@ export function el(tag, props = {}, ...children) {
   return node;
 }
 
-const SVG = "http://www.w3.org/2000/svg", EXTRA = new Set(["circle", "grip-vertical", "layout-grid", "mic", "volume-2", "volume-x"]);   // in icons-extra.svg
+const SVG = "http://www.w3.org/2000/svg", EXTRA = new Set(["circle", "columns-2", "columns-3", "grid-2x2", "grid-3x2", "grip-vertical", "layout-grid", "mic", "volume-2", "volume-x"]);   // in icons-extra.svg
 export function icon(name) {
   const svg = document.createElementNS(SVG, "svg"), use = document.createElementNS(SVG, "use");
   svg.setAttribute("viewBox", "0 0 24 24");
