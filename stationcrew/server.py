@@ -20,6 +20,7 @@ from starlette.requests import ClientDisconnect
 from . import agent_files
 from . import agents
 from . import attachments
+from . import awake
 from . import browser
 from . import chats
 from . import edits
@@ -74,7 +75,9 @@ async def lifespan(app: FastAPI):
     variables.begin()
     await outside.door.start(app)
     notices.notices.begin()
+    awake.awake.begin()
     yield
+    await asyncio.to_thread(awake.awake.end)
     await notices.notices.end()
     await outside.door.stop()
     await asyncio.to_thread(voice.close)
@@ -338,6 +341,21 @@ def get_settings() -> dict:
 def post_restart_silent(body: FlagBody) -> dict:
     agents.set_restart_silent(body.value)
     return get_settings()
+
+
+class AwakeBody(BaseModel):
+    mode: Literal["never", "work", "devices"]
+
+
+@app.get("/api/awake")
+def get_awake() -> dict:
+    return awake.awake.status()
+
+
+@app.post("/api/awake")
+def post_awake(body: AwakeBody) -> dict:
+    awake.set_mode(body.mode)
+    return awake.awake.status()
 
 
 # The user's other devices. None of this is on the list in outside.py, so it only works on this computer.

@@ -767,9 +767,17 @@ class DevicePageTests(PageTests):
             await self.press("Add rule")
             await self.until(f"!{manage}.includes('New-NetFirewallRule') && document.body.innerText.includes('Rule added')")
             self.assertNotIn(TOKEN, await self.js("JSON.stringify([{ ...localStorage }, { ...sessionStorage }]) + document.documentElement.outerHTML + [...document.querySelectorAll('input')].map(e => e.value)"))
+            # Asleep, the computer could not be reached.
+            await self.press("Keep it awake")
+            await self.until(f"{manage}.includes('stays awake while this is on') && !{manage}.includes('Keep it awake')")
+            self.assertEqual(agents.load_config()["awake"], "devices")
             await self.press("Use another name")
             await self.press("Use another name", "dialog")
             await self.until(f"{manage}.includes('Connect it to your network')")
+        await self.manage("Settings", "Agents")
+        await self.until("document.querySelector('.manage select')?.value === 'devices'")
+        await self.js("(() => { const pick = document.querySelector('.manage select'); pick.value = 'never'; pick.dispatchEvent(new Event('change')); })()")
+        await self.wait_for(lambda: agents.load_config()["awake"] == "never")
 
     async def test_pairing_and_signing_out(self) -> None:
         manage, door = "document.querySelector('.manage').innerText", "document.querySelector('.top .door, #top .door')"

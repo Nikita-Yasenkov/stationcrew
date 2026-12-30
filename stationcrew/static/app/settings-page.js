@@ -14,8 +14,19 @@ export function lookPage({ themes }) {
     installField()))();
 }
 export function workPage() {
-  const box = el("div", { class: "form" });
+  const box = el("div", { class: "form" }), about = el("p", { class: "mute", role: "status" });
   let saving = 0;
+  // Whether the computer may fall asleep.
+  const pick = select([["never", t("awake.never")], ["work", t("awake.work")], ["devices", t("awake.devices")]], "", { onchange: async () => {
+    try { drawAwake(await api("awake", { mode: pick.value })); } catch (error) { toast(error.message); pick.value = kept; }
+  } });
+  let kept = "never";
+  function drawAwake({ mode, held, problem }) {
+    if (document.activeElement !== pick || kept !== mode) pick.value = mode;
+    kept = mode;
+    setText(about, problem ? t(`awake.${problem}`) : held ? t("awake.now") : "");
+    about.classList.toggle("bad", !!problem);
+  }
   const show = (on) => {
     if (box.firstChild) { if (!saving) setAttr(box.querySelector(".sw"), "aria-checked", String(on)); return; }
     box.replaceChildren(flipField(t("set.revive"), t("set.reviveNote"), on, async (value) => {
@@ -24,9 +35,9 @@ export function workPage() {
       try { now = (await api("settings/restart_silent", { value })).restart_silent; } catch (error) { toast(error.message); }
       saving -= 1;
       show(now);
-    }));
+    }), el("div", { class: "f" }, field(t("awake.title"), pick, t("awake.note")), about));
   };
-  return { ...still(box)(), failed(message) { if (!box.querySelector(".sw")) box.replaceChildren(); toast(message); }, async load() { show((await api("settings")).restart_silent); } };
+  return { ...still(box)(), failed(message) { if (!box.querySelector(".sw")) box.replaceChildren(); toast(message); }, async load() { const [now, awake] = await Promise.all([api("settings"), api("awake")]); show(now.restart_silent); drawAwake(awake); } };
 }
 export function voicePage() {
   const box = el("div", { class: "form" }), part = el("div", { class: "f", role: "group", "aria-label": t("voice.download") }), sw = el("div");

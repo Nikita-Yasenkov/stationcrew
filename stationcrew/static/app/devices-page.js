@@ -55,7 +55,7 @@ function pairing(known, done) {
 
 export function devicesPage({ reload, changed }) {
   const sw = el("div", { class: "form" }), way = el("div"), list = el("div"), node = el("div", { class: "page" }, sw, way, list), show = lister(list), showWay = lister(way);
-  let now = null, saving = false, fire = null, fireFor = "";
+  let now = null, saving = false, fire = null, fireFor = "", awake = "";
   const act = async (work) => { try { await work(); } catch (error) { toast(said(error)); } await reload(); };
   async function turn(on) {
     saving = true;
@@ -99,16 +99,18 @@ export function devicesPage({ reload, changed }) {
     return el("div", { class: "form" }, el("div", { class: "f" }, el("b", {}, t("dev.fire")), el("p", {}, t("dev.fireText")), el("pre", { class: "mono rule" }, fire.command),
       el("div", { class: "row wrap" }, el("button", { type: "button", class: "tb pri", onclick: allow, "data-key": "rule" }, t("dev.fireAdd")), el("span", { class: "mute" }, t("dev.fireNote")))));
   }
+  // Asleep, the computer answers nobody.
+  const stay = () => awake === "devices" ? el("p", { class: "mute pad" }, t("awake.on")) : el("div", { class: "pad" }, el("p", {}, t("awake.risk")), el("button", { type: "button", class: "tb", "data-key": "awake", onclick: () => act(() => api("awake", { mode: "devices" })) }, t("awake.keep")));
   const ready = () => now?.open && now.name;
   const plus = action("plus", t("dev.add"), () => pairing(new Set(now.devices.map((item) => item.id)), reload), true);
   let round = 0;
   function draw(again) {
     if (again) round += 1;
-    showWay(JSON.stringify([now.on, now.name, now.address, now.problem, now.renewal, now.until, now.port, fire, round]), () => !now.on ? [el("p", { class: "mute pad" }, t("dev.offNote"))] : !now.name ? [setup] : [
+    showWay(JSON.stringify([now.on, now.name, now.address, now.problem, now.renewal, now.until, now.port, fire, awake, round]), () => !now.on ? [el("p", { class: "mute pad" }, t("dev.offNote"))] : !now.name ? [setup] : [
       now.problem ? el("p", { class: "bad pad", role: "status" }, t({ network: "dev.network", port: "dev.port", certificate: "dev.certificate" }[now.problem], { ip: now.ip, port: now.port })) : null,
       now.renewal ? el("p", { class: "bad pad" }, t("dev.renewal", { why: now.renewal })) : null,
       el("div", { class: "pad" }, el("p", {}, t("dev.address", { address: now.address })), now.until ? el("p", { class: "mute" }, t("dev.until", { at: when(now.until) })) : null, el("button", { type: "button", class: "tb", onclick: change, "data-key": "change" }, t("dev.change"))),
-      wall(),
+      wall(), stay(),
     ]);
     setText(step, { name: t("dev.stepName"), certificate: t("dev.stepCertificate") }[now.step] || "");
     show(JSON.stringify([now.devices, ready(), now.on]), () => [now.devices.length ? el("ul", {}, ...now.devices.map(row)) : ready() ? nothing(t("dev.none")) : null, el("p", { class: "mute pad" }, t("dev.risk"))]);
@@ -116,9 +118,10 @@ export function devicesPage({ reload, changed }) {
   return {
     node, title: () => "", actions: () => ready() ? [plus] : [], dirty: () => false, back() {}, failed: (text) => { if (!now) list.replaceChildren(nothing(text)); },
     async load() {
-      const got = await api("outside");
+      const [got, { mode }] = await Promise.all([api("outside"), api("awake")]);
       if (saving) return;
       now = got;
+      awake = mode;
       if (!sw.firstChild) sw.append(flipField(t("dev.on"), t("dev.onNote"), now.on, turn)); else setAttr(sw.querySelector(".sw"), "aria-checked", String(now.on));
       draw();
       // Asking Windows takes a second, so only once for each address.

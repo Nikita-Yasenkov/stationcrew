@@ -317,6 +317,10 @@ def wanted() -> dict[str, str]:
     return {item["id"]: item["push"] for item in data["devices"] if item.get("push")} if data["on"] else {}
 
 
+def is_on() -> bool:
+    return bool(_load()["on"])
+
+
 def contact() -> str:
     return f"https://{urlsplit(_load()['address']).hostname or 'stationcrew.example'}"
 
