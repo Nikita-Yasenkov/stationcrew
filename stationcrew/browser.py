@@ -325,6 +325,8 @@ class Page:
         self.free.set()
         self.wanted = False  # The agent needs it while the user has it.
         self.chooser: asyncio.Future[dict[str, Any]] | None = None  # Waits for a file picker the agent opened.
+        self.dragged: dict[str, Any] | None = None  # What an HTML drag the agent started carries.
+        self.dragging = False
 
     @property
     def held(self) -> bool:
@@ -382,6 +384,9 @@ KEYS = {
     "pageup": ("PageUp", "PageUp", 33), "pagedown": ("PageDown", "PageDown", 34), **{f"f{n}": (f"F{n}", f"F{n}", 111 + n) for n in range(1, 13)},
 }
 MODIFIERS = {"alt": 1, "control": 2, "ctrl": 2, "meta": 4, "shift": 8}
+MODIFIER_NAMES = {"alt": "Alt", "control": "Control", "ctrl": "Control", "meta": "Meta", "shift": "Shift"}
+BUTTONS = {"left": 1, "right": 2, "middle": 4}  # The buttons bit of each, as in MouseEvent.buttons.
+DRAG_STEPS = 10
 EDITING = {"a": "selectAll", "c": "copy", "v": "paste", "x": "cut", "z": "undo", "y": "redo"}
 
 
@@ -662,14 +667,15 @@ class Browser:
             space.stopped = why
             space.task.cancel()
 
-    async def _whole(self, page: Page, work: Any) -> None:
+    async def _whole(self, page: Page, work: Any) -> Any:
         """A press and its release belong together, also when the user takes over in between."""
 
-        async def run() -> None:
+        async def run() -> Any:
             if not page.held:
-                await work()
+                return await work()
+            return None
 
-        await asyncio.shield(run())
+        return await asyncio.shield(run())
 
     async def _close_target(self, target: str) -> None:
         try:
@@ -788,6 +794,8 @@ class Browser:
             self._dialog(page, params)
         elif method == "Page.fileChooserOpened" and page.chooser and not page.chooser.done():
             page.chooser.set_result(params)
+        elif method == "Input.dragIntercepted" and page.dragging:
+            page.dragged = params["data"]
 
     def _dialog(self, page: Page, params: dict[str, Any]) -> None:
         kind, text = params["type"], params["message"][:500]
@@ -879,15 +887,60 @@ class Browser:
     async def mouse(self, page: Page, kind: str, x: float, y: float, **more: Any) -> None:
         await self.cdp.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **more}, page.session)
 
-    async def click(self, page: Page, x: float, y: float, count: int = 1) -> None:
+    async def click(self, page: Page, x: float, y: float, count: int = 1, button: str = "left", modifiers: int = 0) -> None:
         async def press_and_release(number: int) -> None:
-            await self.mouse(page, "mousePressed", x, y, button="left", buttons=1, clickCount=number)
+            await self.mouse(page, "mousePressed", x, y, button=button, buttons=BUTTONS[button], clickCount=number, modifiers=modifiers)
             if page.open:
-                await self.mouse(page, "mouseReleased", x, y, button="left", clickCount=number)
+                await self.mouse(page, "mouseReleased", x, y, button=button, buttons=0, clickCount=number, modifiers=modifiers)
 
-        await self.mouse(page, "mouseMoved", x, y)
+        await self.mouse(page, "mouseMoved", x, y, modifiers=modifiers)
         for number in range(1, count + 1):
             await self._whole(page, lambda: press_and_release(number))
+
+    async def drag(self, page: Page, start: tuple[float, float], end: tuple[float, float]) -> bool:
+        """Press at start, move to end with the left button down, release. Says whether the page began an HTML drag.
+
+        Whether Chrome runs its own drag of a draggable element for sent mouse events depends on the
+        system and how Chrome runs, so such a drag is caught as it begins and finished with drag events,
+        carrying what the page put in its dataTransfer.
+        """
+        cdp = self.cdp
+        (x1, y1), (x2, y2) = start, end
+
+        async def drag_event(kind: str, x: float, y: float) -> None:
+            await cdp.send("Input.dispatchDragEvent", {"type": kind, "x": x, "y": y, "data": page.dragged}, page.session)
+
+        async def run() -> bool:
+            html = False
+            await self.mouse(page, "mouseMoved", x1, y1)
+            await self.mouse(page, "mousePressed", x1, y1, button="left", buttons=1, clickCount=1)
+            for step in range(1, DRAG_STEPS + 1):
+                if not page.open:
+                    return html
+                x, y = x1 + (x2 - x1) * step / DRAG_STEPS, y1 + (y2 - y1) * step / DRAG_STEPS
+                if html:
+                    await drag_event("dragOver", x, y)
+                else:
+                    await self.mouse(page, "mouseMoved", x, y, button="left", buttons=1)
+                    if page.dragged is not None:
+                        html = True
+                        await drag_event("dragEnter", x, y)
+                        await drag_event("dragOver", x, y)
+                await asyncio.sleep(0.02)  # Pages that follow the pointer once a frame see each step.
+            if html and page.open:
+                await drag_event("drop", x2, y2)
+            if page.open:
+                await self.mouse(page, "mouseReleased", x2, y2, button="left", buttons=0, clickCount=1)
+            return html
+
+        try:
+            page.dragged, page.dragging = None, True
+            await cdp.send("Input.setInterceptDrags", {"enabled": True}, page.session)
+            return bool(await self._whole(page, run))
+        finally:
+            page.dragged, page.dragging = None, False
+            if page.open and self.cdp and self.cdp.open:
+                await asyncio.shield(cdp.send("Input.setInterceptDrags", {"enabled": False}, page.session))
 
     async def press(self, page: Page, combo: str) -> None:
         *held, last = [part for part in combo.replace(" ", "").split("+") if part] or ["space"]
@@ -1110,12 +1163,13 @@ TOOLS = [
     _tool("switch", "Make another of your tabs the current one. Returns its page.", ("tab",), tab=("integer", "The tab's number")),
     _tool("close", "Close one of your tabs when you no longer need it.", tab=("integer", "The tab's number. Your current tab if left out")),
     _tool("snapshot", "Read the current page again as text with refs.", start=("integer", "For a long page: the character to continue from")),
-    _tool("click", "Click an element by ref, or a point by x and y from a screenshot. Returns the page afterwards.", ref=REF, x=("number", "Pixels from the left"), y=("number", "Pixels from the top"), double=("boolean", "Double-click")),
+    _tool("click", "Click an element by ref, or a point by x and y from a screenshot. Can right-click, middle-click or click with keys held. Returns the page afterwards.", ref=REF, x=("number", "Pixels from the left"), y=("number", "Pixels from the top"), double=("boolean", "Double-click"), button=("string", "left (default), right or middle"), modifiers=("array", "Keys held while clicking, such as [\"Control\"] or [\"Shift\"]. Any of Alt, Control, Meta, Shift")),
     _tool("type", "Replace the text in a field. Returns the page afterwards.", ("ref", "text"), ref=REF, text=("string", "The new text. Dates as 2026-01-31"), submit=("boolean", "Press Enter afterwards")),
     _tool("select", "Choose an option of a select element. Returns the page afterwards.", ("ref", "option"), ref=REF, option=("string", "The option's text")),
     _tool("press", "Press a key, such as Enter, Escape, ArrowDown or Control+A. Returns the page afterwards.", ("key",), key=("string", "The key, with + between held keys")),
     _tool("scroll", "Scroll the page. Only needed for screenshots and pages that load more while scrolling. Returns the page afterwards.", down=("integer", "Pixels to scroll down, negative for up. Default 700")),
-    _tool("hover", "Move the mouse over an element, for menus and tooltips. Returns the page afterwards.", ("ref",), ref=REF),
+    _tool("hover", "Move the mouse over an element by ref, or to a point by x and y, for menus and tooltips. Returns the page afterwards.", ref=REF, x=("number", "Pixels from the left"), y=("number", "Pixels from the top")),
+    _tool("drag", "Drag with the left mouse button, from an element or point to another, such as to move a card, a slider or a file into a drop zone. Returns the page afterwards.", ref=("string", "Where to start: the element's ref from the latest snapshot"), x=("number", "Or where to start: pixels from the left"), y=("number", "Pixels from the top"), to_ref=("string", "Where to drop: the element's ref"), to_x=("number", "Or where to drop: pixels from the left"), to_y=("number", "Pixels from the top")),
     _tool("back", "Go back one page. A tab that a link opened closes when there is nothing to go back to."),
     _tool("wait", "Wait until text appears, or for a number of seconds. Returns the page afterwards.", text=("string", "Text to wait for"), seconds=("number", "At most 30. Default 10 when waiting for text")),
     _tool("screenshot", "See the visible part of the page as an image, 1280 by 800. Use it to check looks and layout; snapshots are better for reading."),
@@ -1125,7 +1179,7 @@ TOOLS = [
 ]
 POINTER_SECONDS = 0.35
 WAIT_FOR_USER = "Until they hand it back, none of your browser tools work there, reading and screenshots included. Do other work or use another tab meanwhile. If you can't go on without it, say so and ask for it."
-TRIED = {"open": "Opening the page", "click": "The click", "hover": "Moving the pointer", "type": "Typing", "select": "Choosing an option", "press": "Pressing the key", "scroll": "Scrolling", "back": "Going back", "wait": "Waiting", "screenshot": "The screenshot", "snapshot": "Reading the page", "switch": "Switching tabs", "close": "Closing the tab", "upload": "Attaching the file"}
+TRIED = {"open": "Opening the page", "click": "The click", "hover": "Moving the pointer", "drag": "Dragging", "type": "Typing", "select": "Choosing an option", "press": "Pressing the key", "scroll": "Scrolling", "back": "Going back", "wait": "Waiting", "screenshot": "The screenshot", "snapshot": "Reading the page", "switch": "Switching tabs", "close": "Closing the tab", "upload": "Attaching the file"}
 DONE = {"Opening": "Opened", "Reading": "Read", "Taking": "Took", "Waiting": "Waited"}
 CHECKS = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "array": list}
 
@@ -1146,6 +1200,27 @@ def check_arguments(tool: dict[str, Any], given: Any) -> dict[str, Any]:
         if wanted["type"] == "array" and not all(isinstance(item, str) for item in value):
             raise BrowserError(f"{name} must be a list of strings.")
     return given
+
+
+def check_mouse(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The button and held keys of a click, checked before the browser starts."""
+    if name != "click":
+        return args
+    button = args.get("button", "left").lower()
+    if button not in BUTTONS:
+        raise BrowserError(f"Unknown button: {args['button']}. Use left, right or middle.")
+    held = args.get("modifiers", [])
+    unknown = [key for key in held if key.lower() not in MODIFIERS]
+    if unknown:
+        raise BrowserError(f"Unknown modifier: {unknown[0]}. Use Alt, Control, Meta or Shift.")
+    return {**args, "button": button, "modifiers": list(dict.fromkeys(MODIFIER_NAMES[key.lower()] for key in held))}
+
+
+def clicked(button: str, double: bool, held: list[str]) -> tuple[str, str]:
+    """Such as ("Right-clicked", " with Control held")."""
+    verb = "clicked" if button == "left" else f"{button}-clicked"
+    verb = f"double-{verb}" if double else verb
+    return verb[0].upper() + verb[1:], f" with {'+'.join(held)} held" if held else ""
 
 
 def working_folders(chat: str) -> list[Path]:
@@ -1230,6 +1305,39 @@ async def _read_page(browser: Browser, space: Space, start: int = 0) -> str:
     return "\n".join(lines)
 
 
+def spot_name(spot: dict[str, Any], exact: bool = False) -> str:
+    if spot["name"]:
+        return json.dumps(spot["name"], ensure_ascii=False)
+    return f"{spot['x']:g}, {spot['y']:g}" if exact else "the page"
+
+
+async def find_spot(browser: Browser, page: Page, args: dict[str, Any], to: str = "", still: bool = False) -> dict[str, Any]:
+    """Where a ref or an x and y is. still: don't scroll, because other points were measured already."""
+    ref = args.get(f"{to}ref")
+    if ref:
+        spot = await browser._call(page, "point", ref, still)
+        if spot["covered"]:
+            raise BrowserError(f"{ref} is covered by another element ({spot['covered']}). Close or use that first.")
+        if still and not (0 <= spot["x"] < WIDTH and 0 <= spot["y"] < HEIGHT):
+            raise BrowserError(f"{ref} is out of view. Scroll so that both ends of the drag are visible, or give both as refs.")
+        return spot
+    if f"{to}x" in args and f"{to}y" in args:
+        return {"x": args[f"{to}x"], "y": args[f"{to}y"], "name": ""}
+    raise BrowserError(f"Give {to}ref, or both {to}x and {to}y." if to else "Give a ref, or both x and y.")
+
+
+async def find_drag(browser: Browser, page: Page, args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Both ends on screen at once. Measuring a ref scrolls it to the middle, which moves the other end."""
+    if "ref" in args and "to_ref" in args:
+        await find_spot(browser, page, args)
+        await find_spot(browser, page, args, "to_")
+        start = await find_spot(browser, page, args, still=True)
+        return start, await find_spot(browser, page, args, "to_", still=True)
+    if "ref" in args or "to_ref" in args:  # The other end is a point on the screen as it is.
+        return await find_spot(browser, page, args, still=True), await find_spot(browser, page, args, "to_", still=True)
+    return await find_spot(browser, page, args), await find_spot(browser, page, args, "to_")
+
+
 def tab_for(space: Space, name: str, args: dict[str, Any]) -> Page | None:
     """The tab a tool acts on. None if it doesn't touch any."""
     if name == "tabs" or (name == "open" and (args.get("new_tab") or not space.current)):
@@ -1244,12 +1352,14 @@ def tab_for(space: Space, name: str, args: dict[str, Any]) -> Page | None:
 
 def check_place(space: Space, page: Page, name: str, args: dict[str, Any]) -> None:
     """What an agent read in one tab must never lead to an action in another one."""
-    if "ref" in args:
-        doc = args["ref"].split("-")[0]
+    refs = [args[field] for field in ("ref", "to_ref") if field in args]
+    for ref in refs:
+        doc = ref.split("-")[0]
         other = next((item for item in space.pages if item is not page and item.doc == doc), None)
         if other:
-            raise BrowserError(f"{args['ref']} is in tab {other.number}, but your current tab is {page.number}. Call browser_switch first.")
-    elif name in {"click", "press", "scroll", "back", "upload"} and space.told is not page:
+            raise BrowserError(f"{ref} is in tab {other.number}, but your current tab is {page.number}. Call browser_switch first.")
+    blind = not refs or "x" in args or "to_x" in args  # Points from a screenshot, or keys and scrolling.
+    if blind and name in {"click", "hover", "drag", "press", "scroll", "back", "upload"} and space.told is not page:
         raise BrowserError(f"Your current tab is tab {page.number}, and you have not read it since it changed. Call browser_snapshot or browser_screenshot first.")
 
 
@@ -1296,20 +1406,22 @@ async def use_tool(browser: Browser, space: Space, page: Page | None, name: str,
     if name == "snapshot":
         space.doing, start = "Reading the page", args.get("start", 0)
     elif name in {"click", "hover"}:
-        if "ref" in args:
-            spot = await browser._call(page, "point", args["ref"])
-            if spot["covered"]:
-                raise BrowserError(f"{args['ref']} is covered by another element ({spot['covered']}). Close or use that first.")
-        elif "x" in args and "y" in args:
-            spot = {"x": args["x"], "y": args["y"], "name": ""}
-        else:
-            raise BrowserError("Give a ref, or both x and y.")
+        spot = await find_spot(browser, page, args)
         await browser.point_at(page, spot["x"], spot["y"], name == "click")
-        said = f"{'Clicked' if name == 'click' else 'Moved to'} {json.dumps(spot['name'], ensure_ascii=False) if spot['name'] else 'the page'}"
         if name == "click":
-            await browser.click(page, spot["x"], spot["y"], 2 if args.get("double") else 1)
+            verb, held = clicked(args["button"], bool(args.get("double")), args["modifiers"])
+            said = f"{verb} {spot_name(spot)}{held}"
+            bits = sum({MODIFIERS[key.lower()] for key in args["modifiers"]})
+            await browser.click(page, spot["x"], spot["y"], 2 if args.get("double") else 1, args["button"], bits)
         else:
+            said = f"Moved to {spot_name(spot)}"
             await browser.mouse(page, "mouseMoved", spot["x"], spot["y"])
+    elif name == "drag":
+        source, target = await find_drag(browser, page, args)
+        await browser.point_at(page, source["x"], source["y"], True)
+        html = await browser.drag(page, (source["x"], source["y"]), (target["x"], target["y"]))
+        await browser.point_at(page, target["x"], target["y"])
+        said = f"Dragged from {spot_name(source, True)} to {spot_name(target, True)}" + (" (the page took it as a drag and drop)" if html else "")
     elif name == "type":
         spot = await browser._call(page, "point", args["ref"])
         await browser.point_at(page, spot["x"], spot["y"])
@@ -1396,6 +1508,7 @@ async def run_tool(browser: Browser, chat: str, who: str, name: str, given: Any)
         args, name = check_arguments(tool, given), name.removeprefix("browser_")
         if name == "upload":
             args = {**args, "paths": check_files(args["paths"], working_folders(chat))}
+        args = check_mouse(name, args)
         space = await browser.space(chat, who)
         end = time.monotonic() + HOLD_SECONDS
         while True:

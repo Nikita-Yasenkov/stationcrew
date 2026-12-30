@@ -186,6 +186,17 @@ export function webView() {
   const mouse = (type, e, more) => tell({ do: "mouse", type, ...point(e), ...more });
   const which = (e) => ["left", "middle", "right"][e.button] || "none";
   let clicks = 1, last = { at: 0, x: 0, y: 0 }, moved = 0, finger = null, down = false;
+  // A finger held still is a right-click, for the page's own menus.
+  const LONG_PRESS = 500;
+  function longPress() {
+    if (!finger || finger.far || !mine()) return;
+    finger.long = true;
+    const at = { do: "mouse", ...finger.spot, button: "right", clickCount: 1 };
+    tell({ ...at, type: "mousePressed", buttons: 2 });
+    tell({ ...at, type: "mouseReleased", buttons: 0 });
+    navigator.vibrate?.(15);
+  }
+  const lift = () => { if (finger) clearTimeout(finger.timer); finger = null; };
   function count(e) {
     clicks = e.timeStamp - last.at < 450 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 5 ? clicks % 3 + 1 : 1;
     last = { at: e.timeStamp, x: e.clientX, y: e.clientY };
@@ -199,7 +210,7 @@ export function webView() {
     down = true;
     view.setPointerCapture(e.pointerId);
     // A finger scrolls the page, or taps.
-    if (e.pointerType === "touch") { finger = { x: e.clientX, y: e.clientY, far: false }; return; }
+    if (e.pointerType === "touch") { lift(); finger = { x: e.clientX, y: e.clientY, far: false, spot: point(e), timer: setTimeout(longPress, LONG_PRESS) }; return; }
     mouse("mousePressed", e, { button: which(e), buttons: e.buttons, clickCount: count(e) });
   });
   view.addEventListener("pointermove", (e) => {
@@ -209,17 +220,18 @@ export function webView() {
     if (!finger || (!finger.far && Math.hypot(e.clientX - finger.x, e.clientY - finger.y) < 8)) return;
     const scale = view.width / view.clientWidth;
     mouse("mouseWheel", e, { deltaX: (finger.x - e.clientX) * scale, deltaY: (finger.y - e.clientY) * scale });
+    clearTimeout(finger.timer);
     finger = { x: e.clientX, y: e.clientY, far: true };
   });
   view.addEventListener("pointerup", (e) => {
     if (!down) return;   // it began while the agent had the page
     down = false;
     if (e.pointerType === "touch") {
-      if (finger && !finger.far) { mouse("mousePressed", e, { button: "left", buttons: 1, clickCount: count(e) }); mouse("mouseReleased", e, { button: "left", buttons: 0, clickCount: clicks }); }
-      finger = null;
+      if (finger && !finger.far && !finger.long) { mouse("mousePressed", e, { button: "left", buttons: 1, clickCount: count(e) }); mouse("mouseReleased", e, { button: "left", buttons: 0, clickCount: clicks }); }
+      lift();
     } else mouse("mouseReleased", e, { button: which(e), buttons: e.buttons, clickCount: clicks });
   });
-  view.addEventListener("pointercancel", () => { finger = null; down = false; });
+  view.addEventListener("pointercancel", () => { lift(); down = false; });
   view.addEventListener("contextmenu", (e) => e.preventDefault());
   view.addEventListener("wheel", (e) => { e.preventDefault(); if (!mine()) return; const step = e.deltaMode ? 40 : 1; mouse("mouseWheel", e, { deltaX: e.deltaX * step, deltaY: e.deltaY * step }); }, { passive: false });
   view.paste = (text) => mine() && tell({ do: "text", text });
