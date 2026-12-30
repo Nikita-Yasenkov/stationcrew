@@ -209,8 +209,9 @@ class Viewer:
 
 
 class Terminal:
-    def __init__(self, shared: "Terminals", root: str, number: int, id: str = "", text: str = "") -> None:
+    def __init__(self, shared: "Terminals", root: str, number: int, id: str = "", text: str = "", path: str = "") -> None:
         self.shared, self.root, self.number, self.id = shared, root, number, id or uuid.uuid4().hex[:12]
+        self.path = path  # The folder in root where it starts.
         self.lock = threading.RLock()
         self.text, self.first = text, 0  # The output, and how much was cut off before it.
         self.modes: dict[str, str] = {}
@@ -236,6 +237,8 @@ class Terminal:
             cwd = self.root or str(Path.home())
             if not Path(cwd).is_dir():
                 raise TerminalError(f"This folder no longer exists: {cwd}")
+            if self.path and (Path(cwd) / self.path).is_dir():
+                cwd = str(Path(cwd) / self.path)
             try:
                 process = (_Windows if WINDOWS else _Unix)(cwd, self.cols, self.rows)
             except (OSError, ValueError) as exc:
@@ -345,7 +348,7 @@ class Terminal:
                 return
             self.changed = False
             modes = "".join(f"\x1b[?{number}{value}" for number, value in self.modes.items())
-            data = {"id": self.id, "root": self.root, "number": self.number, "text": modes + self.text[-LIMIT:]}
+            data = {"id": self.id, "root": self.root, "number": self.number, "path": self.path, "text": modes + self.text[-LIMIT:]}
         views.write_json(self.shared.path(self.id), data)
 
 
@@ -359,7 +362,7 @@ class Terminals:
         for file in sorted(self.folder().glob("*.json")):
             try:
                 data = json.loads(file.read_text(encoding="utf-8"))
-                self.all[data["id"]] = Terminal(self, data["root"], int(data["number"]), data["id"], data["text"])
+                self.all[data["id"]] = Terminal(self, data["root"], int(data["number"]), data["id"], data["text"], data.get("path", ""))
             except (OSError, ValueError, KeyError, TypeError):
                 continue  # A damaged file must not keep the server from starting.
         self.saving = self.loop.create_task(self._save())
@@ -390,11 +393,11 @@ class Terminals:
             raise TerminalError("This terminal was closed.")
         return self.all[id]
 
-    def create(self, root: str) -> Terminal:
-        if root:
-            files.folder(root)
+    def create(self, root: str, path: str = "") -> Terminal:
+        if root and not files._inside(files.folder(root), path).is_dir():
+            raise TerminalError("That folder no longer exists.")
         used = {item.number for item in self.all.values() if item.root == root}
-        terminal = Terminal(self, root, next(number for number in range(1, len(used) + 2) if number not in used))
+        terminal = Terminal(self, root, next(number for number in range(1, len(used) + 2) if number not in used), path=path if root else "")
         terminal.changed = True
         terminal.save()
         self.all[terminal.id] = terminal

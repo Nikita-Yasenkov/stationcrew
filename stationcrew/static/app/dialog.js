@@ -33,10 +33,10 @@ export function choose({ title, body, items }) {
     box.querySelector(".rows button").focus();
   });
 }
-export function ask({ title, body, yes, no, bad, label, value }) {
+export function ask({ title, body, yes, no, bad, label, value, stem, max = 120 }) {
   return new Promise((resolve) => {
     let answer = null;
-    const field = label && el("input", { class: "in", type: "text", id: "dialog-field", value, required: true, maxlength: 120, autocomplete: "off" });
+    const field = label && el("input", { class: "in", type: "text", id: "dialog-field", value, required: true, maxlength: max, autocomplete: "off" });
     const form = el("form", { onsubmit: (e) => {
       e.preventDefault();
       if (field && !field.value.trim()) return;
@@ -53,6 +53,6 @@ export function ask({ title, body, yes, no, bad, label, value }) {
     const box = el("dialog", { class: "dlg", "aria-labelledby": "dialog-title", onclose: () => { box.remove(); resolve(answer); } }, form);
     document.body.append(box);
     box.showModal();
-    if (field) { field.focus(); field.select(); }
+    if (field) { field.focus(); field.setSelectionRange(0, stem > 0 ? stem : field.value.length); }   // stem: the length of a file name without its ending
   });
 }

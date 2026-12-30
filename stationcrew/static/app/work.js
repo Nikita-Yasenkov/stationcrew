@@ -158,6 +158,23 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     }
     try { const made = await newTerminal(root); if (id === chat) showTerminal(`term:${made}`); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
   }
+  // A new terminal in a folder of the project.
+  async function terminalAt(root, path) {
+    const chat = id;
+    try { const made = await newTerminal(root, path); if (id === chat) showTerminal(`term:${made}`); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
+  }
+  // A file or folder was renamed or moved. Its tabs go along, also those that are put away.
+  const under = (tab, full) => { if (!isFile(tab)) return null; const path = join(project, restOf(tab)), key = fileKey(path), top = fileKey(full); return key === top || key.startsWith(top + "/") ? path.slice(full.length) : null; };
+  function moved({ full: from }, { full: to }) {
+    const follow = (tab) => { const rest = under(tab, from); return rest === null ? tab : `file:${tabPath(folders, to + rest)}`; };
+    for (const [key, old] of away) if (key.startsWith(`${id} `)) Object.assign(old, { tabs: old.tabs.map(follow), on: old.on && follow(old.on) });
+    if (!layout.panes.some((pane) => pane.tabs.some((tab) => under(tab, from) !== null))) return;
+    const next = edit();
+    for (const pane of next.panes) pane.tabs = pane.tabs.map(follow);
+    change(next);
+  }
+  function gone(full) { if (keepOnly((tab) => under(tab, full) === null)) { if (layout.panes.length) onChange(); else open("file:"); } }   // the user was in the tree, so it stays
+  const explore = { onTag, onTerminal: terminalAt, onMoved: moved, onGone: gone };
   // The project's terminals, or a first one.
   async function bringTerminals() {
     const chat = id, here = () => layout.panes.flatMap((pane) => pane.tabs).filter((tab) => kindOf(tab) === "term");
@@ -232,7 +249,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   /* drawing */
   function viewOf(tab) {
     const kind = kindOf(tab), rest = restOf(tab);
-    if (!views.has(tab)) views.set(tab, kind === "run" ? runView(rest) : kind === "web" ? webView() : kind === "term" ? terminalView(rest, { onNew: addTerminal, onGone: loadTerminals }) : kind === "file" ? (rest ? fileView(rest, { onOpen: onFile, onTag }) : filesView({ onOpen: onFile, onTag })) : crewView({ onOpen: (who) => open(`run:${who}`), onStop, onAct, onGive, onQuestion }));
+    if (!views.has(tab)) views.set(tab, kind === "run" ? runView(rest) : kind === "web" ? webView() : kind === "term" ? terminalView(rest, { onNew: addTerminal, onGone: loadTerminals }) : kind === "file" ? (rest ? fileView(rest, { ...explore, onOpen: onFile }) : filesView({ ...explore, onOpen: onFile })) : crewView({ onOpen: (who) => open(`run:${who}`), onStop, onAct, onGive, onQuestion }));
     return views.get(tab);
   }
   function drop(tab) { views.get(tab)?.end?.(); views.delete(tab); }

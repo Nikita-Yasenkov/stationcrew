@@ -35,6 +35,12 @@ export function docOf(root, path) {
   return Object.assign(docs.get(key), { root, path });   // the project it was opened from before may be gone
 }
 export const unsaved = (root, path) => { const key = fileKey(root, path), doc = docs.get(key); return doc?.state ? doc.dirty : listed.has(key); };
+// The name of a file with unsaved text at this path or below it, or "".
+export function unsavedIn(full) {
+  const top = fileKey(full), keys = [...[...docs.values()].filter((doc) => doc.state && doc.dirty).map((doc) => doc.key), ...[...listed].filter((key) => !docs.get(key)?.state)];
+  const found = keys.find((key) => key === top || key.startsWith(top + "/"));
+  return found ? docs.get(found)?.name || leaf(found) : "";
+}
 // Shows both in a tab or a row of the tree, in words for screen readers.
 export function fileMarks(node, root, path) {
   const doc = docs.get(fileKey(root, path)), dirty = unsaved(root, path), by = doc?.before && (doc.by?.who ? t("file.changedBy", { agent: agentName(doc.by.who) }) : t(doc.by?.agent ? "file.byAgent" : "file.byOther"));

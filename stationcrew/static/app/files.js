@@ -1,10 +1,11 @@
 // The project's files: the folder tree, and one file in the editor, as formatted Markdown or as a picture.
 import { openMenu } from "./menu.js";
-import { t, el, icon, iconButton, setText, setAttr, arrange, api, size, copy, keys, leaf } from "./util.js";
+import { t, el, icon, iconButton, setText, setAttr, arrange, api, size, keys, leaf } from "./util.js";
 import { fileKey, join, placeIn, tabPath } from "./paths.js";
 import { markdown } from "./markdown.js";
 import { toast } from "./toast.js";
 import { ask } from "./dialog.js";
+import { actions, lookItems, pathItems, askMachine, isCut } from "./explore.js";
 import { pdfView } from "./pdf-view.js";
 import { wordView } from "./word-view.js";
 import { sheetView } from "./sheet-view.js";
@@ -27,19 +28,37 @@ export async function searchAll(folders, text) {
   return { files: files.sort((a, b) => b.named - a.named || a.inner.length - b.inner.length), more: got.some((one) => one.value?.more) };
 }
 
-// onTag(path, more) adds a file or folder to the message; more says {dir}, or {lines, text}.
-export function fileTree({ onOpen, onTag }) {
+// onTag(path, more) adds a file or folder to the message; more says {dir}, or {lines, text}. explore.js says what the others do.
+export function fileTree({ onOpen, onTag, onTerminal, onMoved, onGone }) {
   const find = el("input", { class: "in", type: "search", "aria-label": t("file.find"), placeholder: t("file.find"), autocomplete: "off", spellcheck: "false" });
   const list = el("div", { class: "rows", role: "tree", "aria-label": t("top.files") }), none = el("p", { class: "mute pad", role: "status" });
-  const node = el("div", { class: "tree" }, find, list, none), rows = new Map();
+  const more = iconButton("ellipsis", t("explore.more"), () => openMenu(more, act.menu(top()), t("explore.more")), { "aria-haspopup": "menu", "aria-expanded": "false" });
+  const node = el("div", { class: "tree" }, el("div", { class: "row tight" }, find, more), list, none), rows = new Map();
   // bases are the project's folders. With several, each is a row on top. Rows and entries go by their full path.
   let bases = [], known = "", entries = new Map(), hits = null, error = "", readAt = 0, at = "", timer = 0, showing = "";
+
+  const top = () => ({ base: bases[0].path, inner: "", full: bases[0].path, dir: true });   // of a project with one folder, which has no row
+  const act = actions({ onTag, onTerminal, onMoved, onGone, onOpen: (full) => onOpen(tabPath(bases, full)), redraw: () => show(), pick, gone(item) {
+    const row = rows.get((item.dir ? "d:" : "f:") + item.full), next = row?.nextElementSibling || row?.previousElementSibling;
+    if (hits) hits.files = hits.files.filter((file) => file.full !== item.full);
+    for (const [folder, list] of entries) entries.set(folder, list.filter((entry) => join(folder, entry.name) !== item.full));
+    show();
+    if (next?.isConnected) go(next); else find.focus();
+    load();
+  } });
+  // The space below the rows stands for the folder itself.
+  node.addEventListener("contextmenu", (e) => {
+    if (e.defaultPrevented || e.target === find || more.hidden) return;
+    e.preventDefault();
+    openMenu(more, act.menu(top()), t("explore.more"), [e.clientX, e.clientY]);
+  });
 
   const several = () => bases.length > 1;
   const open = (base) => { const key = fileKey(base); if (!unfolded.has(key)) unfolded.set(key, new Set()); return unfolded.get(key); };
   async function load() {
     const asked = known, dirs = bases.flatMap(({ path: base, exists }) => (several() && !(exists && open(base).has("")) ? [] : ["", ...[...open(base)].filter(Boolean)].map((inner) => ({ base, inner, full: join(base, inner) }))));
     readAt = Date.now();
+    askMachine();
     let failed = "";
     const got = await Promise.all(dirs.map(({ base, inner }) => api(`files?${query({ root: base, path: inner })}`).then((data) => data.entries, (problem) => { if (problem instanceof TypeError) return undefined; if (!inner) failed ||= problem.message; return null; })));
     if (asked !== known) return;
@@ -60,10 +79,7 @@ export function fileTree({ onOpen, onTag }) {
       e.preventDefault();
       if (row.gone) return;
       at = full;
-      openMenu(row, [
-        { icon: "plus", label: t("tag.message"), run: () => onTag(full, { dir }) },
-        { icon: "copy", label: t("file.copyPath"), run: async () => toast(t(await copy(full) ? "toast.copied" : "toast.noCopy")) },
-      ], t("crew.more", { agent: leaf(full) }), e.pointerType || e.clientX || e.clientY ? [e.clientX, e.clientY] : undefined);
+      openMenu(row, act.menu({ base, inner, full, dir }), t("crew.more", { agent: leaf(full) }), e.pointerType || e.clientX || e.clientY ? [e.clientX, e.clientY] : undefined);
     };
     const row = el("button", { type: "button", role: "treeitem", oncontextmenu: menu, onclick: (e) => { at = full; if (add.contains(e.target)) onTag(full, { dir }); else if (dir) fold(row, !open(base).has(inner)); else onOpen(tabPath(bases, full)); } }, ...(dir ? [icon("chevron-down"), icon("folder")] : [icon("file-code")]), name, marks, add);
     return Object.assign(row, { base, inner, full, folder: dir, draw(label, depth, lost) {
@@ -71,6 +87,7 @@ export function fileTree({ onOpen, onTag }) {
       setAttr(row, "title", lost ? t("folders.gone", { path: full }) : several() ? full : inner);
       row.classList.toggle("bad", !!lost);
       row.gone = !!lost;
+      row.classList.toggle("cut", isCut(full));
       add.hidden = !!lost;
       if (!dir) fileMarks(marks, base, inner);
       setAttr(row, "aria-level", depth + 1);
@@ -101,7 +118,8 @@ export function fileTree({ onOpen, onTag }) {
     const only = bases.length === 1 && entries.get(bases[0].path);
     setText(none, !bases.length ? t("file.noProject") : hits ? (hits.more ? t("file.more") : hits.files.length ? "" : t("file.none")) : error || (only && !only.length ? t("file.empty") : ""));
     find.hidden = !bases.length;
-    if (showing) { const row = rows.get("d:" + showing); if (row?.isConnected) { showing = ""; at = row.full; row.scrollIntoView({ block: "center" }); row.focus({ preventScroll: true }); } }
+    more.hidden = bases.length !== 1 || !bases[0].exists || !!error;
+    if (showing) { const row = rows.get("d:" + showing) || rows.get("f:" + showing); if (row?.isConnected) { showing = ""; at = row.full; row.scrollIntoView({ block: "center" }); row.focus({ preventScroll: true }); } }
   }
   find.addEventListener("input", () => {
     clearTimeout(timer);
@@ -120,6 +138,7 @@ export function fileTree({ onOpen, onTag }) {
   });
   list.addEventListener("keydown", (e) => {
     const row = e.target.closest("[role=treeitem]");
+    if (row && !row.gone && act.key(e, { base: row.base, inner: row.inner, full: row.full, dir: row.folder })) { e.preventDefault(); return; }
     if (!row || e.ctrlKey || e.metaKey || e.altKey) return;
     const unfoldedNow = row.getAttribute("aria-expanded") === "true";
     if (e.key === "ArrowDown") go(row.nextElementSibling);
@@ -131,6 +150,17 @@ export function fileTree({ onOpen, onTag }) {
     else return;
     e.preventDefault();
   });
+  // Goes to an item, after opening the folders on the way to it. from is where it was before.
+  function pick({ base, inner, full, dir }, from) {
+    const folds = open(base).add("");
+    if (from?.dir) for (const old of [...open(from.base)]) if (old === from.inner || old.startsWith(from.inner + "/")) { open(from.base).delete(old); folds.add(inner + old.slice(from.inner.length)); }
+    inner.split("/").slice(0, -1).forEach((_, i, all) => folds.add(all.slice(0, i + 1).join("/")));
+    rows.delete((dir ? "d:" : "f:") + full);   // only its case may have changed
+    hits = null;
+    find.value = "";
+    showing = full;
+    load();
+  }
   return {
     node,
     focus: () => (list.querySelector("[tabindex='0']") || find).focus(),
@@ -154,8 +184,8 @@ export function fileTree({ onOpen, onTag }) {
 }
 
 // The Files tab before a file is picked.
-export function filesView({ onOpen, onTag }) {
-  const tree = fileTree({ onOpen, onTag });
+export function filesView(does) {
+  const tree = fileTree(does);
   let drawn = false, wanted = "";
   return {
     node: el("div", { class: "fill" }, tree.node),
@@ -168,10 +198,10 @@ export function filesView({ onOpen, onTag }) {
   };
 }
 
-export function fileView(path, { onOpen, onTag }) {
+export function fileView(path, { onOpen, onTag, ...does }) {
   const bars = el("div", { class: "bars" }), body = el("div", { class: "file", tabindex: 0, role: "region", "aria-label": path });
   const code = el("div", { class: "code" }), compared = el("div", { class: "code" });
-  const tree = fileTree({ onOpen: (picked) => { showTree(false); onOpen(picked); }, onTag });
+  const tree = fileTree({ onOpen: (picked) => { showTree(false); onOpen(picked); }, onTag, ...does });
   const treeButton = iconButton("folder-tree", t("file.show"), () => showTree(tree.node.hidden), { "aria-expanded": "false" });
   const editButton = iconButton("pencil", t("file.edit"), () => setSource(!source));
   const tagButton = iconButton("plus", t("tag.message"), () => tag());
@@ -217,6 +247,7 @@ export function fileView(path, { onOpen, onTag }) {
       ...(doc.locked ? [{ key: "locked", icon: "file-code", text: doc.info.cut ? t("file.cut", { size: size(doc.info.size) }) : t("file.locked"), buttons: () => [] }] : []),
     ];
   }
+  const here = () => { const { folder, inner, full } = placeIn(folders, doc.info.full); return folder ? { base: folder.path, inner, full, dir: false } : { base: root, inner: full, full, dir: false }; };
   // The lines that are selected, as they are on the screen.
   const selected = () => doc?.view && !code.hidden ? selectedLines(doc.view.state) : null;
   const tag = () => onTag(join(root, path), selected() || {});
@@ -344,6 +375,7 @@ export function fileView(path, { onOpen, onTag }) {
   async function read() {
     const mine = doc;
     readAt = Date.now();
+    askMachine();
     try { await readDoc(mine); error = ""; } catch (problem) {
       // While the server is away, keep what is there. A file that is gone may come back.
       if (problem instanceof TypeError) return;
@@ -366,7 +398,7 @@ export function fileView(path, { onOpen, onTag }) {
       ...(doc?.state && twoWays ? [{ icon: source ? "file" : "pencil", label: t(!source ? "file.edit" : isTable(path) ? "file.table" : "file.formatted"), run: () => setSource(!source) }] : []),
       ...(doc?.state && (doc.dirty || doc.gone) && !doc.theirs ? [{ icon: "save", label: t("file.save"), run: save }] : []),
       ...(doc?.info?.program && !doc.gone && !error ? [{ icon: "laptop", label: t("file.launch"), run: launch }] : []),
-      ...(doc?.info?.full ? [{ icon: "copy", label: t("file.copyPath"), run: async () => toast(t(await copy(doc.info.full) ? "toast.copied" : "toast.noCopy")) }] : []),
+      ...(doc?.info?.full && !doc.gone && !error ? [...lookItems(here(), { launches: false }), "-", ...pathItems(here())] : []),
     ],
     // Goes to a line, shown as source.
     goTo(next) {

@@ -16,8 +16,8 @@ export function terminalsOf(folders) {
 }
 export const terminalRoot = (id) => all?.find((item) => item.id === id)?.root || "";
 export const terminalName = (id) => { const { number } = all?.find((item) => item.id === id) || {}; return number > 1 ? `${t("top.terminal")} ${number}` : t("top.terminal"); };
-export async function newTerminal(root) {
-  const { id } = await api("terminals", { root: root || "" });
+export async function newTerminal(root, path = "") {
+  const { id } = await api("terminals", { root: root || "", path });
   await loadTerminals();
   return id;
 }

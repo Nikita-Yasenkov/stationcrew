@@ -21,6 +21,7 @@ from . import attachments
 from . import browser
 from . import chats
 from . import edits
+from . import explorer
 from . import files
 from . import launch
 from . import security
@@ -659,6 +660,64 @@ def post_launch(body: LaunchBody) -> dict:
     return {"ok": True}
 
 
+class PlaceBody(BaseModel):
+    root: str
+    path: str = ""  # empty: the project's folder itself
+
+
+class NewFileBody(PlaceBody):
+    name: str
+    folder: bool = False
+
+
+class RenameBody(PlaceBody):
+    name: str
+
+
+class PasteBody(PlaceBody):
+    from_root: str
+    from_path: str = Field(min_length=1)
+    move: bool = False
+
+
+@app.get("/api/files/machine")
+def get_machine() -> dict:
+    return programs.about()
+
+
+@app.post("/api/files/new")
+def post_new_file(body: NewFileBody) -> dict:
+    return explorer.create(body.root, body.path, body.name, body.folder)
+
+
+@app.post("/api/files/rename")
+def post_rename(body: RenameBody) -> dict:
+    return explorer.rename(body.root, body.path, body.name)
+
+
+@app.post("/api/files/paste")
+def post_paste(body: PasteBody) -> dict:
+    return explorer.paste(body.root, body.path, body.from_root, body.from_path, body.move)
+
+
+@app.post("/api/files/delete")
+def post_delete_file(body: PlaceBody) -> dict:
+    explorer.delete(body.root, body.path)
+    return {"ok": True}
+
+
+@app.post("/api/files/reveal")
+def post_reveal(body: PlaceBody) -> dict:
+    explorer.reveal(body.root, body.path)
+    return {"ok": True}
+
+
+@app.post("/api/files/browse")
+def post_browse(body: PlaceBody) -> dict:
+    explorer.browse(body.root, body.path)
+    return {"ok": True}
+
+
 @app.get("/api/catalog")
 def get_catalog() -> dict:
     return {"skills": skills.catalog()}
@@ -963,6 +1022,7 @@ def respawn_agent(name: str) -> dict:
 
 class TerminalBody(BaseModel):
     root: str = ""
+    path: str = ""  # a folder in it to start in
 
 
 @app.get("/api/terminals")
@@ -972,7 +1032,7 @@ async def get_terminals() -> dict:
 
 @app.post("/api/terminals")
 async def post_terminal(body: TerminalBody) -> dict:
-    return {"id": app.state.terminals.create(body.root).id}
+    return {"id": app.state.terminals.create(body.root, body.path).id}
 
 
 @app.post("/api/terminals/{terminal_id}/{action}")
