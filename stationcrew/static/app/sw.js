@@ -21,20 +21,22 @@ async function tell() {
     if (res.ok) news = await res.json();
   } catch { /* not reachable, for example without the VPN */ }
   // Something has to be shown each time and soon, or the browser takes the permission back.
-  const show = (title, body, chat = "") => registration.showNotification(title, { body, tag: chat || "stationcrew", icon: "/static/app/logo/icon-192.png", data: { chat } });
+  const show = (title, body, open = "") => registration.showNotification(title, { body, tag: open || "stationcrew", icon: "/static/app/logo/icon-192.png", data: { open } });
+  // What happened to a worker, such as a shift that was missed, has no chat of its own.
+  const where = (item) => item.chat ? `#/chat/${item.chat}` : item.worker ? `#/worker/${encodeURIComponent(item.worker)}` : "";
   if (news) try { await (news.count ? navigator.setAppBadge?.(news.count) : navigator.clearAppBadge?.()); } catch { /* not every system has them */ }
   if (!news?.items.length) return show("stationcrew", TEXTS[news ? "nothing" : "away"]);
-  // One for each chat: the latest of it.
-  await Promise.all([...new Map(news.items.map((item) => [item.chat, item])).values()].slice(-4).map((item) => show(item.title, item.text, item.chat)));
+  // One for each chat and each worker: the latest of it.
+  await Promise.all([...new Map(news.items.map((item) => [where(item), item])).values()].slice(-4).map((item) => show(item.title, item.text, where(item))));
 }
 addEventListener("push", (e) => e.waitUntil(tell()));
 addEventListener("notificationclick", (e) => {
-  const { chat } = e.notification.data || {};
+  const { open: to } = e.notification.data || {};
   e.notification.close();
   e.waitUntil((async () => {
     const [open] = await clients.matchAll({ type: "window", includeUncontrolled: true });
-    if (!open) { await clients.openWindow(chat ? `/#/chat/${chat}` : "/"); return; }
+    if (!open) { await clients.openWindow(`/${to || ""}`); return; }
     await open.focus();
-    if (chat) open.postMessage({ open: chat });
+    if (to) open.postMessage({ open: to });
   })());
 });

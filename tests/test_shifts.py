@@ -643,6 +643,118 @@ class KeepingTests(ShiftCase):
         save.assert_not_called()
 
 
+class CardTests(ShiftCase):
+    """What the user sees before they switch a worker on."""
+
+    def test_a_task_and_a_flow(self) -> None:
+        agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
+        self.make(on=False)
+        self.make(on=False, name="Post", task="", flow="answer-mail", days=["mon", "tue"], times=["08:00", "12:00", "17:00"])
+        self.make(on=False, name="Once", days=None, date="2027-01-05", times=["08:00", "09:00"])
+        task, flow, once = (shifts.detail(name)["draft"] for name in ("mail", "post", "once"))
+        self.assertEqual((task["runs"], task["waits"], task["flow"], task["place"], task["gone"], task["beside"], task["full"]), (7, [], None, "", False, [], False))
+        self.assertEqual((flow["runs"], flow["waits"], flow["flow"]["name"], flow["flow"]["new"], [part["n"] for part in flow["flow"]["parts"]]), (3 * 2 * 3, ["Digest"], "Answer mail", ["clerk"], [1]))
+        self.assertEqual((once["runs"], once["next"]), (2, ["Tue 5 Jan, 8:00", "Tue 5 Jan, 9:00"]))
+        self.assertIsNone(shifts.detail("mail")["live"])
+
+    def test_which_providers_it_needs(self) -> None:
+        agents.change_flows(flow_book.save, flow_book.check({"name": "Look", "steps": [{"name": "Search", "agent": "researcher", "does": "Look."}]}, {"researcher"}))
+        cfg = agents.load_config()
+        for agent in cfg["agents"]:
+            agent["runtime"] = {"researcher": "codex", "tester": "cursor"}.get(agent["name"], "claude")
+        agents.save_config({**cfg, "permissions": "full"})
+        self.make(on=False)
+        self.make(on=False, name="Look", task="", flow="look")
+        self.assertEqual([shifts.detail(name)["draft"]["providers"] for name in ("mail", "look")], [["claude"], ["claude", "codex"]])
+        self.assertTrue(shifts.detail("mail")["draft"]["full"])
+
+    def test_a_folder_or_a_project_that_is_gone(self) -> None:
+        folder = self.root / "soon gone"
+        folder.mkdir()
+        cfg = agents.load_config()
+        agents.save_config({**cfg, "projects": [{"id": "p1", "name": "Shop", "folders": [{"path": str(folder), "note": ""}]}]})
+        self.make(project=str(folder))
+        self.make(name="Group", group="p1")
+        see = lambda: [(one["place"], one["gone"]) for one in (shifts.detail(name)["live"] for name in ("mail", "group"))]  # noqa: E731
+        self.assertEqual(see(), [("soon gone", False), ("Shop", False)])
+        folder.rmdir()
+        self.assertEqual(see(), [("soon gone", True), ("Shop", True)])
+        folder.mkdir()
+        agents.save_config({**agents.load_config(), "projects": []})
+        self.assertEqual(see(), [("soon gone", False), ("soon gone", True)])
+
+    def test_two_in_one_place(self) -> None:
+        cfg = agents.load_config()
+        agents.save_config({**cfg, "projects": [{"id": "p1", "name": "Shop", "folders": [{"path": str(self.project), "note": ""}]}]})
+        self.make(project=str(self.project))
+        self.make(name="Same", group="p1")
+        self.make(name="Later", project=str(self.project), times=["09:00"])
+        self.make(name="Nowhere")
+        self.make(on=False, name="Off", project=str(self.project))
+        self.assertEqual([shifts.detail(name)["live" if name != "off" else "draft"]["beside"] for name in ("mail", "same", "later", "nowhere", "off")], [["Same"], ["Mail"], [], [], ["Mail", "Same"]])
+
+    def test_the_change_that_waits_is_what_is_offered(self) -> None:
+        agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
+        self.make(task="", flow="answer-mail")
+        agents.change_flows(flow_book.save, flow_book.check({**MAIL, "about": "New"}, {"researcher"}), "answer-mail")
+        self.assertTrue(shifts.detail("mail")["newer"])
+        form = worker_book.check({"name": "Mail", "flow": "answer-mail", "days": ["mon"], "times": ["09:00"]}, self.clock, agents.flows_book(), None, "", None, self.zone)
+        shifts.change(worker_book.save, form, "mail", False, self.clock)
+        one = shifts.detail("mail")
+        self.assertEqual((one["newer"], one["live"]["flow"]["version"], one["draft"]["flow"]["version"]), (False, 1, 2))
+        # The user changes it once more on the page, and it keeps the flow they saw there.
+        saved = shifts.save({"name": "Mail", "flow": "answer-mail", "days": ["mon"], "times": ["10:00"]}, None, "", "mail")
+        self.assertEqual((saved["live"]["flow"]["version"], saved["draft"]), (2, None))
+
+
+class NewsTests(ShiftCase):
+    """What no chat shows."""
+
+    def told(self) -> list[tuple[str, str, bool, bool]]:
+        return [(one["key"].split(":")[0], one["text"], one["needed"], one["new"]) for one in shifts.news()]
+
+    def test_a_shift_that_has_to_wait(self) -> None:
+        self.make()
+        self.go("2026-12-30 08:00")
+        self.assertEqual(self.told(), [])
+        self.go("2026-12-31 08:00", rounds=3)
+        self.assertEqual(self.told(), [("busy", "The shift of Thu 31 Dec, 8:00 didn't start, because the one before isn't over yet.", False, True)])
+        self.assertEqual((shifts.news()[0]["chat"], shifts.news()[0]["title"], shifts.news()[0]["worker"]), (self.chats_of()[0]["id"], "Mail", "mail"))
+        self.clock += 120
+        self.assertEqual([one[3] for one in self.told()], [False])
+        self.clock += 12 * 3600
+        self.assertEqual(self.told(), [])
+
+    def test_missed_shifts(self) -> None:
+        self.make()
+        self.make(name="Other", times=["09:00"])
+        self.go("2026-12-31 07:00")
+        self.assertEqual(self.told(), [("missed", "Missed the shift of Wed 30 Dec, 8:00.", False, True), ("missed", "Missed the shift of Wed 30 Dec, 9:00.", False, True)])
+        self.go("2027-01-05 08:30")
+        self.assertIn(("missed", "Missed 5 shifts, the last one on Mon 4 Jan, 8:00.", False, True), self.told())
+        self.assertEqual(self.past()[-1][1], "works")  # today's was made up
+        shifts.change(worker_book.remove, "mail")
+        self.assertEqual({one["worker"] for one in shifts.news()}, {"other"})
+
+    def test_one_that_was_switched_off(self) -> None:
+        self.make()
+        for number in (1, 2, 3):
+            self.go(f"2027-01-{number:02} 08:00", rounds=2)
+            self.assertEqual(shifts.troubled(), [])
+            self.say("master", "", failed=True)
+        self.go("2027-01-03 08:01")
+        self.assertEqual(self.told()[-1], ("failed", "Switched off, because 3 shifts in a row failed.", True, True))
+        self.assertEqual(shifts.troubled(), [{"id": "mail", "name": "Mail"}])
+        self.restart()  # It still needs the user, but that is no news.
+        self.assertEqual(self.told(), [("failed", "Switched off, because 3 shifts in a row failed.", True, False)])
+        first = shifts.news()[0]["key"]
+        shifts.change(worker_book.turn_off, "mail")
+        self.assertEqual((self.told(), shifts.troubled()), ([], []))
+        self.press("mail")
+        shifts.change(worker_book.turn_off, "mail", "failed")
+        self.assertNotEqual(shifts.news()[0]["key"], first)  # told again
+
+
 class RouteTests(ShiftCase):
     def test_a_worker_made_through_the_route_starts_by_itself(self) -> None:
         """With the real thread. Only the clock is ours."""

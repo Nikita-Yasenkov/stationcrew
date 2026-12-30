@@ -1,6 +1,6 @@
 // The chat list: every chat, grouped by project. Rows are kept and updated in place.
 import { t, el, icon, iconButton, setText, setAttr, arrange, clock, leaf, parts, agentName, plain, load, save, AWAY } from "./util.js";
-import { showStatus, chatStatus, needsYou, questions, questionText, held, silent, silentText, signs, signText, pagesOf, pageText } from "./status.js";
+import { showStatus, chatStatus, needsYou, pastShifts, questions, questionText, held, silent, silentText, signs, signText, pagesOf, pageText } from "./status.js";
 
 const newsText = (n) => n ? t("list.unread", { n }) : "";
 const pathKey = (path) => (/^([a-z]:|\\\\)/i.test(path) ? path.toLowerCase() : path).replaceAll("\\", "/");
@@ -106,9 +106,9 @@ export function chatList(nav, { onNew, manageButtons, onMenu, onFolders, onProje
     const words = find.value.trim().toLowerCase();
     const projectOf = (chat) => projects.find((item) => item.id === chat.group);
     const hit = (chat) => !words || `${chat.title} ${projectOf(chat)?.name || leaf(chat.project)} ${chat.last_text}`.toLowerCase().includes(words);
-    const shown = chats.filter(hit), byProject = new Map();
+    const past = words ? new Set() : pastShifts(chats), shown = chats.filter((chat) => hit(chat) && (!past.has(chat.id) || chat.id === current)), byProject = new Map();
     // A project without chats is listed too, or a new one could not be found again.
-    for (const item of projects) if (!chats.some((chat) => chat.group === item.id && !chat.archived) && item.name.toLowerCase().includes(words)) byProject.set(`project ${item.id}`, { several: item, path: item.folders[0].path, chats: [] });
+    for (const item of projects) if (!chats.some((chat) => chat.group === item.id && !chat.archived && !past.has(chat.id)) && item.name.toLowerCase().includes(words)) byProject.set(`project ${item.id}`, { several: item, path: item.folders[0].path, chats: [] });
     // Away from the computer, those that wait for the user come first.
     const urgent = AWAY ? shown.filter(needsYou) : [];
     if (urgent.length) byProject.set("needs", { path: null, chats: urgent, needs: true });

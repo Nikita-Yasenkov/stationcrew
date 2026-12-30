@@ -4,7 +4,7 @@ import { t, icon, setAttr, agentName, plain } from "./util.js";
 
 const ICONS = {
   run: "loader-circle", ask: "message-circle-question-mark", fail: "triangle-alert",
-  stop: "circle-stop", ok: "circle-check", idle: "moon", sign: "log-in", todo: "circle", redo: "refresh-cw",
+  stop: "circle-stop", ok: "circle-check", idle: "moon", sign: "log-in", todo: "circle", redo: "refresh-cw", skip: "circle",
 };
 export function showStatus(node, kind) {
   if (node.kind === kind) return;
@@ -45,6 +45,12 @@ export const pagesOf = (chat) => (chat.pages || []).filter((who) => chat.working
 export const pageText = (who) => t("say.web", { agent: agentName(who) });
 // A failure stops counting once its chat was opened. A question counts until it is answered.
 export const needsYou = (chat) => !chat.archived && (questions(chat).length > 0 || signs(chat).length > 0 || pagesOf(chat).length > 0 || silent(chat).length > 0 || cutOff(chat) || (chat.unread > 0 && chatStatus(chat) === "fail"));
+// The chat list shows only the latest shift of a scheduled worker, and those that still work or need the user. The others are on the worker's page.
+export function pastShifts(chats) {
+  const latest = new Map();
+  for (const chat of chats) if (chat.worker && !(Number(latest.get(chat.worker)?.id) > Number(chat.id))) latest.set(chat.worker, chat);
+  return new Set(chats.filter((chat) => chat.worker && !chat.archived && latest.get(chat.worker) !== chat && !chat.working && !needsYou(chat)).map((chat) => chat.id));
+}
 export function chatStatus(chat) {
   if (questions(chat).length || pagesOf(chat).length || silent(chat).length) return "ask";
   if (signs(chat).length) return "sign";

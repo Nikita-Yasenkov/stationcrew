@@ -1,14 +1,15 @@
 // The button that counts the chats waiting for the user, and the list it opens. Questions can be answered there.
-import { t, el, icon, setText, setAttr, arrange, keys } from "./util.js";
+import { t, el, icon, setText, setAttr, arrange, keys, api } from "./util.js";
 import { openPanel, closeMenu } from "./menu.js";
 import { questionCard, failureCard, jobCard, silentCard, signCard, pageCard } from "./cards.js";
+import { toast } from "./toast.js";
 import { questions, held, needsYou, silent, signs, pagesOf } from "./status.js";
 
-export function needsButton({ onAnswer, onDone, onAct, onGive, onSwap, onHand, onShow, place }) {
+export function needsButton({ onAnswer, onDone, onAct, onGive, onSwap, onHand, onShow, onWorker, place }) {
   const count = el("span"), quiet = icon("bell"), loud = icon("message-circle-question-mark");
   const button = el("button", { type: "button", class: "att", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: open }, quiet, count);
   const none = el("p", { class: "mute" }, t("say.none"));
-  let panel = null, waiting = [], cards = new Map();
+  let panel = null, waiting = [], workers = [], cards = new Map();
 
   // Closes the list once its last card is dealt with.
   const deal = (chat) => async (who, action) => {
@@ -16,6 +17,17 @@ export function needsButton({ onAnswer, onDone, onAct, onGive, onSwap, onHand, o
     if (panel?.isConnected && !waiting.length) { closeMenu(false); onDone(); }
     return true;
   };
+  // A scheduled worker that was switched off, because its shifts failed.
+  function workerCard({ id, name }) {
+    const key = `worker ${id} ${name}`;
+    if (!cards.has(key)) cards.set(key, el("section", { class: "card fail", "aria-label": t("worker.wasOff", { name }) }, el("h3", {}, icon("triangle-alert"), t("worker.wasOff", { name })), el("p", {}, t("worker.offFailed")),
+      el("div", { class: "row wrap" }, el("button", { type: "button", class: "tb pri", onclick: () => { closeMenu(false); onWorker(id); } }, t("worker.look")), el("button", { type: "button", class: "tb", onclick: async (e) => {
+        const button = e.currentTarget;
+        button.disabled = true;
+        try { await api(`workers/${encodeURIComponent(id)}/off`, {}); closeMenu(false); onDone(); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); button.disabled = false; }
+      } }, t("worker.leaveOff")))));
+    return cards.get(key);
+  }
   // One card for each question and each agent that waits. A failed chat has one card.
   function cardsFor(chat) {
     const kept = (key, make) => { const id = `${chat.id} ${chat.title} ${key}`; if (!cards.has(id)) cards.set(id, make()); return cards.get(id); };
@@ -38,7 +50,7 @@ export function needsButton({ onAnswer, onDone, onAct, onGive, onSwap, onHand, o
     ];
     return found.length ? found : [kept(`fail ${chat.count}`, () => failureCard({ text: chat.last_text, chat }))];
   }
-  const fill = () => arrange(panel, waiting.length ? waiting.flatMap(cardsFor) : [none]);
+  const fill = () => arrange(panel, waiting.length || workers.length ? [...waiting.flatMap(cardsFor), ...workers.map(workerCard)] : [none]);
   function open() {
     cards = new Map();
     panel = el("div", { class: "pop needs", role: "dialog", "aria-label": button.getAttribute("aria-label"), tabindex: -1 });
@@ -47,9 +59,11 @@ export function needsButton({ onAnswer, onDone, onAct, onGive, onSwap, onHand, o
   }
   return {
     button,
-    draw(chats) {
+    // failed: the workers that were switched off, as {id, name}.
+    draw(chats, failed) {
       waiting = chats.filter(needsYou);
-      const n = waiting.length, label = !n ? t("say.none") : n === 1 ? t("top.need.one") : t("top.need.many", { n });
+      workers = failed;
+      const n = waiting.length + workers.length, label = workers.length ? n === 1 ? t("worker.wasOff", workers[0]) : t("worker.need", { n }) : !n ? t("say.none") : n === 1 ? t("top.need.one") : t("top.need.many", { n });
       if (button.classList.toggle("ask", !!n) !== (button.firstChild === loud)) button.firstChild.replaceWith(n ? loud : quiet);
       setText(count, n ? String(n) : "");
       setAttr(button, "aria-label", label);

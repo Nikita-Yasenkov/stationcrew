@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import IO, Any
 
-from . import agents, chats, flow_book, team, worker_book
+from . import agents, chats, flow_book, flows, team, worker_book
 from .views import write_json
 
 log = logging.getLogger(__name__)
@@ -28,6 +28,9 @@ LOOK_SECONDS = 20
 KEPT = 200  # shifts of each worker. worker_book.due needs those of the last days.
 BAD = 3  # failed shifts in a row, until the worker is switched off
 ARCHIVE = timedelta(days=30)
+TOLD = 12 * 3600  # how long a skipped shift is news
+JUST_NOW = 60
+LATE = 180  # without a look, until the page says so
 DAY = 86400
 GOING = {"works", "waits"}
 ENDED = {"finished": "done", "stopped": "stopped", "interrupted": "cut"}  # why a request ended, see agents.stop_loop
@@ -119,6 +122,7 @@ class Rota:
     def __init__(self) -> None:
         self.now, self.zone = time.time, None  # tests have a clock of their own
         self.looked = 0.0  # when it last looked, for the user to see that it does
+        self.events: list[dict[str, Any]] = []  # what no chat shows, see news()
         self.lock: IO[bytes] | None = None
         self.ended, self.wake = False, threading.Event()
         self.thread: threading.Thread | None = None
@@ -187,16 +191,28 @@ class Rota:
             one["settled"] = now
         if _failing(one, since) >= BAD:
             change(worker_book.turn_off, worker["id"], "failed")
+            self._tell(worker["id"], "failed", now)
             return
+        missed = []
         for slot in worker_book.due(worker["live"], since, one["settled"], now, {shift["slot"] for shift in one["shifts"]}, self.zone):
             why = slot.skip or ("busy" if any(not shift["over"] for shift in one["shifts"]) else "")
             if why:
                 self._note(one, slot.name, slot.at, "skipped", why=why)
+                if why == "day":
+                    missed.append(slot.name)
+                elif why == "busy":
+                    self._tell(worker["id"], "busy", now, slot.name, chat=next(shift["chat"] for shift in one["shifts"] if not shift["over"]))
             else:
                 self._start(worker["id"], worker["live"], one, slot.name, slot.at)
             one["settled"] = max(one["settled"], slot.at)
+        if missed:
+            self._tell(worker["id"], "missed", now, missed[-1], n=len(missed))
         if not worker_book.coming(worker["live"], now, zone=self.zone):
             change(worker_book.turn_off, worker["id"], "over")
+
+    def _tell(self, worker_id: str, what: str, now: float, slot: str = "", **more: Any) -> None:
+        # Another thread reads it, so it gets a new list.
+        self.events = [*(event for event in self.events if now - event["at"] < TOLD), {"worker": worker_id, "what": what, "slot": slot, "at": now, "chat": "", "n": 1, **more}]
 
     def _note(self, one: dict[str, Any], slot: str, at: float, state: str, **more: Any) -> dict[str, Any]:
         shift = {"slot": slot, "at": at, "state": state, "over": state not in GOING, "why": "", "chat": "", **more}
@@ -297,14 +313,46 @@ def _text(name: str, one: dict[str, Any], slot: str, by_hand: bool) -> str:
 # --- for the page -------------------------------------------------------------------
 
 
+def _shown(shift: dict[str, Any]) -> dict[str, Any]:
+    return {**shift, "text": worker_book.slot_text(shift["slot"][:16])}
+
+
+def _place(form: dict[str, Any]) -> tuple[str, str]:
+    """The name and the folder of its project. A project that the user deleted has no folder."""
+    if not form["group"]:
+        return (Path(form["project"]).name or form["project"], form["project"]) if form["project"] else ("", "")
+    found = agents.find_project(agents.load_config(), form["group"])
+    return (found["name"], found["folders"][0]["path"]) if found else (Path(form["project"]).name, "")
+
+
+def _card(form: dict[str, Any], now: float, zone: Any, others: list[dict[str, Any]]) -> dict[str, Any]:
+    """A worker as the page shows it, with what the user should know before they switch it on. others: the workers that are on."""
+    live, flow, (place, folder) = {agent["name"]: agent for agent in agents.presets()}, form["flow"], _place(form)
+    same = os.path.normcase(folder)
+    seen = {**flows.offered([flow], set(live), set(agents.team_agents()) - set(live))[0], "version": flow["version"]} if flow else None
+    crew = [agent for agent in live.values() if agents.is_orchestrator(agent) or (flow and agent["name"] in flows.agents_of(flow))]
+    return {
+        **form, "flow": seen, "place": place, "schedule": worker_book.schedule_text(form),
+        "next": [worker_book.slot_text(slot.name) for slot in worker_book.coming(form, now, zone=zone)],
+        # At least, as a flow says it. In a week, or altogether if it works on one date only.
+        "runs": max(1, seen["runs"] if seen else 1) * len(form["times"]) * (len(form["days"]) or 1),
+        "waits": [step["name"] for step in flows.flat(flow) if step.get("wait")] if flow else [],
+        "gone": bool(form["project"]) and not (folder and Path(folder).is_dir()),
+        "full": agents.full_access(), "providers": sorted({agent["runtime"] for agent in crew} | ({agents.default_provider()} if seen and seen["new"] else set())),
+        "beside": [other["name"] for other in others if same and os.path.normcase(_place(other)[1]) == same and worker_book.together(form, other)],
+    }
+
+
 def _summary(worker: dict[str, Any], one: dict[str, Any], now: float, zone: Any) -> dict[str, Any]:
     form = worker["live"] or worker["draft"]
     coming = worker_book.coming(form, now, zone=zone)
     return {
         **{key: worker[key] for key in ("id", "on", "off")}, "changed": bool(worker["live"] and worker["draft"]),
-        "name": form["name"], "flow": form["flow"] and form["flow"]["name"], "project": form["project"], "group": form["group"],
-        "schedule": worker_book.schedule_text(form), "next": [worker_book.slot_text(slot.name) for slot in coming],
-        "last": one["shifts"][-1] if one["shifts"] else None, "waits": any(shift["state"] == "waits" for shift in one["shifts"]),
+        "fresh": not worker["live"],  # it was never on
+        "name": form["name"], "flow": form["flow"] and form["flow"]["name"], "flow_id": form["flow"] and form["flow"]["id"],
+        "project": form["project"], "group": form["group"], "place": _place(form)[0],
+        "schedule": worker_book.schedule_text(form), "next": [worker_book.slot_text(slot.name) for slot in coming], "due": coming[0].at if coming else None,
+        "last": _shown(one["shifts"][-1]) if one["shifts"] else None, "waits": any(shift["state"] == "waits" for shift in one["shifts"]),
     }
 
 
@@ -316,7 +364,7 @@ def overview() -> dict[str, Any]:
     return {
         "workers": [_summary(worker, state.get(worker["id"]) or {"shifts": []}, now, rota.zone) for worker in worker_book.all_workers(kept)],
         "removed": worker_book.removed(kept),
-        "rota": {"here": bool(rota.lock), "looked": rota.looked},
+        "rota": {"here": bool(rota.lock), "looked": rota.looked, "late": bool(rota.lock and rota.looked) and now - rota.looked > LATE},
     }
 
 
@@ -327,12 +375,39 @@ def detail(worker_id: str) -> dict[str, Any]:
     worker = worker_book.find(kept, worker_id)
     if not worker:
         raise worker_book.WorkerError("This worker no longer exists.")
-    one, flow = state.get(worker_id) or {"shifts": []}, ((worker["live"] or worker["draft"])["flow"] or {})
+    one, flow, now = state.get(worker_id) or {"shifts": []}, ((worker["draft"] or worker["live"])["flow"] or {}), rota.now()
     newest = flow_book.find(agents.flows_book(), flow["id"]) if flow else None
+    others = [other["live"] for other in worker_book.all_workers(kept) if other["on"] and other["id"] != worker_id]
     return {
-        **_summary(worker, one, rota.now(), rota.zone), "live": worker["live"], "draft": worker["draft"], "shifts": one["shifts"][::-1],
+        **_summary(worker, one, now, rota.zone), **{key: worker[key] and _card(worker[key], now, rota.zone, others) for key in ("live", "draft")},
+        "shifts": [_shown(shift) for shift in reversed(one["shifts"])],
         "newer": bool(newest and newest["version"] != flow["version"]),  # its flow was changed since
     }
+
+
+def troubled() -> list[dict[str, str]]:
+    """The workers that were switched off because they failed. They need the user until they are switched on or off again."""
+    return [{"id": worker["id"], "name": (worker["live"] or worker["draft"])["name"]} for worker in worker_book.all_workers(book()) if worker["off"] == "failed"]
+
+
+def news() -> list[dict[str, Any]]:
+    """What happened to workers that no chat shows, for the user's other devices. See notices.py. new: just now."""
+    now, out, events = rota.now(), [], rota.events
+    known = {worker["id"]: worker for worker in worker_book.all_workers(book())}
+    for worker_id, worker in known.items():
+        if worker["off"] == "failed":
+            at = max((event["at"] for event in events if (event["worker"], event["what"]) == (worker_id, "failed")), default=0)
+            out.append({"worker": worker_id, "key": f"failed:{worker['since']}", "text": f"Switched off, because {BAD} shifts in a row failed.", "needed": True, "chat": "", "new": now - at < JUST_NOW})
+    for event in events:
+        if event["what"] == "failed" or event["worker"] not in known or now - event["at"] >= TOLD:
+            continue
+        when = worker_book.slot_text(event["slot"])
+        text = (
+            f"The shift of {when} didn't start, because the one before isn't over yet." if event["what"] == "busy"
+            else f"Missed the shift of {when}." if event["n"] == 1 else f"Missed {event['n']} shifts, the last one on {when}."
+        )
+        out.append({"worker": event["worker"], "key": f"{event['what']}:{event['slot']}", "text": text, "needed": False, "chat": event["chat"], "new": now - event["at"] < JUST_NOW})
+    return [{**item, "title": (known[item["worker"]]["live"] or known[item["worker"]]["draft"])["name"]} for item in out]
 
 
 def save(data: Any, project: str | None, group: str, worker_id: str = "", fresh: bool = False) -> dict[str, Any]:
@@ -341,7 +416,7 @@ def save(data: Any, project: str | None, group: str, worker_id: str = "", fresh:
         project = agents.main_folder(group)
     folder, now = str(agents.check_folder(project)) if project else None, rota.now()
     old = worker_book.find(book(), worker_id) if worker_id else None
-    kept = None if fresh or not old else (old["live"] or old["draft"])["flow"]
+    kept = None if fresh or not old else (old["draft"] or old["live"])["flow"]  # as on the page, where a change that waits comes first
     form = worker_book.check(data, now, agents.flows_book(), folder, group, kept, rota.zone)
     return detail(change(worker_book.save, form, worker_id, by_user=True, now=now)["id"])
 

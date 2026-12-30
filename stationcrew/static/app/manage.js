@@ -1,9 +1,10 @@
 // Team, Connections and Settings. They cover the work side; closing them shows the panes as they were.
-import { t, el, icon, iconButton, setText, setAttr, arrange } from "./util.js";
+import { t, el, icon, iconButton, setText, setAttr, arrange, AWAY } from "./util.js";
 import { ask } from "./dialog.js";
 import { agentsPage } from "./agents-page.js";
 import { skillsPage } from "./skills-page.js";
 import { flowsPage } from "./flows-page.js";
+import { workersPage } from "./workers-page.js";
 import { commandsPage } from "./commands-page.js";
 import { memoryPage } from "./memory-page.js";
 import { providersPage } from "./providers-page.js";
@@ -12,9 +13,10 @@ import { variablesPage } from "./variables-page.js";
 import { devicesPage } from "./devices-page.js";
 import { lookPage, workPage, voicePage, keysPage } from "./settings-page.js";
 
-// Integrations and alerts join when they work.
-export const PAGES = {
-  team: { icon: "users", label: "top.team", tabs: { agents: ["bot", "team.agents", agentsPage], flows: ["split", "flow.tab", flowsPage], skills: ["sparkles", "team.skills", skillsPage], commands: ["square-slash", "chat.commands", commandsPage], memory: ["brain", "team.memory", memoryPage] } },
+const WORKERS = ["calendar-clock", "worker.tab", workersPage];
+// Integrations and alerts join when they work. On another device there are only the workers, see outside.py.
+export const PAGES = AWAY ? { team: { icon: "calendar-clock", label: "worker.tab", tabs: { workers: WORKERS } } } : {
+  team: { icon: "users", label: "top.team", tabs: { agents: ["bot", "team.agents", agentsPage], flows: ["split", "flow.tab", flowsPage], workers: WORKERS, skills: ["sparkles", "team.skills", skillsPage], commands: ["square-slash", "chat.commands", commandsPage], memory: ["brain", "team.memory", memoryPage] } },
   conn: { icon: "plug", label: "top.connections", tabs: { prov: ["cpu", "prov.tab", providersPage], mcp: ["server", "mcp.tab", mcpPage], vars: ["key-round", "var.tab", variablesPage] } },
   set: { icon: "settings", label: "top.settings", tabs: { look: ["sun-moon", "set.look", lookPage], work: ["bot", "set.work", workPage], voice: ["mic", "set.voice", voicePage], devices: ["smartphone", "dev.tab", devicesPage], keys: ["keyboard", "set.keys", keysPage] } },
 };
@@ -40,13 +42,15 @@ export function manageArea({ onChange, tools }) {
     if (now === page) draw();
     if (again || now !== page) { again = false; await read(); }
   }
-  async function open(nextArea, nextTab = Object.keys(PAGES[nextArea].tabs)[0]) {
-    if (nextArea === area && nextTab === tab) { if (!page.title()) return true; }
+  // item: what the page should show, such as the id of a worker.
+  async function open(nextArea, nextTab = Object.keys(PAGES[nextArea].tabs)[0], item = "") {
+    if (nextArea === area && nextTab === tab && !page.title()) { if (item) page.show(item); return true; }
     if (!await leave()) return false;
     if (area !== nextArea) tabs.replaceChildren(...Object.entries(PAGES[nextArea].tabs).map(([key, [name, label]]) => el("button", { type: "button", role: "tab", id: `manage-${key}`, onclick: async () => { if (await open(nextArea, key)) focus(); } }, icon(name), t(label))));
     [area, tab] = [nextArea, nextTab];
     page = PAGES[area].tabs[tab][2]({ ...tools, changed: draw, leave, reload: read });
     body.replaceChildren(page.node);
+    if (item) page.show(item);
     onChange();
     draw();
     read();
@@ -71,7 +75,7 @@ export function manageArea({ onChange, tools }) {
     mark.hidden = !!detail;
     if (mark.area !== area) { mark.area = area; mark.replaceChildren(icon(PAGES[area].icon)); }
     arrange(actions, page.actions());
-    tabs.hidden = !!detail;
+    tabs.hidden = !!detail || tabs.children.length < 2;
     setAttr(tabs, "aria-label", name);
     for (const button of tabs.children) {
       const on = button.id === `manage-${tab}`;
@@ -81,7 +85,7 @@ export function manageArea({ onChange, tools }) {
     if (detail) { body.removeAttribute("aria-labelledby"); setAttr(body, "aria-label", detail); } else { body.removeAttribute("aria-label"); setAttr(body, "aria-labelledby", `manage-${tab}`); }
     if (closed && document.activeElement === document.body) focus();
   }
-  function focus() { if (!area) return; if (page.title()) title.focus(); else { const on = tabs.querySelector("[aria-selected=true]"); on.focus(); on.scrollIntoView({ block: "nearest", inline: "nearest" }); } }
+  function focus() { if (!area) return; if (tabs.hidden) title.focus(); else { const on = tabs.querySelector("[aria-selected=true]"); on.focus(); on.scrollIntoView({ block: "nearest", inline: "nearest" }); } }
   tabs.addEventListener("keydown", async (e) => {
     const all = Object.keys(PAGES[area].tabs), at = all.indexOf(tab), next = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: all.length - 1 }[e.key];
     if (next === undefined) return;

@@ -339,7 +339,7 @@ def get_chats() -> dict:
     project = agents.current_project()
     shared = getattr(app.state, "browser", None)
     browsing = sorted({space.chat for space in list(shared.spaces.values()) if space.pages}) if shared else []
-    return {"version": VERSION, "outside": outside.door.open, "chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
+    return {"version": VERSION, "outside": outside.door.open, "chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "workers": shifts.troubled(), "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
 
 
 @app.get("/api/settings")

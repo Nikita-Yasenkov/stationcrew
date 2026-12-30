@@ -102,6 +102,16 @@ def due(worker: dict[str, Any], since: float, settled: float, now: float, known:
     return [slot._replace(skip="day" if not slot.name.startswith(today) else "later" if n < len(found) else "") for n, slot in enumerate(found, 1)]
 
 
+def together(one: dict[str, Any], other: dict[str, Any]) -> bool:
+    """Whether these two ever start at the same minute."""
+    if not set(one["times"]) & set(other["times"]):
+        return False
+    if one["date"] and other["date"]:
+        return one["date"] == other["date"]
+    first, second = (set(worker["days"]) or {DAYS[date.fromisoformat(worker["date"]).weekday()]} for worker in (one, other))
+    return bool(first & second)
+
+
 # --- in words -----------------------------------------------------------------------
 
 

@@ -4,6 +4,7 @@ import { action, line, lister, group, nothing } from "./form.js";
 import { flowsNow, removedFlows, loadFlows, changeFlow, onFlows } from "./flow-book.js";
 import { flowPicture } from "./flow-steps.js";
 import { needsText, joinsText, sentence } from "./flow-plan.js";
+import { loadWorkers } from "./worker-book.js";
 import { ask } from "./dialog.js";
 import { toast } from "./toast.js";
 
@@ -19,7 +20,11 @@ export function flowsPage({ changed, toFlow }) {
   async function rename(one) { const name = await ask({ title: t("flow.rename"), label: t("agent.name"), value: one.name, yes: t("file.save"), max: 60 }); if (name && name !== one.name) act(() => changeFlow(one.id, "rename", { name })); }
   const copy = (one) => act(async () => { const made = await changeFlow(one.id, "copy"); toast(t("flow.copied", { name: made.name })); });
   const undo = (one) => act(async () => { await changeFlow(one.id, "undo", { version: one.version }); toast(t("flow.undone")); });
-  const remove = (one) => act(async () => { await changeFlow(one.id, "remove"); if (open === one.id) close(); toast(t("toast.deleted", { name: one.name }), () => restore(one)); });
+  const remove = (one) => act(async () => {
+    const used = (await loadWorkers()).workers.filter((worker) => worker.on && worker.flow_id === one.id).map((worker) => worker.name);
+    if (used.length && await ask({ title: t("var.deleteTitle", { name: one.name }), body: t(used.length === 1 ? "worker.usesOne" : "worker.usesMany", { names: used.join(", ") }), yes: t("flow.delete"), bad: true }) === null) return;
+    await changeFlow(one.id, "remove"); if (open === one.id) close(); toast(t("toast.deleted", { name: one.name }), () => restore(one));
+  });
   const restore = (one) => act(() => changeFlow(one.id, "restore"));
   const menu = (one) => [
     { icon: "arrow-right", label: t("flow.go"), run: () => start(one) }, { icon: "pencil", label: t("flow.edit"), run: () => change(one) }, "-",

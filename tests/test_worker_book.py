@@ -223,6 +223,15 @@ class CalendarTests(unittest.TestCase):
                     if worker_book.DAYS[day.weekday()] in worker["days"]:
                         self.assertLessEqual({f"{day} {time}" for time in worker["times"]}, set(seen))
 
+    def test_two_at_the_same_minute(self) -> None:
+        make = lambda days="", day="", *times: {"days": days.split(), "date": day, "times": list(times)}  # noqa: E731
+        for one, other, expected in (
+            (make("mon tue", "", "08:00", "17:00"), make("tue wed", "", "17:00"), True), (make("mon tue", "", "08:00"), make("tue wed", "", "08:01"), False), (make("mon", "", "08:00"), make("tue", "", "08:00"), False),
+            (make("wed", "", "08:00"), make("", "2026-12-30", "08:00"), True), (make("thu", "", "08:00"), make("", "2026-12-30", "08:00"), False),
+            (make("", "2026-12-30", "08:00"), make("", "2026-12-30", "08:00"), True), (make("", "2026-12-23", "08:00"), make("", "2026-12-30", "08:00"), False),
+        ):
+            self.assertEqual((worker_book.together(one, other), worker_book.together(other, one)), (expected, expected), (one, other))
+
     def test_the_computers_own_zone(self) -> None:
         """Without a zone the computer's counts, also after it was changed. In a process of its own, because the zone belongs to all of it."""
         code = """

@@ -535,7 +535,7 @@ class NoticeTests(unittest.TestCase):
 
         news = notices.Notices()
         with mock.patch.object(agents, "list_chats", side_effect=lambda: chats_), mock.patch.object(outside, "wanted", side_effect=lambda: devices), mock.patch.object(outside, "contact", return_value="https://x.example"), \
-                mock.patch.object(outside, "want", side_effect=lambda id, _: devices.pop(id)), mock.patch.object(push, "send", side_effect=send), mock.patch.object(notices.time, "monotonic", side_effect=lambda: clock[0]):
+                mock.patch.object(shifts, "news", return_value=[]), mock.patch.object(outside, "want", side_effect=lambda id, _: devices.pop(id)), mock.patch.object(push, "send", side_effect=send), mock.patch.object(notices.time, "monotonic", side_effect=lambda: clock[0]):
 
             def after(seconds: float) -> int:
                 clock[0] += seconds
@@ -580,6 +580,30 @@ class NoticeTests(unittest.TestCase):
             after(3)
             after(9)
             self.assertEqual((devices, after(60)), ({}, 5))
+
+
+    def test_what_happened_to_a_worker(self) -> None:
+        said = lambda key, **more: {"worker": "mail", "key": key, "title": "Mail", "text": key, "needed": False, "chat": "", "new": True, **more}  # noqa: E731
+        told, found, clock = [], [said("failed:1", needed=True, new=False), said("missed:x")], [1000.0]
+        news = notices.Notices()
+        with mock.patch.object(agents, "list_chats", return_value=[row(id="mail", last_kind="ask")]), mock.patch.object(outside, "wanted", return_value={"phone": SERVICE}), mock.patch.object(outside, "contact", return_value="https://x.example"), \
+                mock.patch.object(shifts, "news", side_effect=lambda: found), mock.patch.object(push, "send", side_effect=lambda *_: told.append(1)), mock.patch.object(notices.time, "monotonic", side_effect=lambda: clock[0]):
+
+            def after(seconds: float) -> int:
+                clock[0] += seconds
+                news.round()
+                return len(told)
+
+            # A shift that was missed while the computer was off is noted in the moment stationcrew starts, and told. What is older isn't.
+            self.assertEqual((after(0), after(3), after(9)), (0, 0, 1))
+            got = news.news("phone")
+            self.assertEqual([(item["worker"], item["chat"], item["text"]) for item in got["items"]], [("mail", "", "missed:x")])
+            self.assertEqual(got["count"], 2)  # the chat's question, and the worker that was switched off. They only have the same id.
+            found.append(said("busy:y", chat="7"))
+            after(3)
+            found[1]["new"] = False
+            self.assertEqual((after(9), after(60)), (2, 2))
+            self.assertEqual([item["chat"] for item in news.news("phone")["items"]], ["7"])
 
 
 TOKEN = "11111111-duck-token-2222"
@@ -1226,6 +1250,9 @@ class DevicePageTests(PageTests):
             with mock.patch.object(notices.notices, "news", return_value=news):
                 shown = await self.signal(phone, address, workers)
             self.assertIn([title, body], shown)
+        items = [{"chat": "", "worker": "mail", "title": "Mail", "text": "Missed.", "needed": False}, {"chat": "", "worker": "post", "title": "Post", "text": "Missed, too.", "needed": False}, {"chat": "2", "worker": "post", "title": "Post", "text": "Waits.", "needed": False}]
+        with mock.patch.object(notices.notices, "news", return_value={"items": items, "count": 0}):
+            self.assertEqual(sorted(await self.signal(phone, address, workers)), [["Mail", "Missed."], ["Post", "Missed, too."], ["Post", "Waits."]])
         with mock.patch.object(notices.notices, "news", side_effect=HTTPException(503)):
             self.assertIn("turn on WireGuard", json.dumps(await self.signal(phone, address, workers)))
         await on_phone("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Turn off').click()")
