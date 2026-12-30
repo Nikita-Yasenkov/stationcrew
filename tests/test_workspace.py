@@ -755,6 +755,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         pick = "(() => { const s = document.querySelector('#model-%s'); s.value = '%s'; s.dispatchEvent(new Event('change')); })()"
         await self.until("document.querySelector('.chip').innerText.includes('Claude Code Opus')")
         await self.js("document.querySelector('.chip').click()")
+        await self.until("document.querySelector('#model-agent')")
         self.assertEqual(await self.js("[...document.querySelectorAll('#model-agent option')].slice(0, 2).map(e => e.innerText)"), ["Master", "Researcher"])
         await self.js(pick % ("agent", "tester"))
         self.assertIn("For Tester in this chat only", await self.js("document.querySelector('.form').innerText"))
@@ -775,6 +776,19 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js(pick % ("model", "haiku"))
         await self.until("[...document.querySelectorAll('#model-agent option')].some(e => e.innerText === 'Researcher: Claude Code Haiku')")
         self.assertEqual(chats.get_chat("6")["models"]["researcher"]["model"], "haiku")
+
+    async def test_agents_that_arrive_after_the_model_menu_opened(self) -> None:
+        late = "{ const real = fetch; window.fetch = async (url, more) => { if (String(url) === '/api/presets') await new Promise((go) => { window.arrive = go; }); return real(url, more); }; }"
+        await self.browser.cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": late}, self.tab.session)
+        await self.browser.navigate(self.tab, f"{self.address}?again")
+        await self.until("document.querySelector('.chip')?.innerText.includes('Claude Code Opus')")
+        await self.js("document.querySelector('.chip').click()")
+        self.assertFalse(await self.js("!!document.querySelector('#model-agent')"))
+        await self.js("document.querySelector('#model-model').focus()")
+        await self.browser.cdp.send("Runtime.evaluate", {"expression": "window.arrive()"}, self.tab.session)
+        await self.until("document.querySelectorAll('#model-agent option').length > 1")
+        self.assertEqual(await self.js("document.activeElement.id"), "model-model")
+        self.assertTrue(await self.js("(() => { const a = document.querySelector('.form').getBoundingClientRect(), b = document.querySelector('.chip').getBoundingClientRect(); return a.bottom <= b.top || a.top >= b.bottom; })()"), "it doesn't cover its button")
 
     async def test_a_model_saved_while_the_chats_are_read_again(self) -> None:
         await self.open("1")
