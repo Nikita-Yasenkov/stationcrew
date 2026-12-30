@@ -37,6 +37,7 @@ from stationcrew import paths  # noqa: E402
 from stationcrew import providers  # noqa: E402
 from stationcrew import security  # noqa: E402
 from stationcrew import server  # noqa: E402
+from stationcrew import skills  # noqa: E402
 from stationcrew import tags  # noqa: E402
 from stationcrew import team as crew  # noqa: E402
 from stationcrew import terminals  # noqa: E402
@@ -173,12 +174,13 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agents, "chat_status", side_effect=lambda item, loops: {**item, "working": self.working.get(item["id"]), "jobs": self.jobs.get(item["id"], [])}),
             # Skills, servers and agent files are read from the user's folder, and servers are saved there.
             mock.patch.object(Path, "home", return_value=Path(tmp.name).resolve() / "user"),
+            mock.patch.object(skills, "BUNDLED", Path(tmp.name).resolve() / "bundled"),
             mock.patch.object(mcps, "_cli", side_effect=self.cli),
             mock.patch.object(mcps, "sign_in", side_effect=self.signed.append),
             mock.patch.object(providers, "check", side_effect=self.provider),
             mock.patch.object(providers, "sign_in", side_effect=self.sign_in),
             mock.patch.object(agents, "list_models", side_effect=self.models),
-            mock.patch.object(agents, "list_skills", return_value=[{"name": name, "description": f"About {name}"} for name in ("review", "release", "test")]),
+            mock.patch.object(agents, "list_skills", side_effect=self.skills),
             mock.patch.object(agents, "sync_skills"),
             mock.patch.object(agents, "default_folder", side_effect=lambda: self.default),
             mock.patch.object(agents, "list_folders", side_effect=lambda: {"folders": folders, "nearby": [], "default": None, "projects": agents.list_projects()}),
@@ -257,6 +259,12 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             "models": [{"id": name, "label": name.capitalize(), "efforts": ["low", "high"] if name != "haiku" else []} for name in names],
             "default": names[0] if names else "", "efforts": ["low", "high"] if names else [], "available": self.available and runtime != "cursor",
         }
+
+    def skills(self, runtime: str | None = None, project: str | None = None) -> list[dict[str, str]]:
+        """Those that every chat has, and the ones that are really in the project's folder."""
+        here = Path(project, ".claude", "skills") if project else None
+        names = ["review", "release", "test", *(sorted(path.name for path in here.iterdir()) if here and here.is_dir() else [])]
+        return [{"name": name, "description": f"About {name}"} for name in names]
 
     def cli(self, runtime: str, args: list[str], *_: Any, **__: Any) -> str:
         return "docs: https://docs.dev - ! Needs authentication\n" if args == ["list"] else ""
@@ -375,7 +383,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelector('.pick').click()")
         await self.until("document.querySelector('[role=menu]')")
         self.assertEqual(await self.js("[...document.querySelectorAll('[role=menu] button')].map(e => e.innerText.trim())"), ["New project", "Add a folder to shop", "shop", "docs", "Open another folder", "Pin shop"])
-        self.assertEqual(await self.js("document.activeElement.innerText.trim()"), "shop")
+        self.assertEqual(await self.js("document.activeElement.textContent.trim()"), "shop")
         await self.browser.press(self.tab, "ArrowDown")
         self.assertEqual(await self.js("document.activeElement.innerText.trim()"), "docs")
         await self.browser.press(self.tab, "Escape")
@@ -2815,6 +2823,71 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.item("far")
         await self.until("document.querySelector('.manage .doc')?.textContent.includes('Read-only')")
         self.assertFalse(await self.js("[...document.querySelectorAll('.manage button')].some(e => e.offsetParent && e.innerText.trim() === 'Edit')"))
+
+    async def test_moving_and_copying_skills(self) -> None:
+        mine, shop, docs = self.home / "user/.claude/skills", self.home / "shop", self.home / "docs"
+        for name in ("tidy", "synced/far"):
+            (mine / name).mkdir(parents=True)
+            (mine / name / "SKILL.md").write_text(f"---\nname: {Path(name).name}\ndescription: Helps.\n---\n# Hello\n", encoding="utf-8")
+        for path in (shop, docs):
+            path.mkdir()
+        self.folders[:] = [{"path": str(path), "pinned": False, "exists": True} for path in (shop, docs)]
+        offered = "[...document.querySelectorAll('.slash [role=option] b')].map(e => e.textContent).join()"
+        places, title = "[...document.querySelectorAll('dialog .rows button')].map(e => [e.textContent.trim(), e.disabled])", "document.querySelector('.manage h1').innerText"
+        groups = "[...document.querySelectorAll('.manage .part')].map(e => e.innerText.replace(/\\s+/g, ' ').trim())"
+        self.chats = [chat(1, "CSV export", str(shop)), chat(3, "Docs", str(docs))]
+        await self.open("1")
+        await self.manage("Team", "Skills")
+        await self.until(f"{self.LINES}.join() === 'tidy,far'")
+        # From the list.
+        await self.press("More for tidy")
+        await self.menu("Move to…")
+        await self.until("document.querySelector('dialog .rows')")
+        self.assertEqual(await self.js(places), [["All projects on this computer (already there)", True], ["shop", False], ["docs", False]])
+        self.assertIn("Claude Code", await self.js("document.querySelector('dialog').innerText"))
+        self.assertEqual(await self.js("document.activeElement.textContent.trim()"), "shop")
+        await self.press("shop", "dialog")
+        await self.until(f"{groups}.some(e => e.startsWith('Project: shop'))")
+        await self.until("document.querySelector('.toast')?.innerText.includes('Moved tidy to shop')")
+        self.assertEqual([(path / ".claude/skills/tidy/SKILL.md").is_file() for path in (shop, self.home / "user")], [True, False])
+        self.assertEqual(await self.js("document.activeElement.querySelector('b')?.innerText"), "tidy")
+        # Chats in that project offer it at / right away, and others don't.
+        for number, names in (("1", "/tidy"), ("3", "")):
+            await self.open(number)
+            await self.js("document.querySelector('.comp textarea').focus()")
+            await self.type("/t")
+            await self.until(f"{offered} === {json.dumps(','.join(filter(None, ['/test', names])))}")
+            await self.js("(() => { const e = document.querySelector('.comp textarea'); e.value = ''; e.dispatchEvent(new Event('input', { bubbles: true })); })()")
+        await self.manage("Team", "Skills")
+        # From the skill's own page, which goes on showing it. Undo works there as well.
+        await self.item("tidy")
+        await self.until(f"{title} === 'tidy'")
+        await self.press("Move or copy")
+        await self.menu("Move to…")
+        await self.press("docs", "dialog")
+        await self.until("document.querySelector('.manage .doc').innerText.includes('Project: docs')")
+        self.assertFalse((shop / ".claude/skills/tidy").exists())
+        await self.js("[...document.querySelectorAll('.toast button')].filter(e => e.innerText.trim() === 'Undo').at(-1).click()")
+        await self.until("document.querySelector('.manage .doc').innerText.includes('Project: shop')")
+        self.assertTrue((shop / ".claude/skills/tidy/SKILL.md").is_file())
+        await self.press("Back")
+        # What the user can't change can only be copied.
+        await self.press("More for far")
+        await self.until("document.querySelector('[role=menu]')")
+        self.assertEqual(await self.js("[...document.querySelectorAll('[role=menu] button')].map(e => e.innerText.trim())"), ["Copy to…"])
+        await self.menu("Copy to…")
+        await self.press("docs", "dialog")
+        await self.until(f"{self.LINES}.filter(e => e === 'far').length === 2")
+        self.assertTrue((mine / "synced/far/SKILL.md").is_file() and (docs / ".claude/skills/far/SKILL.md").is_file())
+        # One that comes with stationcrew is for all providers once it is copied.
+        (skills.BUNDLED / "starter").mkdir(parents=True)
+        (skills.BUNDLED / "starter/SKILL.md").write_text("---\nname: starter\ndescription: Helps.\n---\n# Hello\n", encoding="utf-8")
+        await self.press("More for starter")
+        await self.menu("Copy to…")
+        await self.until("document.querySelector('dialog')?.innerText.includes('Claude Code, Codex, Cursor')")
+        await self.press("All projects on this computer", "dialog")
+        await self.until(f"{groups}.some(e => e.startsWith('Yours'))")
+        self.assertTrue((self.home / "user/.agents/skills/starter/SKILL.md").is_file() and (mine / "starter/SKILL.md").is_file())
 
     async def test_commands(self) -> None:
         saved = lambda: {item["name"]: item for item in json.loads(paths.CONFIG_PATH.read_text(encoding="utf-8")).get("commands", [])}  # noqa: E731

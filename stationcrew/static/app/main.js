@@ -654,7 +654,7 @@ function build() {
     if (!manage.area()) side = work.has() ? sideBefore : "chat";
     draw();
     if (left) box.focus();
-  }, tools: { project, group: groupNow, themes, keyRows, toFlow } });
+  }, tools: { project, group: groupNow, themes, keyRows, toFlow, onSkills: () => box.skills() } });
   const body = $("body"), chatPart = el("section", { class: "chat", "aria-label": t("top.back") });
   // The work side keeps at least 500 pixels.
   chatSize = grip({ vertical: true, label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });

@@ -90,7 +90,7 @@ Press Ctrl+J (⌘J on macOS) for a shell in the project's folder. Terminals keep
 
 ### Projects, skills and MCP servers
 
-Group chats into projects with one or more folders and a memory of their own. Your installed skills, Claude Code agents and MCP servers are listed and can be edited in place.
+Group chats into projects with one or more folders and a memory of their own. Your installed skills, Claude Code agents and MCP servers are listed and can be edited in place, and skills can be moved or copied between projects.
 
 All of it is described in [docs/workspace.md](docs/workspace.md).
 
