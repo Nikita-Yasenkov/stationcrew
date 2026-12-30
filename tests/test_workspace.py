@@ -1325,6 +1325,18 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.querySelector('.att').innerText.trim() === '1'")
         self.assertEqual(self.acted, [("resume", "3", "tester")])
 
+    async def test_a_long_chat_never_moves_the_page(self) -> None:
+        """The top bar was gone and there was a gap at the bottom: names that only a screen reader reads made the page as tall as the chat."""
+        answer = "\n\n".join(f"Paragraph {n}." for n in range(12))
+        self.write("1", [event for n in range(12) for event in (("user", "you", f"Question {n}"), ("reply", "master", answer))])
+        for width in (1440, 390):
+            await self.size(width)
+            await self.open("1")
+            await self.until("document.querySelectorAll('.log .ai').length === 12")
+            self.assertEqual(await self.js("document.documentElement.scrollHeight - innerHeight"), 0, width)
+            await self.js("[...document.querySelectorAll('.log > *')].at(-1).scrollIntoView({ block: 'start' })")
+            self.assertEqual(await self.js("(e => [e.top, e.bottom - innerHeight])(document.body.getBoundingClientRect())"), [0, 0], width)
+
     async def test_the_crew_and_a_full_run(self) -> None:
         await self.three_agents()
         await self.js("document.querySelector('[aria-label=Crew]').click()")

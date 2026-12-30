@@ -118,7 +118,8 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 [data-work=true] .chat { flex: none; width: var(--chat); }
 [data-docked=true] .body { flex-direction: column-reverse; }
 [data-docked=true] .chat { width: auto; border-top: 1px solid var(--edge); }
-.log { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable both-edges; overscroll-behavior: contain; padding: 28px 20px 20px; display: flex; flex-direction: column; gap: 16px; }
+/* A box that scrolls is also what the hidden texts in it are placed by. Otherwise they make the page itself taller, and it can slide up. */
+.log { position: relative; flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable both-edges; overscroll-behavior: contain; padding: 28px 20px 20px; display: flex; flex-direction: column; gap: 16px; }
 .log:focus-visible { outline-offset: -2px; }
 .log > * { width: 100%; max-width: 760px; margin-inline: auto; flex: none; }
 .log > .me { width: fit-content; max-width: min(620px, 82%); margin-right: max(0px, calc(50% - 380px)); }
@@ -261,7 +262,7 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .which { max-width: 100%; }
 @media (min-width: 600px) { .which { display: none; } }
 /* messages that wait for the computer */
-.outs { flex: none; width: min(760px, calc(100% - 40px)); max-height: 40%; margin: 0 auto 10px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+.outs { position: relative; flex: none; width: min(760px, calc(100% - 40px)); max-height: 40%; margin: 0 auto 10px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
 .outs li { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex: none; }
 .outs .me { max-width: 82%; max-height: 120px; overflow: auto; background: none; border: 1px dashed var(--edge); }
 .outs p { font-size: 13px; text-align: right; }
