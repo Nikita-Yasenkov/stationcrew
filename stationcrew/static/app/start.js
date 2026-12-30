@@ -1,5 +1,5 @@
 // What a new chat shows before its first message: pick a project, connect a provider, or say what to build.
-import { t, el, icon, api, setText } from "./util.js";
+import { t, el, icon, api, logo, setText } from "./util.js";
 import { lister, nothing } from "./form.js";
 import { anyReady } from "./models.js";
 import { known, problem, watch, stamp, checkAll, poll, row } from "./providers.js";
@@ -17,7 +17,7 @@ export function startView({ onChoose, onProject, onSeed, onProviders }) {
   const heading = el("h2", { class: "part" }, t("first.prov")), rows = el("ul", { "aria-label": t("first.prov") }), show = lister(rows);
   const again = el("div", { class: "row" }, el("button", { type: "button", class: "tb", onclick: checkAll }, icon("refresh-cw"), t("prov.again")), el("button", { type: "button", class: "tb", onclick: onProviders }, t("prov.all")));
   const providers = el("div", { class: "provs" }, heading, rows, again);
-  const node = el("section", { class: "start" }, title, places, ideas, fresh, providers);
+  const node = el("section", { class: "start" }, logo("combined", "stationcrew"), title, places, ideas, fresh, providers);
   let where = "", name = "", looked = "", emptyIn = "", asked = false;
 
   async function look(path) {

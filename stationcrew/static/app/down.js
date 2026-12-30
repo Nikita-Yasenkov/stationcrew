@@ -1,5 +1,5 @@
 // Shown over everything while stationcrew can't be reached. The page behind it stays as it was, unsaved edits included.
-import { t, el, icon, iconButton, copy, setText, MAC } from "./util.js";
+import { t, el, icon, iconButton, copy, logo, setText, MAC } from "./util.js";
 
 const AGAIN = 5;   // seconds between tries
 const WINDOWS = /Win/.test(navigator.platform);
@@ -9,7 +9,7 @@ export function downScreen({ onTry }) {
   const next = el("span", { class: "mute num" });   // not a live region: a countdown is not read out
   const again = el("button", { type: "button", class: "tb pri", autofocus: true, onclick: () => go() }, t("down.try"));
   const box = el("dialog", { class: "down", "aria-labelledby": "down-title", closedby: "none", oncancel: (e) => e.preventDefault(), onkeydown: (e) => { if (e.key === "Escape") e.preventDefault(); } },
-    el("div", {}, icon("unplug"), el("h1", { id: "down-title" }, t("down.title")),
+    el("div", {}, logo("combined", "stationcrew"), icon("unplug"), el("h1", { id: "down-title" }, t("down.title")),
       el("div", { class: "f" }, el("b", {}, t("down.how")),
         el("div", { class: "cmd" }, command, copied, iconButton("copy", t("down.copy"), async () => { setText(copied, t(await copy(command.textContent) ? "toast.copied" : "toast.noCopy")); })),
         el("p", { class: "mute" }, t(WINDOWS ? "down.win" : MAC ? "down.mac" : "down.linux"))),

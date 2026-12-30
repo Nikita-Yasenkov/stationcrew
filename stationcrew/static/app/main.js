@@ -1,5 +1,5 @@
 // The workspace: top bar, chat list and the open chat.
-import { t, el, icon, iconButton, api, save, keys, MAC, leaf, agentName, plain, loadTexts, setText, setAttr, clock } from "./util.js";
+import { t, el, icon, iconButton, api, save, keys, MAC, leaf, agentName, plain, loadTexts, loadLogos, logo, setText, setAttr, clock } from "./util.js";
 import { openMenu, closeMenu, menuOpen } from "./menu.js";
 import { chatList } from "./chat-list.js";
 import { conversation } from "./conversation.js";
@@ -458,7 +458,7 @@ function build() {
   for (const button of toolButtons) if (TOOL_KEYS[button.kind]) button.title += ` (${TOOL_KEYS[button.kind]()})`;
   const tools = el("div", { class: "row tooling", role: "group", "aria-label": t("app.tools") }, back, ...toolButtons);
   bar = { back, toolButtons, tools, chat: chatButton, fold, project: projectButton, projectName, chatName };
-  $("top").append(fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, search, settings, tools);
+  $("top").append(...[logo("symbol")].filter(Boolean), fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, search, settings, tools);
   list = chatList($("chats"), { onNew: newChat, manageButtons, onMenu: chatMenu, onFolders: editFolders, onProject: newProject, onNewIn: (item) => run(() => useFolder(item.folders[0].path, item.id)) });
   const start = startView({ onChoose: pickFolder, onProject: newProject, onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };
@@ -616,7 +616,7 @@ function moveArea(step) {
   areas[now < 0 ? 0 : (now + step + areas.length) % areas.length][1]();
 }
 
-await loadTexts();
+await Promise.all([loadTexts(), loadLogos()]);
 const edits = loadEdits();
 watchDocs(() => draw());
 watchTerminals(() => { terminalsLoaded = true; draw(); });

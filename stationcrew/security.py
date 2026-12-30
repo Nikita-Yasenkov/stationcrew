@@ -19,8 +19,11 @@ from . import agents
 COOKIE = "stationcrew_token"
 COOKIE_SECONDS = 365 * 24 * 60 * 60
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
-SIGN_IN_PAGE = """<!doctype html><meta charset="utf-8"><title>stationcrew</title>
+# The logo is inside the page, because nothing else is given out before signing in.
+SIGN_IN_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>stationcrew</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2264%22 height=%2264%22 viewBox=%220 0 64 64%22%3E%3Crect width=%2264%22 height=%2264%22 rx=%2212%22 fill=%22%23282622%22/%3E%3Cg fill=%22%23F5F2EC%22%3E%3Cpath d=%22M32 7 A25 25 0 0 1 47.3915 51.7003 L38.7723 40.6681 A11 11 0 0 0 32 21 Z%22/%3E%3Cpath d=%22M39.7254 55.7764 A25 25 0 0 1 9.9263 43.7368 L22.2876 37.1642 A11 11 0 0 0 35.3992 42.4616 Z%22/%3E%3Cpath d=%22M7.2433 35.4793 A25 25 0 0 1 24.2746 8.2236 L28.6008 21.5384 A11 11 0 0 0 21.1071 33.5309 Z%22/%3E%3C/g%3E%3C/svg%3E">
 <body style="font:16px system-ui;max-width:34rem;margin:15vh auto;padding:0 1rem">
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" role="img" aria-label="stationcrew" viewBox="0 0 64 64"><g fill="currentColor"><path d="M32 7 A25 25 0 0 1 46.6946 52.2254 L38.4656 40.8992 A11 11 0 0 0 32 21 Z"/><path d="M40.5505 55.4923 A25 25 0 0 1 9.5301 42.9593 L22.1133 36.8221 A11 11 0 0 0 35.7622 42.3366 Z"/><path d="M7.3798 36.3412 A25 25 0 0 1 25.1091 7.9685 L28.968 21.4261 A11 11 0 0 0 21.1671 33.9101 Z"/></g></svg>
 <h1>Open the link from your terminal</h1>
 <p>This page needs your access link. It is printed in the terminal each time the server starts.</p>
 <p>You only need to open it once in each browser.</p>"""

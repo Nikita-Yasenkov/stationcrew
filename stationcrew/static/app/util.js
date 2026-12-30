@@ -9,6 +9,22 @@ export async function loadTexts() {
   }));
   texts = Object.assign({}, ...files);
 }
+
+// The logo is drawn inside the page, so that it has the color of the text around it, and is there when the server is not.
+const logos = {};
+export const loadLogos = () => Promise.all(["combined", "symbol"].map(async (name) => {
+  try {
+    const res = await fetch(`/static/app/logo/${name}.svg`), svg = new DOMParser().parseFromString(await res.text(), "image/svg+xml").documentElement;
+    if (res.ok && svg.localName === "svg") logos[name] = svg;
+  } catch { /* the page works without it */ }
+}));
+export function logo(name, text) {
+  const svg = logos[name] && document.importNode(logos[name], true);
+  if (!svg) return null;
+  svg.setAttribute("class", `logo ${name}`);
+  if (text) { svg.setAttribute("role", "img"); svg.setAttribute("aria-label", text); } else svg.setAttribute("aria-hidden", "true");
+  return svg;
+}
 export const t = (key, values = {}) => (texts[key] ?? key).replace(/\{(\w+)\}/g, (all, name) => values[name] ?? all);
 
 // Builds an element. Text always goes in as text, so names and messages can't add HTML.

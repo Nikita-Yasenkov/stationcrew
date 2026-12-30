@@ -74,6 +74,16 @@ class FileTests(unittest.TestCase):
         for name in ("tokens.css", "icons.svg", "strings.json"):
             self.assertEqual((APP / name).read_text(encoding="utf-8"), (DESIGN / name).read_text(encoding="utf-8"), name)
 
+    @unittest.skipUnless(DESIGN.is_dir(), "the design folder is not part of the package")
+    def test_the_logo_is_the_one_from_the_kit(self) -> None:
+        plain = lambda path: path.read_bytes().replace(b"\r\n", b"\n")  # noqa: E731
+        for path in (APP / "logo").iterdir():
+            self.assertEqual(plain(path), plain(DESIGN / "logo" / path.name), path.name)
+        rings = re.findall(r'<path d="[^"]+"/>', (DESIGN / "logo" / "symbol.svg").read_text(encoding="utf-8"))
+        self.assertEqual(len(rings), 3)
+        for ring in rings:
+            self.assertIn(ring, security.SIGN_IN_PAGE)
+
     def test_every_text_and_icon_exists_once(self) -> None:
         ours, extra = (json.loads((APP / name).read_text(encoding="utf-8")) for name in ("strings.json", "strings-extra.json"))
         self.assertEqual(set(ours) & set(extra), set())
