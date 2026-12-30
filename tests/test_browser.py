@@ -147,6 +147,124 @@ class LaunchTests(StateCase):
                 browser.web_address(bad)
 
 
+class UploadTests(StateCase):
+    def setUp(self) -> None:
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.project, self.outside = Path(tmp.name) / "project", Path(tmp.name) / "elsewhere"
+        for folder in (self.project, self.outside):
+            folder.mkdir()
+        self.resume = self.project / "resume.pdf"
+        self.resume.write_bytes(b"%PDF-1.4 resume")
+
+    def test_arguments_are_checked_without_starting_chrome(self) -> None:
+        tool = next(item for item in browser.TOOLS if item["name"] == "browser_upload")
+        self.assertEqual(tool["inputSchema"]["properties"]["paths"]["type"], "array")
+        self.assertEqual(tool["inputSchema"]["properties"]["paths"]["items"], {"type": "string"})
+        self.assertEqual(tool["inputSchema"]["required"], ["paths"])
+        self.assertIn("instead of asking the user", tool["description"])
+        (self.outside / "secret.txt").write_text("x", encoding="utf-8")
+        with mock.patch.object(browser, "find_browser", side_effect=AssertionError("started")), mock.patch.object(browser, "working_folders", return_value=[self.project]):
+            for args, says in (
+                ({}, "paths is missing"),
+                ({"paths": str(self.resume)}, "must be of type array"),
+                ({"paths": [5]}, "list of strings"),
+                ({"paths": [str(self.resume)], "ref": 3}, "must be of type string"),
+                ({"paths": []}, "paths is empty"),
+                ({"paths": [str(self.outside / "secret.txt")]}, "outside the folders"),
+                ({"paths": [str(self.resume)]}, "browser_open"),  # Allowed, but no tab is open yet.
+            ):
+                result = asyncio.run(browser.run_tool(browser.Browser(), "1", "tester", "browser_upload", args))
+                self.assertTrue(result["isError"], args)
+                self.assertIn(says, result["content"][0]["text"])
+
+    def test_only_files_in_the_working_folders(self) -> None:
+        folders = [self.project]
+        self.assertEqual(browser.check_files([str(self.resume)], folders), [str(self.resume.resolve())])
+        (self.outside / "id.pdf").write_bytes(b"x")
+        (self.project / "sub").mkdir()
+        for paths, says in (
+            (["resume.pdf"], "not an absolute path"),
+            ([str(self.project / "missing.pdf")], "does not exist"),
+            ([str(self.project / "sub")], "is a folder"),
+            ([str(self.project)], "is a folder"),
+            ([str(self.outside / "id.pdf")], "outside the folders"),
+            ([str(self.project / ".." / "elsewhere" / "id.pdf")], "outside the folders"),
+            ([str(self.resume)] * (browser.UPLOADS + 1), f"At most {browser.UPLOADS}"),
+        ):
+            with self.assertRaises(browser.BrowserError, msg=paths) as caught:
+                browser.check_files(paths, folders)
+            self.assertIn(says, str(caught.exception))
+        with mock.patch.object(browser, "UPLOAD_BYTES", 4), self.assertRaisesRegex(browser.BrowserError, "larger than"):
+            browser.check_files([str(self.resume)], folders)
+        # Stationcrew's own folder, with the browser profile and the keys, is never sent.
+        (self.state / "token").write_text("key", encoding="utf-8")
+        with self.assertRaisesRegex(browser.BrowserError, "outside the folders"):
+            browser.check_files([str(self.state / "token")], [self.state.parent])
+
+    def test_a_link_can_not_lead_out(self) -> None:
+        link = self.project / "link.pdf"
+        try:
+            link.symlink_to(self.outside / "id.pdf")
+        except (OSError, NotImplementedError):
+            self.skipTest("this system does not allow symbolic links")
+        (self.outside / "id.pdf").write_bytes(b"x")
+        with self.assertRaisesRegex(browser.BrowserError, "outside the folders"):
+            browser.check_files([str(link)], [self.project])
+
+    def test_without_project_folders_only_the_home_folder(self) -> None:
+        self.assertEqual(browser.working_folders("1"), [])  # The chat has no project.
+        with mock.patch.object(chats, "get_chat", side_effect=chats.ChatError("unknown chat: 1")):
+            self.assertEqual(browser.working_folders("1"), [])
+        with mock.patch.object(agents, "chat_folders", return_value=[{"path": str(self.project), "exists": True}, {"path": str(self.outside / "gone"), "exists": False}]):
+            self.assertEqual(browser.working_folders("1"), [self.project])
+        with mock.patch.object(Path, "home", return_value=self.project), self.assertLogs("stationcrew.browser", "WARNING"):
+            self.assertEqual(len(browser.check_files([str(self.resume)], [])), 1)
+            (self.outside / "id.pdf").write_bytes(b"x")
+            with self.assertRaisesRegex(browser.BrowserError, "outside the folders"):
+                browser.check_files([str(self.outside / "id.pdf")], [])
+
+    def test_without_a_ref_the_only_file_input(self) -> None:
+        own = browser.Browser()
+        space = browser.Space("1", "tester")
+        page = browser.Page(space, "target", "session")
+        space.pages, space.current, space.told = [page], page, page
+        sent, asked = [], []
+
+        class Cdp:
+            open = True
+
+            async def send(self, method, params=None, session=None, timeout=15):
+                sent.append((method, params))
+                return {}
+
+        async def evaluate(_page, code, by_value=True):
+            asked.append(code)
+            if code.startswith("crew.fileField"):
+                return {"input": True, "multiple": False, "name": "Resume"}
+            if code.startswith("crew.fileInput"):
+                self.assertFalse(by_value)
+                return {"type": "object", "objectId": "input-1"}
+            return {"title": "Apply", "url": "https://jobs.example", "text": "Resume: resume.pdf"}
+
+        async def settle(*_args, **_kwargs):
+            return None
+
+        own.cdp, own._evaluate, own._settle = Cdp(), evaluate, settle
+        files = [str(self.resume)]
+        text = asyncio.run(browser.use_tool(own, space, page, "upload", {"paths": files}))[0]["text"]
+        self.assertIn('Attached "resume.pdf" to "Resume"', text)
+        self.assertEqual(asked[:2], ['crew.fileField("")', 'crew.fileInput("")'])
+        self.assertEqual(sent, [("DOM.setFileInputFiles", {"files": files, "objectId": "input-1"})])
+        with self.assertRaisesRegex(browser.BrowserError, "one file only"):
+            asyncio.run(browser.use_tool(own, space, page, "upload", {"paths": files * 2}))
+        # Without a ref, the agent must have read the tab as it is now.
+        space.told = None
+        with self.assertRaisesRegex(browser.BrowserError, "not read it"):
+            browser.check_place(space, page, "upload", {"paths": files})
+
+
 PAGES = {
     "/": """<title>Shop</title><h1>Shop <a href="/two">Next page</a></h1><style>.off{display:none}</style>
       <p>Read <b>this</b> first.</p><p class="off">Hidden words</p><script>console.log("hello log"); setTimeout(() => { throw new Error("broken") })</script>
@@ -167,6 +285,12 @@ PAGES = {
     "/count": """<title>Count</title><button style="position:absolute;left:0;top:0;width:400px;height:300px" onmousedown="down.textContent=++window.d||(window.d=1)" onclick="n.textContent=++window.c||(window.c=1)">More</button>
       <p style="margin-top:320px">clicks <b id="n">0</b> downs <b id="down">0</b></p>""",
     "/long": "<p>" + "word " * 8000 + "</p><p>The end</p>",
+    "/files": """<title>Apply</title><p id="log"></p><script>const seen = (e) => log.textContent += e.target.id + " " + e.type + " "</script>
+      <label>Cover letter <input type="file" id="plain"></label>
+      <div><input type="file" id="picker" multiple hidden><button onclick="picker.click()">Select file</button></div>
+      <button>Does nothing</button>
+      <script>for (const el of [plain, picker]) for (const type of ["input", "change"]) el.addEventListener(type, seen)</script>""",
+    "/one": """<title>One</title><p id="log"></p><input type="file" id="only" style="display:none" onchange="log.textContent = 'got ' + this.files[0].name">""",
 }
 
 
@@ -242,9 +366,11 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        patch = mock.patch.object(agents, "STATE_DIR", Path(tmp.name))
-        patch.start()
-        self.addCleanup(patch.stop)
+        self.files = Path(tmp.name) / "project"  # The only folder files can be uploaded from.
+        self.files.mkdir()
+        for patch in (mock.patch.object(agents, "STATE_DIR", Path(tmp.name) / "state"), mock.patch.object(browser, "working_folders", return_value=[self.files])):
+            patch.start()
+            self.addCleanup(patch.stop)
         site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
         threading.Thread(target=site.serve_forever, daemon=True).start()
         self.addCleanup(site.server_close)
@@ -441,6 +567,7 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("The user handed tab 1 back", page)
 
     async def test_nothing_reaches_a_page_the_user_has(self) -> None:
+        (self.files / "cv.pdf").write_bytes(b"%PDF")
         viewer = browser.Viewer("1")
         self.browser.viewers.add(viewer)
         page = await self.use("open", url=self.site)
@@ -450,7 +577,7 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.3)
         ref = self.ref(page, "Email")
         calls = [("snapshot", {}), ("screenshot", {}), ("console", {}), ("click", {"ref": ref}), ("type", {"ref": ref, "text": "x"}), ("press", {"key": "a"}), ("scroll", {}), ("hover", {"ref": ref}),
-                 ("back", {}), ("wait", {"seconds": 1}), ("open", {"url": f"{self.site}/two"}), ("close", {}), ("close", {"tab": 1}), ("switch", {"tab": 1}), ("select", {"ref": ref, "option": "x"}), ("dialog", {"accept": True})]
+                 ("back", {}), ("wait", {"seconds": 1}), ("open", {"url": f"{self.site}/two"}), ("close", {}), ("close", {"tab": 1}), ("switch", {"tab": 1}), ("select", {"ref": ref, "option": "x"}), ("dialog", {"accept": True}), ("upload", {"ref": ref, "paths": [str(self.files / "cv.pdf")]})]
         self.assertEqual({name for name, _ in calls} | {"tabs"}, {tool["name"].removeprefix("browser_") for tool in browser.TOOLS}, "a new tool needs a line here")
         real = self.browser.cdp.send
         with mock.patch.object(browser, "HOLD_SECONDS", 0.2), mock.patch.object(self.browser.cdp, "send", side_effect=real) as sent:
@@ -563,6 +690,38 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(browsers_using(profile), [])
         self.assertFalse((profile / "tmp").exists())
         shutil.rmtree(profile)
+
+    async def test_attaches_files_to_inputs_and_to_buttons_that_open_one(self) -> None:
+        resume, letter = self.files / "resume.pdf", self.files / "letter.txt"
+        resume.write_bytes(b"%PDF-1.4 resume")
+        letter.write_text("Dear team", encoding="utf-8")
+
+        async def value(code: str):
+            page = self.browser.spaces[("1", "tester")].current
+            return await self.browser._evaluate(page, code)
+
+        page = await self.use("open", url=f"{self.site}/files")
+        # A plain file input, by its ref.
+        after = await self.use("upload", ref=self.ref(page, "Cover letter"), paths=[str(letter)])
+        self.assertIn('Attached "letter.txt" to "Cover letter"', after)
+        self.assertEqual(await value("document.getElementById('plain').files[0].name"), "letter.txt")
+        self.assertIn("plain input plain change", await value("log.textContent"))
+        # A hidden input that a button opens, as on Workday.
+        after = await self.use("upload", ref=self.ref(after, "Select file"), paths=[str(resume), str(letter)])
+        self.assertIn('Attached "resume.pdf", "letter.txt" to "Select file"', after)
+        self.assertEqual(await value("[...document.getElementById('picker').files].map((f) => f.name).join()"), "resume.pdf,letter.txt")
+        self.assertIn("picker input picker change", await value("log.textContent"))
+        # The picker is only caught while the tool waits for it.
+        self.assertIsNone(self.browser.spaces[("1", "tester")].current.chooser)
+        self.assertIn("did not open a file picker", await self.use("upload", fails=True, ref=self.ref(after, "Does nothing"), paths=[str(resume)]))
+        self.assertIn("takes one file only", await self.use("upload", fails=True, ref=self.ref(after, "Cover letter"), paths=[str(resume), str(letter)]))
+        self.assertIn("2 file fields", await self.use("upload", fails=True, paths=[str(resume)]))
+        # Without a ref, the page's only file input, even a hidden one.
+        await self.use("open", url=f"{self.site}/one")
+        self.assertIn("got resume.pdf", await self.use("upload", paths=[str(resume)]))
+        steps = [step["text"] for step in self.browser.state(browser.Viewer("1"))["steps"]]
+        self.assertIn('Attached "resume.pdf"', steps[-1])
+        self.assertIn("Attaching the file did not work", steps)
 
 
 if __name__ == "__main__":
