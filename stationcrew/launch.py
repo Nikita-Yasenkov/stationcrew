@@ -1,4 +1,4 @@
-"""The command that starts this server again, for the page to show when it can't be reached."""
+"""The command that starts this server again: for the page to show when it can't be reached, and for at_login.py."""
 
 from __future__ import annotations
 
@@ -18,22 +18,22 @@ def _quoted(text: str, always: bool = False) -> str:
     return text if not always and re.fullmatch(r"[\w:\\/.~-]+", text) else "'" + text.replace("'", "''") + "'"
 
 
-def _program() -> str:
+def program() -> list[str]:
     # Set by npm/stationcrew.js, which runs uvx itself.
     if os.environ.get("STATIONCREW_STARTED_BY") == "npx":
-        return "npx stationcrew"
+        return ["npx", "stationcrew"]
     # uvx keeps what it runs in uv's cache.
     if any(re.match(r"(archive|environments)-v\d", part) for part in Path(sys.prefix).parts):
-        return "uvx stationcrew"
+        return ["uvx", "stationcrew"]
     source = Path(__file__).resolve().parents[1]
     if (source / "pyproject.toml").is_file():
-        return f"uv run --project {_quoted(str(source))} stationcrew"
-    return "stationcrew"
+        return ["uv", "run", "--project", str(source), "stationcrew"]
+    return ["stationcrew"]
 
 
 def command() -> str:
     port, home = os.environ.get("STATIONCREW_PORT", ""), os.environ.get("STATIONCREW_HOME")
-    text = _program()
+    text = " ".join(map(_quoted, program()))
     if port.isdigit() and int(port) != upgrade.DEFAULT_PORT:
         text += f" --port {port}"
     if home:

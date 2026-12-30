@@ -933,17 +933,30 @@ class Ending:
 
     def __init__(self, agent: dict[str, Any]) -> None:
         self.agent, self.master = agent, is_orchestrator(agent)
+        try:
+            self.shift = bool(self.master and agent.get("chat") and chats.get_chat(str(agent["chat"])).get("worker"))  # of a scheduled worker
+        except chats.ChatError:
+            self.shift = False  # the chat was deleted
         self.tasks: list[dict[str, Any]] = []
         self.reply = ""  # the last one with which the agent had finished
         self.due: float | None = None
 
     def finished(self, text: str) -> str:
-        """How the agent finished with this reply: with a report, or with a question or command, to which nothing can be added."""
+        """How the agent finished with this reply: with a report, or with a question or command, to which nothing can be added.
+
+        "end" is an answer without DONE that ends a scheduled worker's shift.
+        """
         if self.master:
             if self.agent.get("chat") and flows.STEER_RE.search(text):
                 return "command"
             said = commands.parse_chat_reply(text) if self.agent.get("chat") else parse_orchestrator_reply(text)
-            return ("report" if said["kind"] == "done" else "command") if said else ""
+            if said:
+                return "report" if said["kind"] == "done" else "command"
+            if self.shift:
+                from . import shifts  # it needs this module
+
+                return "end" if shifts.has_ended(text) else ""
+            return ""
         if self.agent.get("chat") and commands.find_question(text):
             return "command"
         return "report" if FINISHED_RE.search(text) else ""
@@ -960,8 +973,8 @@ class Ending:
         elif kind[0] == "result" and not event.get("is_error"):
             said = state.get("last_reply") or ""
             again = self.finished(said)
-            if said != self.reply and self.finished(self.reply) == "report" and not (self.master and again):
-                self.reply = f"{self.reply}\n\n{said}"
+            if said != self.reply and self.finished(self.reply) in {"report", "end"} and not (self.master and again in {"report", "command"}):
+                self.reply = self.added(said)
             elif again:
                 self.reply = said
             if self.reply:
@@ -969,6 +982,14 @@ class Ending:
             # Subagents and the like are the agent's own work, so they are always waited for.
             if again and self.tasks and all(task.get("task_type") == "local_bash" for task in self.tasks):
                 self.due = time.monotonic() + LEFT_SECONDS
+
+    def added(self, said: str) -> str:
+        """The report with what the agent said later."""
+        if self.shift:
+            from . import shifts  # it needs this module
+
+            return shifts.add(self.reply, said)
+        return f"{self.reply}\n\n{said}"
 
     def left(self) -> str:
         return "; ".join(flatten_prompt(str(task.get("description") or "a command"))[:100].rstrip(".") for task in self.tasks)
@@ -1037,7 +1058,7 @@ def run_turn(name: str, prompt: str) -> None:
         short = role_prompt(agent, f"Your full message is in the file {task_file}. {told}")
         if too_long(short):
             # Memories and folders can fill a command on their own. So everything goes into the file.
-            task_file.write_text(wrapped, encoding="utf-8")
+            task_file.write_text(role_prompt(agent, prompt, in_file=True), encoding="utf-8")
             short = f"You are agent '{agent['alias']}' with role '{agent['role']}' in a stationcrew team. Your instructions and your message are in the file {task_file}. {told}"
             if is_orchestrator(agent):
                 # Read as a mere task, some would do it all themselves, with helpers the user can't see.
@@ -1670,15 +1691,20 @@ def list_options(text: str) -> str:
     return "\n".join([question, "", *(f"- {option}" for option in options)]).strip()
 
 
-def finish_loop_ask(loop_id: str, orchestrator: str, text: str) -> None:
-    finish_loop(loop_id, orchestrator, "ask", text)
+def finish_loop_ask(loop_id: str, orchestrator: str, text: str, left: Any = None) -> None:
+    finish_loop(loop_id, orchestrator, "ask", text, left)
 
 
-def finish_loop(loop_id: str, orchestrator: str, status: str, text: str) -> None:
+def finish_loop(loop_id: str, orchestrator: str, status: str, text: str, left: Any = None) -> None:
+    """left: what a scheduled worker's shift leaves, see read_chat_reply."""
+    from . import shifts  # it needs this module
+
     with LOOP_LOCK:
         current = find_loop(loop_id)
         if not current or not current.get("active"):
             return
+        # Before the request is over, because the next shift can start right after it.
+        note = shifts.keep_note(current["chat"], left.note) if left else ""
         # The user wrote in the moment between the master's answer and here.
         unread = bool(current.get("chat") and current.get("pending_user"))
         # The master often forgets ASK:. An answer that offers options is a question all the same.
@@ -1701,17 +1727,21 @@ def finish_loop(loop_id: str, orchestrator: str, status: str, text: str) -> None
             if current.get("flow") and current["flow"]["at"] and not flows.running(current):
                 current["flow"].update(at="", done=True)
             save_loop(current)
+    more = {"left": note} if note else {}
     if unread:
-        chats.append_event(current["chat"], "reply", "master", list_options(text))
+        chats.append_event(current["chat"], "reply", "master", list_options(text), **more)
         apply_pending_interrupt(loop_id)
         return
     log_loop(orchestrator, f"LOOP {status}: {text}")
     if current.get("chat"):
+        if status == "done" and left:
+            shifts.finish(current["chat"], text, note, left.quiet)
+            return
         if status == "done":
             chats.append_event(current["chat"], "reply", "master", text)
             return
         question, options = split_options(text)
-        chats.append_event(current["chat"], "ask", "master", list_options(text), question=question, options=options)
+        chats.append_event(current["chat"], "ask", "master", list_options(text), question=question, options=options, **more)
 
 
 def roster_text(chat_id: str | None = None) -> str:
@@ -1729,7 +1759,8 @@ def live_with_role(roster: dict[str, dict[str, Any]], role: str) -> str | None:
     return role if role in live else next((alias for alias, agent in live.items() if role in agent["role"].lower()), None)
 
 
-def role_prompt(agent: dict[str, Any], prompt: str) -> str:
+def role_prompt(agent: dict[str, Any], prompt: str, in_file: bool = False) -> str:
+    """The agent's instructions and its message. in_file: they aren't part of a command, so the message keeps its lines."""
     instructions = flatten_prompt(agent.get("instructions") or "")
     extra = f" Role instructions: {instructions}" if instructions else ""
     chat = chats.get_chat(agent["chat"]) if agent.get("chat") else {}
@@ -1864,7 +1895,7 @@ def role_prompt(agent: dict[str, Any], prompt: str) -> str:
             f" Previous session handover is at {team.handover_path(agent['name'])}. "
             "Read it before continuing."
         )
-    keep_lines = agent["runtime"] == "claude"
+    keep_lines = in_file or agent["runtime"] == "claude"
     message = prompt.strip() if keep_lines else flatten_prompt(prompt)
     return (
         f"You are agent '{agent['alias']}' with role '{agent['role']}'. "
@@ -2108,6 +2139,16 @@ def parse_orchestrator_reply(text: str) -> dict[str, str] | None:
     return commands.parse_reply(text)
 
 
+def read_chat_reply(chat_id: str, reply: str) -> tuple[dict[str, Any] | None, str, Any]:
+    """The command in the master's reply, if there is one, the text for the user, and what a scheduled worker's shift leaves, see shifts.Left."""
+    if chats.get_chat(chat_id).get("worker"):
+        from . import shifts  # it needs this module
+
+        return shifts.read_reply(reply)
+    parsed = commands.parse_chat_reply(reply)
+    return parsed, parsed["text"] if parsed else reply, None
+
+
 def start_loop(orchestrator: str, goal: str, run: str | None = None, files: list[dict[str, Any]] | None = None, flow: dict[str, Any] | None = None) -> str:
     with LOOP_LOCK:
         loop_id = next_loop_id()
@@ -2349,10 +2390,10 @@ def continue_loop(name: str, *, run: str | None = None, force: bool = False) -> 
     if chat_id and (flows.running(loop) or pick_up_flow(loop, reply)):
         steer_flow(loop_id, orchestrator, reply)
         return
-    parsed = commands.parse_chat_reply(reply) if chat_id else parse_orchestrator_reply(reply)
+    parsed, said, left = read_chat_reply(chat_id, reply) if chat_id else (parse_orchestrator_reply(reply), reply, None)
     if parsed is None and chat_id:
         # A plain answer is a fine chat message; it does not need the DONE: marker.
-        finish_loop(loop_id, orchestrator, "done", reply)
+        finish_loop(loop_id, orchestrator, "done", said, left)
         return
     if parsed is None:
         retries = int(loop.get("parse_retries") or 0)
@@ -2378,11 +2419,11 @@ def continue_loop(name: str, *, run: str | None = None, force: bool = False) -> 
         return
 
     if parsed["kind"] == "done":
-        finish_loop(loop_id, orchestrator, "done", parsed["text"])
+        finish_loop(loop_id, orchestrator, "done", parsed["text"], left)
         return
 
     if parsed["kind"] == "ask":
-        finish_loop_ask(loop_id, orchestrator, parsed["text"])
+        finish_loop_ask(loop_id, orchestrator, parsed["text"], left)
         return
 
     if parsed["kind"] == "startflow":
@@ -2817,7 +2858,7 @@ def pick_up_flow(loop: dict[str, Any], reply: str) -> bool:
 def begin_flow(loop_id: str, chat_id: str, orchestrator: str, parsed: dict[str, str]) -> None:
     """The master starts a flow because the user asked for it. It belongs to this request."""
     try:
-        plan = ready_flow(parsed["target"], chats.get_chat(chat_id).get("project"), {})
+        plan = ready_flow(flow_book.find(flows_book(), parsed["target"]), chats.get_chat(chat_id).get("project"), {})
     except AgentError as exc:
         try:
             dispatch_loop_message(orchestrator, f"RESULT from controller:\nThe flow was not started. {exc}\n\nChoose the next command: {commands.command_names(True)}.", loop_id)
@@ -2859,6 +2900,11 @@ def flow_agents() -> tuple[dict[str, str], set[str]]:
     return {**{agent["name"]: agent["role"] for agent in sample_config()["agents"] if agent["name"] not in gone and not is_orchestrator(agent)}, **live}, gone
 
 
+def command_name(action: str) -> str:
+    """What the user calls the command that does this."""
+    return next(item["name"] for item in commands.load_commands() if item["action"] == action)
+
+
 def write_flow(chat_id: str, text: str) -> str:
     """The master's SAVEFLOW. The chat shows the flow as a picture, which can be started and undone there."""
     try:
@@ -2869,10 +2915,12 @@ def write_flow(chat_id: str, text: str) -> str:
             raise flow_book.FlowError(f"There is no flow with the id {flow_id}. Leave \"id\" out for a new one.")
         flow = change_flows(flow_book.save, flow_book.check(data, set(known), gone), str(flow_id))
     except (flow_book.FlowError, AgentError) as exc:
-        return f"The flow was not saved:\n{exc}\n\nPut that right, and send {next(item['name'] for item in commands.load_commands() if item['action'] == 'saveflow')} again with the whole flow."
+        return f"The flow was not saved:\n{exc}\n\nPut that right, and send {command_name('saveflow')} again with the whole flow."
     result = f"{'Changed' if flow_id else 'Saved'} the flow {flow['name']}."
     chats.append_event(chat_id, "note", "master", result, plan={"id": flow["id"], "version": flow["version"], "name": flow["name"], "about": flow.get("about") or "", "steps": flows.brief(flow)})
-    return f"{result} Its id is {flow['id']}. The user sees it as a picture below, with buttons to start it and to undo this, so don't repeat its steps. Tell them in a sentence or two what it does and what you assumed."
+    from . import shifts  # it needs this module
+
+    return f"{result} Its id is {flow['id']}. The user sees it as a picture above your answer, with buttons to start it and to undo this, so don't repeat its steps. Tell them in a sentence or two what it does and what you assumed.{shifts.keeping(flow)}"
 
 
 def flow_help(flow_id: str = "") -> str:
@@ -2907,9 +2955,8 @@ def make_text(flow_id: str) -> str:
     )
 
 
-def ready_flow(flow_id: str, project: str | None, instead: dict[str, str]) -> dict[str, Any]:
+def ready_flow(flow: dict[str, Any] | None, project: str | None, instead: dict[str, str]) -> dict[str, Any]:
     """The flow with agents for all its steps. Those it brings along are added to the team when it is first used."""
-    flow = flow_book.find(flows_book(), flow_id)
     if not flow:
         raise AgentError("This flow no longer exists.")
     if flow.get("project") and not project:
@@ -3443,6 +3490,10 @@ def run_chat_command(chat_id: str, parsed: dict[str, str]) -> str:
         return flow_help(parsed["target"])
     elif kind == "saveflow":
         return write_flow(chat_id, parsed["text"])
+    elif kind in {"workers", "saveworker"}:
+        from . import shifts  # it needs this module
+
+        return shifts.guide(chat_id, parsed["target"]) if kind == "workers" else shifts.prepare(chat_id, parsed["text"])
     elif kind == "create":
         master = next((agent for agent in chat_members(chat_id).values() if is_orchestrator(agent)), None)
         runtime = (parsed.get("runtime") or default_provider(master)).lower()
@@ -3489,9 +3540,12 @@ def keep_reply_before_interrupt(chat_id: str, reply: str) -> None:
     """The user wrote while the master was working. Keep the answer it gave."""
     if flows.running(chat_loop(chat_id)) or (flows.STEER_RE.search(reply) and open_flow(chat_id)):
         reply = flows.steered(reply)[0]
-    parsed = commands.parse_chat_reply(reply)
+    parsed, said, left = read_chat_reply(chat_id, reply)
     if reply and (parsed is None or parsed["kind"] in {"done", "ask"}):
-        chats.append_event(chat_id, "reply", "master", list_options(parsed["text"] if parsed else reply))
+        from . import shifts  # it needs this module
+
+        note = shifts.keep_note(chat_id, left.note) if left else ""
+        chats.append_event(chat_id, "reply", "master", list_options(said), **({"left": note} if note else {}))
 
 
 def chat_loop(chat_id: str) -> dict[str, Any] | None:
@@ -3539,16 +3593,20 @@ def send_chat(
     flow: str = "",
     instead: dict[str, str] | None = None,
     make: str = "",
+    shift: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Send to a chat, or start a new one when chat_id is None.
 
     With flow, the message starts that flow, and can be empty if the flow asks for nothing. instead names other agents for those that are no longer on the team.
     With make, it says what a flow should do: "new", or the id of the one to change.
+    shift starts a scheduled worker's chat, see shifts.py. It brings its own copy of the flow, a text that only the agents see, and one for the master's last reply.
 
     files are the paths the user tagged, parts of files, or attached files, see tags.check. With again, the message goes on with the last request, and so do its tags.
     """
     message = blank(message.strip())
     known = flow_book.find(flows_book(), flow or make) if flow or make else None
+    if shift and shift["flow"]:
+        flow, known = shift["flow"]["id"], shift["flow"]
     if (flow or (make and make != "new")) and not known:
         raise AgentError("This flow no longer exists.")
     if not message and (not flow or known.get("ask")):
@@ -3576,17 +3634,18 @@ def send_chat(
             chat = chats.get_chat(chat_id)
             if chat.get("project") and not Path(chat["project"]).is_dir():
                 raise AgentError(f"This chat's folder is missing: {chat['project']}. Put it back, or move the chat to another project.")
-            plan = ready_flow(flow, chat.get("project"), instead or {}) if flow else None
+            plan = ready_flow(known, chat.get("project"), instead or {}) if flow else None
         else:
             if not preset:
                 raise AgentError("There is no master agent. Add one with the role orchestrator.")
             if group:
                 project = main_folder(group)
-            folder = str(check_folder(project)) if project else default_folder()
-            plan = ready_flow(flow, folder, instead or {}) if flow else None
+            # A worker without a project has none. Where the user was last has nothing to do with it.
+            folder = str(check_folder(project)) if project else None if shift else default_folder()
+            plan = ready_flow(known, folder, instead or {}) if flow else None
             chosen = set_chat_models(None, models or {})
             tagged = check_tags(chat_folders({"project": folder, "group": group}), files)
-            chat = chats.create_chat(message or known["name"], folder, group)
+            chat = chats.create_chat(shift["title"], folder, group, worker=shift["worker"], slot=shift["slot"]) if shift else chats.create_chat(message or known["name"], folder, group)
             if chosen:
                 chats.update_chat(chat["id"], models=chosen)
         master = next((item["name"] for item in chat_members(chat["id"]).values() if is_orchestrator(item)), None)
@@ -3605,8 +3664,8 @@ def send_chat(
             before = open_flow(chat["id"]) if not flow and not make and (again or chat.get("last_kind") == "ask") else None
             event = chats.append_event(chat["id"], "user", "you", message, **shown_tags(tagged), **({"again": True} if again or before else {}), **({"flow": plan["name"]} if plan else {}), **({"makes": known["name"] if known else ""} if make else {}))
             if plan or before:
-                full, files = message + tags.text(tagged), tags.merge(earlier, tagged)
-                loop_id = start_loop(master, full, new_run(), files, before or flows.begin(plan, event["n"], full))
+                full, files = message + tags.text(tagged) + (f"\n\n{shift['text']}" if shift else ""), tags.merge(earlier, tagged)
+                loop_id = start_loop(master, full, new_run(), files, before or flows.begin(plan, event["n"], full, shift["ending"] if shift else ""))
                 if before and not again:
                     try:
                         dispatch_loop_message(master, flows.steer_text(before, full, ""), loop_id)
@@ -3616,7 +3675,7 @@ def send_chat(
                     go_step(loop_id, before.get("held") or {"go": "again"} if before else {"go": "begin"})
                 return chats.get_chat(chat["id"])
         halted = None if make else open_flow(chat["id"])
-        added = make_text(make) if make else flows.paused_text(halted) if halted else ""
+        added = f"{shift['text']}\n{shift['ending']}".strip() if shift else make_text(make) if make else flows.paused_text(halted) if halted else ""
         try:
             send_message(master, message + tags.text(tagged) + (f"\n\n{added}" if added else ""), source="master", files=tags.merge(earlier, tagged))
         except AgentError as exc:
@@ -3666,7 +3725,7 @@ def default_folder() -> str | None:
     if group := find_project(cfg, cfg.get("new_chat_group")):
         return group["folders"][0]["path"]
     recent = sorted(chats.list_chats(), key=lambda chat: int(chat["id"]), reverse=True)
-    used = [chat.get("project") for chat in recent if not chat.get("imported")]
+    used = [chat.get("project") for chat in recent if not chat.get("imported") and not chat.get("worker")]
     for path in [cfg.get("new_chat_folder"), cfg.get("project"), *used]:
         if path and Path(path).is_dir():
             return path

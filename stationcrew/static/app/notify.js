@@ -62,6 +62,6 @@ export function bell() {
   }
   draw();
   look().catch(() => { /* asked again with the next start */ });
-  navigator.serviceWorker?.addEventListener("message", ({ data }) => { if (data?.open) location.hash = `#/chat/${data.open}`; });
+  navigator.serviceWorker?.addEventListener("message", ({ data }) => { if (data?.open) location.hash = data.open; });
   return button;
 }

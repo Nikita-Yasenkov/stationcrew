@@ -3,6 +3,7 @@ import { t, el, api, setAttr, setText, keys } from "./util.js";
 import { choice, flipField, field, select } from "./form.js";
 import { toast } from "./toast.js";
 import { installField } from "./install.js";
+import { computerPart } from "./computer.js";
 import { ask } from "./dialog.js";
 import { voice, onVoice, look, install, cancel, remove, turn, problemText, share, mb } from "./voice.js";
 import { way, setWay, voices, voiceNow, setVoice, onVoices, read, hush } from "./aloud.js";
@@ -15,6 +16,7 @@ export function lookPage({ themes }) {
 }
 export function workPage() {
   const box = el("div", { class: "form" }), about = el("p", { class: "mute", role: "status" });
+  const workers = computerPart();
   let saving = 0;
   // Whether the computer may fall asleep.
   const pick = select([["never", t("awake.never")], ["work", t("awake.work")], ["devices", t("awake.devices")]], "", { onchange: async () => {
@@ -35,9 +37,9 @@ export function workPage() {
       try { now = (await api("settings/restart_silent", { value })).restart_silent; } catch (error) { toast(error.message); }
       saving -= 1;
       show(now);
-    }), el("div", { class: "f" }, field(t("awake.title"), pick, t("awake.note")), about));
+    }), el("div", { class: "f" }, field(t("awake.title"), pick, t("awake.note")), about), el("h2", { class: "part" }, t("computer.workers")), workers.node);
   };
-  return { ...still(box)(), failed(message) { if (!box.querySelector(".sw")) box.replaceChildren(); toast(message); }, async load() { const [now, awake] = await Promise.all([api("settings"), api("awake")]); show(now.restart_silent); drawAwake(awake); } };
+  return { ...still(box)(), failed(message) { if (!box.querySelector(".sw")) box.replaceChildren(); toast(message); }, async load() { const [now, awake] = await Promise.all([api("settings"), api("awake"), workers.load()]); show(now.restart_silent); drawAwake(awake); } };
 }
 export function voicePage() {
   const box = el("div", { class: "form" }), part = el("div", { class: "f", role: "group", "aria-label": t("voice.download") }), sw = el("div");

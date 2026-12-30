@@ -14,11 +14,12 @@ A flow is {id, name, steps}, with project: it works on a project's files. A step
 The last step belongs to the master, which sums up.
 
 A run is a copy of the flow with where it is: at (a step's id, or nothing once it has ended), item (which thing of the
-list), lists (the things for each repeated part), by (who does which step), goal, n (the number of the event it began
-with), done (it reached its end) and results, each with the file it is in. What belongs to one thing of a list is kept
-there, and otherwise in the run: rounds (how often work went back to a step), choices, left (steps that were left out),
-accepted (steps whose findings the user accepted), before (the project's files when a step began that others check) and
-files (what each step changed, for a project without git). A flow that is changed meanwhile doesn't change its runs.
+list), lists (the things for each repeated part), by (who does which step), goal, ending (what else the master is told with
+its last step), n (the number of the event it began with), done (it reached its end) and results, each with the file it is
+in. What belongs to one thing of a list is kept there, and otherwise in the run: rounds (how often work went back to a
+step), choices, left (steps that were left out), accepted (steps whose findings the user accepted), before (the project's
+files when a step began that others check) and files (what each step changed, for a project without git). A flow that is
+changed meanwhile doesn't change its runs.
 """
 
 from __future__ import annotations
@@ -131,11 +132,12 @@ def parts_for(flow: dict[str, Any], step_id: str) -> list[str]:
     return out
 
 
-def begin(flow: dict[str, Any], n: int, goal: str) -> dict[str, Any]:
+def begin(flow: dict[str, Any], n: int, goal: str, ending: str = "") -> dict[str, Any]:
+    """ending: what the master is told with its last step, besides the usual."""
     kept = {key: copy.deepcopy(flow[key]) for key in ("id", "name", "project", "steps") if key in flow}
     return {
         **kept, "at": flat(flow)[0]["id"], "item": 0, "lists": {}, "by": {}, "n": n, "goal": goal, "results": [], "again": 0, "remark": "", "returned": "", "held": None,
-        **blank_notes(),
+        "ending": ending, **blank_notes(),
     }
 
 
@@ -563,6 +565,8 @@ def summary(run: dict[str, Any], folder: str) -> str:
     if run["remark"]:
         lines.append(f"The user adds:\n{run['remark']}")
     lines.append("Reply DONE: and what the user should know: what came out, what is left or was left out, and how to use or try it. Don't start new work.")
+    if run.get("ending"):
+        lines.append(run["ending"])
     return "\n\n".join(lines)
 
 

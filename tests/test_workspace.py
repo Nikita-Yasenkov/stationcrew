@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from stationcrew import agents  # noqa: E402
+from stationcrew import at_login  # noqa: E402
 from stationcrew import attachments  # noqa: E402
 from stationcrew import browser  # noqa: E402
 from stationcrew import chats  # noqa: E402
@@ -81,6 +82,10 @@ def use_home(test: unittest.TestCase, home: Path) -> None:
                 patch = mock.patch.object(module, name, home / value.relative_to(real))
                 patch.start()
                 test.addCleanup(patch.stop)
+    # Nothing that a test does may start with the user's computer.
+    patch = mock.patch.object(at_login, "_folder", return_value=home / "at login")
+    patch.start()
+    test.addCleanup(patch.stop)
     test.passwords = Passwords()
     patch = mock.patch.object(variables, "store", side_effect=lambda: test.passwords)  # never the user's own password store
     patch.start()
@@ -196,7 +201,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.browser.stop)
         if own:  # The server runs a Chrome too, for its Browser pane. Two can't share one profile.
             await shared_chrome.start(self.browser, self.home / "test-chrome")
-        web = self.web = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="error"))
+        # On Windows, Python never notices the end of a connection that Chrome cut off. Without a limit the server waits for it for ever, and keeps its files open.
+        web = self.web = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="error", timeout_graceful_shutdown=5))
         thread = threading.Thread(target=web.run, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 30)  # Its Chrome can take a while to close, and holds files in the folder until then.
@@ -242,7 +248,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
     def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "", files: list[str] | None = None, again: bool = False, flow: str = "", instead: dict[str, str] | None = None, make: str = "") -> dict[str, Any]:
         if self.send_error:
             raise agents.AgentError(self.send_error)
-        self.sent.append((number, message))
+        sent = (number, message)
         self.started_with = {"project": project, "models": models}
         self.tagged.append([*(files or []), *(["again"] if again else [])])
         number = number or chats.create_chat(message, project)["id"]
@@ -251,6 +257,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.chats = [{**item, "attachments": chats.get_chat(number).get("attachments")} if item["id"] == number else item for item in self.chats]
         chats.append_event(number, "user", "you", message, **agents.shown_tags(tagged))
         self.working[number] = {"who": "master", "since": datetime.now(timezone.utc).isoformat(), "note": "", "queued": False, "all": [{"who": "master"}]}
+        self.sent.append(sent)  # At the end, because a test may answer as soon as it's there.
         return chats.get_chat(number)
 
     def models(self, runtime: str) -> dict[str, Any]:
@@ -1778,6 +1785,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.browser.press(self.tab, "Escape")
         await self.until("!document.querySelector('dialog[open]')")
         self.assertEqual((self.sent, (api / "other.go").read_text(encoding="utf-8")), ([], "go\n"))
+        await self.until("!document.querySelector('.go').disabled")  # until then the first try isn't over
         await self.browser.press(self.tab, "Enter")
         await self.until("document.querySelector('dialog[open]')")
         await self.js("document.querySelector('dialog[open] [type=submit]').click()")
@@ -2453,6 +2461,29 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         while await inside("document.querySelector('input').value") != "Hi there" and time.monotonic() < end:
             await asyncio.sleep(0.05)
         self.assertEqual(await inside("document.querySelector('input').value"), "Hi there")
+        # On a phone, a finger held still is a right-click; a quick tap stays a click.
+        await inside("window.got = []; for (const type of ['contextmenu', 'click']) addEventListener(type, (e) => got.push(type + ' ' + e.button + ' ' + e.clientX + ',' + e.clientY))")
+
+        async def touch_at(x: float, y: float, seconds: float) -> None:
+            box = await self.js("(b => [b.left, b.top, b.width / 1280])(document.querySelector('canvas').getBoundingClientRect())")
+            point = [{"x": box[0] + x * box[2], "y": box[1] + y * box[2]}]
+            await self.browser.cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": point}, self.tab.session)
+            await asyncio.sleep(seconds)
+            await self.browser.cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []}, self.tab.session)
+
+        await touch_at(300, 300, 0.8)
+        end = time.monotonic() + 5
+        while not await inside("got.length") and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        self.assertEqual(await inside("got.map((g) => g.split(' ').slice(0, 2).join(' '))"), ["contextmenu 2"])
+        x, y = map(float, (await inside("got[0]")).split()[2].split(","))
+        self.assertTrue(abs(x - 300) < 3 and abs(y - 300) < 3, (x, y))
+        await touch_at(300, 300, 0.05)
+        end = time.monotonic() + 5
+        while await inside("got.length") < 2 and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        self.assertEqual(await inside("got.slice(1).map((g) => g.split(' ').slice(0, 2).join(' '))"), ["click 0"])
         # The page asks something, and the answer goes back.
         await press_at(900, 200)
         await self.until("document.querySelector('.asks').offsetParent && document.activeElement.value === 'Sam'")

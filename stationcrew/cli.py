@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__, paths, upgrade
+from . import __version__, at_login, paths, upgrade
 
 USAGE = """stationcrew: run a team of coding agents on your own computer.
 
@@ -53,7 +53,12 @@ def serve(argv: list[str]) -> None:
     from . import security, server
 
     agents.start_all()
-    print(f"\nOpen stationcrew: http://127.0.0.1:{port}/?token={security.token()}\nPress Ctrl+C to stop.\n", flush=True)
+    at_login.keep_up()
+    if at_login.NOW and not sys.stdout.isatty():
+        # Without a window, this goes into a log, where the token has no place.
+        print(f"stationcrew runs at http://127.0.0.1:{port}", flush=True)
+    else:
+        print(f"\nOpen stationcrew: http://127.0.0.1:{port}/?token={security.token()}\nPress Ctrl+C to stop.\n", flush=True)
     # The access log would repeat the token and a line for every page refresh.
     uvicorn.run(server.app, host="127.0.0.1", port=port, access_log=False, log_level="warning")
 
@@ -72,6 +77,8 @@ def main() -> None:
         print(USAGE.format(root=paths.ROOT))
         agents.print_help()
         return
+    if argv[:1] == ["--at-login"] and len(argv) == 2:
+        argv = at_login.prepare(argv[1])
     upgrade.copy_old_data()
     if not argv or argv[0].startswith("-"):
         serve(argv)

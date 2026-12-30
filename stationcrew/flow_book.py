@@ -61,7 +61,9 @@ A step has a name, an agent, and does: what the agent has to do, written so that
 - browser: false if it doesn't need the web browser.
 A step can have only one of list, back and choices. back stays within the same repeated part. The last step belongs to "master", who tells the user what came out.
 
-Not possible yet: steps at the same time, lists inside of a repeated part, other flows as a step, and starting by itself at a certain time. Don't pretend otherwise: tell the user if they ask for it, and offer the nearest thing that works."""
+A flow doesn't say when it starts. If the user wants it to start by itself at set times, save the flow first, and then make a scheduled worker for it, see WORKERS.
+
+Not possible yet: steps at the same time, lists inside of a repeated part, and other flows as a step. Don't pretend otherwise: tell the user if they ask for it, and offer the nearest thing that works."""
 
 
 class FlowError(Exception):
@@ -71,11 +73,11 @@ class FlowError(Exception):
 # --- reading what an agent wrote ----------------------------------------------------
 
 
-def read(text: str) -> dict[str, Any]:
+def read(text: str, what: str = "flow") -> dict[str, Any]:
     """The JSON object in a reply, with or without a code block around it."""
     start = (text or "").find("{")
     if start < 0:
-        raise FlowError("There was no JSON object. Put the flow, from { to }, on the lines after the command.")
+        raise FlowError(f"There was no JSON object. Put the {what}, from {{ to }}, on the lines after the command.")
     try:
         data, _ = json.JSONDecoder(strict=False).raw_decode(text[start:])
     except json.JSONDecodeError as exc:
@@ -94,7 +96,7 @@ def slug(text: str, taken: set[str]) -> str:
     return out
 
 
-class _Check:
+class Check:
     """Goes through what was written once, and notes everything that is wrong with it."""
 
     def __init__(self) -> None:
@@ -188,7 +190,7 @@ class _Check:
 
 def check(data: Any, team: set[str], gone: set[str] = frozenset()) -> dict[str, Any]:
     """The flow in the form flows.py works with. team: the agents a step can name without bringing them along. gone: those the user removed."""
-    it = _Check()
+    it = Check()
     if not isinstance(data, dict):
         raise FlowError("The flow has to be one JSON object.")
     it.keys(data, FLOW_KEYS, "The flow")
@@ -250,7 +252,7 @@ def _free(name: str, steps: list[dict[str, Any]]) -> str:
     return f"{name} {n}" if n > 1 else name
 
 
-def _links(flow: dict[str, Any], it: _Check) -> None:
+def _links(flow: dict[str, Any], it: Check) -> None:
     """Where steps point to others: the names become ids, and each has to point to one that comes before it."""
     order = flows.flat(flow)
     own = {step["id"]: step for one in flow["steps"] for step in (one["steps"] if one.get("each") else [one])}
@@ -271,13 +273,13 @@ def _links(flow: dict[str, Any], it: _Check) -> None:
             _reach(flow, part, f"The part for each {part['each']}", it)
 
 
-def _reach(flow: dict[str, Any], step: dict[str, Any], where: str, it: _Check) -> None:
+def _reach(flow: dict[str, Any], step: dict[str, Any], where: str, it: Check) -> None:
     one = flows.decider(flow, step)
     if not one:
         it.wrong.append(f"{where}: \"when\" needs an earlier step that can choose {' or '.join(json.dumps(word, ensure_ascii=False) for word in step['when'])}, in exactly these words.")
 
 
-def _agents(given: Any, out: dict[str, Any], order: list[dict[str, Any]], team: set[str], gone: set[str], it: _Check) -> None:
+def _agents(given: Any, out: dict[str, Any], order: list[dict[str, Any]], team: set[str], gone: set[str], it: Check) -> None:
     if given is not None and not isinstance(given, dict):
         it.wrong.append("The flow: \"agents\" has to be an object, with a role and instructions for each name.")
         return

@@ -82,6 +82,18 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(kill["agent"], "tester")
         self.assertEqual(kill["command"], "KILL")
 
+    def test_commands_about_workers(self) -> None:
+        read = commands.parse_chat_reply
+        self.assertEqual([(got["kind"], got["target"]) for got in (read("WORKERS"), read("Let me look.\n\n**WORKERS** `Morning-Mail`"))], [("workers", ""), ("workers", "morning-mail")])
+        for text in ("WORKERS are busy today", "Workers", "SAVEWORKER is a command", "WORKERS mail: it is on"):
+            self.assertIsNone(read(text), text)
+        for text in ("SAVEWORKER\n{\"name\": \"x\"}", "SAVEWORKER {\"name\": \"x\"}", "Here:\nSAVEWORKER:\n```json\n{\"name\": \"x\"}\n```"):
+            self.assertEqual(read(text)["kind"], "saveworker", text)
+            self.assertIn('{"name": "x"}', read(text)["text"])
+        # They need a chat, where the user sees the card.
+        self.assertNotIn("WORKERS", commands.protocol_text())
+        self.assertIn("SAVEWORKER", commands.protocol_text(chat=True))
+
     def test_renamed_command_still_runs_the_same_action(self) -> None:
         items = commands.load_commands()
         for item in items:
