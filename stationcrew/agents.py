@@ -1196,7 +1196,7 @@ def flatten_prompt(text: str) -> str:
     return re.sub(r"\s*[\r\n]\s*", " ", text).strip()
 
 
-def skill_roots() -> list[tuple[Path, set[str]]]:
+def skill_roots(project: Path | None = None) -> list[tuple[Path, set[str]]]:
     home = Path.home()
     roots: list[tuple[Path, set[str]]] = [
         (ROOT / "skills", {"claude", "codex", "cursor"}),
@@ -1210,7 +1210,7 @@ def skill_roots() -> list[tuple[Path, set[str]]]:
     ]
     for item in load_config().get("skill_dirs", []):
         roots.append((Path(item), {"claude", "codex", "cursor"}))
-    project = current_project()
+    project = project or current_project()
     if project is not None:
         roots.extend(
             [
@@ -1263,9 +1263,10 @@ def parse_skill(skill_md: Path) -> dict[str, str]:
     }
 
 
-def list_skills(runtime: str | None = None) -> list[dict[str, str]]:
+def list_skills(runtime: str | None = None, project: str | None = None) -> list[dict[str, str]]:
+    """The user's own skills, and those in the project's folder."""
     found: dict[str, dict[str, str]] = {}
-    for root, runtimes in skill_roots():
+    for root, runtimes in skill_roots(Path(project) if project else None):
         if runtime and runtime not in runtimes:
             continue
         if not root.exists():
@@ -1303,6 +1304,8 @@ def sync_skills(agent: dict[str, Any]) -> None:
         dest = dest_root / skill["name"]
         if dest.exists() or not src.exists():
             continue
+        if dest.is_symlink():
+            dest.unlink()  # the skill it led to was moved or removed
         try:
             os.symlink(src, dest, target_is_directory=True)
         except OSError:
@@ -1647,12 +1650,12 @@ def live_with_role(roster: dict[str, dict[str, Any]], role: str) -> str | None:
 def role_prompt(agent: dict[str, Any], prompt: str) -> str:
     instructions = flatten_prompt(agent.get("instructions") or "")
     extra = f" Role instructions: {instructions}" if instructions else ""
-    skills = list_skills(agent["runtime"])
+    chat = chats.get_chat(agent["chat"]) if agent.get("chat") else {}
+    skills = list_skills(agent["runtime"], chat.get("project"))
     skill_text = ""
     if skills:
         names = ", ".join(skill["name"] for skill in skills)
         skill_text = f" Available skills: {names}. Use a skill when the task matches it."
-    chat = chats.get_chat(agent["chat"]) if agent.get("chat") else {}
     folders = chat_folders(chat) if chat else []
     group = chat.get("group") if chat and find_project(load_config(), chat.get("group")) else ""
     # The folder of the agent's task. One taken out of the project meanwhile no longer counts.

@@ -20,17 +20,17 @@ export function form({ title, body, yes, off }) {
     box.showModal();
   });
 }
-// One of several: items are {icon, label, title}. Resolves to the picked one, or to null.
+// One of several: items are {icon, label, title, off}. Resolves to the picked one, or to null.
 export function choose({ title, body, items }) {
   return new Promise((resolve) => {
     let picked = null;
     const box = el("dialog", { class: "dlg", "aria-labelledby": "dialog-title", onclose: () => { box.remove(); resolve(picked); } },
       el("form", { method: "dialog" }, el("h2", { id: "dialog-title" }, title), body ? el("p", { class: "mute" }, body) : null,
-        el("ul", { class: "rows choice" }, ...items.map((item) => el("li", {}, el("button", { type: "button", title: item.title, onclick: () => { picked = item; box.close(); } }, icon(item.icon), el("span", { class: "el grow" }, item.label))))),
+        el("ul", { class: "rows choice" }, ...items.map((item) => el("li", {}, el("button", { type: "button", title: item.title, disabled: item.off, onclick: () => { picked = item; box.close(); } }, icon(item.icon), el("span", { class: "el grow" }, item.label))))),
         el("div", { class: "row end" }, el("button", { class: "tb" }, t("app.cancel")))));
     document.body.append(box);
     box.showModal();
-    box.querySelector(".rows button").focus();
+    box.querySelector(".rows button:enabled")?.focus();
   });
 }
 export function ask({ title, body, yes, no, bad, label, value, stem, max = 120 }) {

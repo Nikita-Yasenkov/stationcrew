@@ -1,22 +1,34 @@
-"""Every installed skill in one catalog, and safe edits to the ones the user owns."""
+"""Every installed skill in one catalog, safe edits to the ones the user owns, and moving them between projects."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import re
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from . import agents
+from . import explorer
+from . import programs
 from . import team
 
+# Skills that come with stationcrew. No provider looks here, so each is only used where the user copies it to.
+BUNDLED = Path(__file__).with_name("bundled")
+EVERYONE = {"claude", "codex", "cursor"}
 FILE_LIMIT = 400
 VIEW_LIMIT = 300_000
 # The last scan, so opening one skill does not read all of them again.
 LAST: dict[str, dict[str, Any]] = {}
+PLAIN_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+LOCK = threading.Lock()
+# How to take back a move or a copy, by the skill's id in its new place.
+PLACED: dict[str, dict[str, Any]] = {}
 
 
 class SkillError(Exception):
@@ -35,10 +47,9 @@ def _plugin_roots(home: Path) -> list[tuple[str, Path]]:
 def _roots() -> list[dict[str, Any]]:
     """Where skills live. Folders that a tool overwrites on update are read-only here."""
     home = Path.home()
-    everyone = {"claude", "codex", "cursor"}
 
-    def root(path: Path, group: str, runtimes: set[str], locked: str = "", prefix: str = "") -> dict[str, Any]:
-        return {"path": path, "group": group, "runtimes": runtimes, "locked": locked, "prefix": prefix}
+    def root(path: Path, group: str, runtimes: set[str], locked: str = "", prefix: str = "", base: Path = home) -> dict[str, Any]:
+        return {"path": path, "group": group, "runtimes": runtimes, "locked": locked, "prefix": prefix, "base": base}
 
     found = [
         root(home / ".claude" / "skills" / "synced", "Synced from claude.ai", {"claude"}, "Synced from claude.ai, so changes made here would be overwritten."),
@@ -50,21 +61,39 @@ def _roots() -> list[dict[str, Any]]:
         root(home / ".cursor" / "skills", "Yours", {"cursor"}),
         root(home / ".codex" / "skills", "Yours", {"codex"}),
     ]
-    bases = [(agents.ROOT, "Controller"), (agents.current_project(), "Project")]
-    for base, label in bases:
-        if base:
-            group = f"{label}: {base.name}"
-            found.append(root(base / ".claude" / "skills", group, {"claude"}))
-            found.append(root(base / ".agents" / "skills", group, {"codex", "cursor"}))
-            found.append(root(base / ".cursor" / "skills", group, {"cursor"}))
-    found.append(root(agents.ROOT / "skills", f"Controller: {agents.ROOT.name}", everyone))
+    for base, group in [(agents.ROOT, f"Controller: {agents.ROOT.name}"), *((Path(path), f"Project: {name}") for path, name in _projects())]:
+        found.append(root(base / ".claude" / "skills", group, {"claude"}, base=base))
+        found.append(root(base / ".agents" / "skills", group, {"codex", "cursor"}, base=base))
+        found.append(root(base / ".cursor" / "skills", group, {"cursor"}, base=base))
+    found.append(root(agents.ROOT / "skills", f"Controller: {agents.ROOT.name}", EVERYONE, base=agents.ROOT))
     for item in agents.load_config().get("skill_dirs", []):
         path = Path(item)
         owner = next((part for part in reversed(path.parts) if part != "skills" and not part.startswith(".")), path.name)
-        found.append(root(path, f"Shared folder: {owner}", everyone))
+        found.append(root(path, f"Shared folder: {owner}", EVERYONE, base=path))
+    found.append(root(BUNDLED, "Comes with stationcrew", set(), "Copy it to a project, or to all of them, to use it and change it.", base=BUNDLED))
     for name, path in _plugin_roots(home):
-        found.append(root(path, f"Plugin: {name}", {"claude"}, f"Part of the {name} plugin, which overwrites it on update.", name))
+        found.append(root(path, f"Plugin: {name}", {"claude"}, f"Part of the {name} plugin, which overwrites it on update.", name, path))
     return found
+
+
+def _projects() -> list[tuple[str, str]]:
+    """The folders the user works in, with their names."""
+    paths = [item["path"] for item in agents.list_folders()["folders"] if item["exists"]]
+    return list(zip(paths, agents.folder_names(paths)))
+
+
+def _folders(root: Path) -> list[Path]:
+    """Every folder with a skill. rglob passes over symbolic links, so linked skills are looked up on their own."""
+    found = {path.parent for path in root.rglob("SKILL.md") if ".trash" not in path.parts}
+    try:
+        found |= {path for path in root.iterdir() if path.is_symlink() and (path / "SKILL.md").is_file()}
+    except OSError:
+        pass
+    return sorted(found)
+
+
+def _key(skill_md: Path) -> str:
+    return hashlib.sha1(os.path.normcase(str(skill_md)).encode()).hexdigest()[:12]
 
 
 def _scan() -> dict[str, dict[str, Any]]:
@@ -73,19 +102,19 @@ def _scan() -> dict[str, dict[str, Any]]:
     for root in _roots():
         if not root["path"].is_dir():
             continue
-        for skill_md in sorted(root["path"].rglob("SKILL.md")):
-            if ".trash" in skill_md.parts:
-                continue
+        for folder in _folders(root["path"]):
+            skill_md = folder / "SKILL.md"
             try:
                 real = skill_md.resolve(strict=True)
                 info = agents.parse_skill(skill_md)
             except OSError:
                 continue
-            key = hashlib.sha1(os.path.normcase(str(real)).encode()).hexdigest()[:12]
+            key = _key(real)
             if key in found:
                 # A nested root repeats its parent's files; only a separate link adds a tool.
                 if root["path"].resolve() not in found[key]["root"].parents:
                     found[key]["runtimes"] |= root["runtimes"]
+                    found[key]["at"].append((root, folder))
                 continue
             found[key] = {
                 "id": key,
@@ -96,14 +125,17 @@ def _scan() -> dict[str, dict[str, Any]]:
                 "locked": root["locked"],
                 "file": real,
                 "root": root["path"].resolve(),
+                "at": [(root, folder)],
             }
+    for item in found.values():
+        item["stays"] = _stays(item)
     LAST.clear()
     LAST.update(found)
     return found
 
 
 def _public(item: dict[str, Any]) -> dict[str, Any]:
-    out = {key: item[key] for key in ("id", "name", "description", "group", "locked")}
+    out = {key: item[key] for key in ("id", "name", "description", "group", "locked", "stays")}
     return {**out, "runtimes": sorted(item["runtimes"]), "path": str(item["file"].parent)}
 
 
@@ -185,3 +217,160 @@ def save(skill_id: str, text: str, version: str) -> dict[str, Any]:
         Path(tmp).unlink(missing_ok=True)
         raise SkillError(f"Could not save the skill: {exc}") from exc
     return detail(skill_id)
+
+
+# --- moving and copying ------------------------------------------------------
+#
+# In its new place a skill is found by the tools that found it before. Its files are there once; if Claude Code
+# needs it besides others, it gets a link in .claude/skills, as the skills installer makes them.
+
+
+def _is_link(path: Path) -> bool:
+    try:
+        os.readlink(path)  # Also reads Windows junctions, which is_symlink() doesn't count.
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _direct(place: Path, folder: Path) -> bool:
+    """Whether the skill's own files are in this place, not a link to them."""
+    return place.parent.resolve() / place.name == folder
+
+
+def _stays(item: dict[str, Any]) -> str:
+    """Why a skill can't be moved away, or nothing when it can."""
+    folder = item["file"].parent
+    locked = next((root["locked"] for root, _ in item["at"] if root["locked"]), "")
+    if locked:
+        return locked
+    own = next((root for root, place in item["at"] if _direct(place, folder) and place != root["path"]), None)
+    if not own or item["file"].name != "SKILL.md":
+        return f"Its files are in {folder}, outside the folders where agents look for skills."
+    for root, place in item["at"]:
+        if not _direct(place, folder) and (root["base"] != own["base"] or not _is_link(place)):
+            return f"{root['path']} has a link to it, which would stop working."
+    return ""
+
+
+def _folder_name(item: dict[str, Any]) -> str:
+    """What to call the folder. A plugin can be one skill, and its own folder is then named after a version."""
+    folder, name = item["file"].parent, item["name"].rsplit(":", 1)[-1]
+    return name if folder == item["root"] and PLAIN_NAME.fullmatch(name) else folder.name
+
+
+def _has(base: Path, name: str) -> bool:
+    return any(os.path.lexists(base / tool / "skills" / name) for tool in (".agents", ".claude", ".cursor", ".codex"))
+
+
+def places(skill_id: str) -> list[dict[str, Any]]:
+    """Where a skill can go: to all projects, which is the user's own folder and has no path here, or to one of them."""
+    item = _find(skill_id)
+    name, home, here = _folder_name(item), Path.home(), {root["base"] for root, _ in item["at"]}
+    bases = [("", "", home), *((path, label, Path(path)) for path, label in _projects() if Path(path) != home)]
+    return [{"path": path, "name": label, "taken": base in here or _has(base, name)} for path, label, base in bases]
+
+
+def _link(folder: Path, link: Path) -> bool:
+    """False if the link isn't needed, because .claude/skills as a whole already leads to the skill."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(link):
+        return False
+    try:
+        where = os.path.relpath(folder.resolve(), link.parent.resolve())  # still right after the project is moved or cloned
+    except ValueError:  # on another drive
+        where = str(folder)
+    try:
+        os.symlink(where, link, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(folder.resolve()), str(link))  # Without Developer Mode, Windows allows only these.
+    return True
+
+
+def _carry(source: Path, target: Path, keep: bool) -> None:
+    """Move a skill's folder, or copy it if the original is to be kept."""
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not keep:
+            explorer._movable(source)
+            try:
+                os.rename(source, target)
+                return
+            except OSError as exc:
+                if exc.errno != 18 and getattr(exc, "winerror", 0) != 17:  # 18, 17: it is on another drive
+                    raise
+        explorer._make_copy(source, target)
+    except OSError as exc:  # shutil.Error is one too, with a list of what failed
+        raise SkillError(f"Can’t {'copy' if keep else 'move'} {source.name}: {exc.strerror or 'some of its files can’t be read'}") from exc
+    if not keep:
+        try:
+            programs.trash(source)
+        except programs.ProgramError:
+            explorer._remove(target)
+            raise
+
+
+def place(skill_id: str, to: str, keep: bool) -> dict[str, str]:
+    """Move or copy a skill to one of the user's folders, or to all projects. Nothing that is there is ever replaced."""
+    with LOCK:
+        item = _scan().get(skill_id)
+        if not item:
+            raise SkillError("This skill is no longer installed. Reload the list.")
+        base, source, name, tools = Path(agents.known_folder(to) or Path.home()), item["file"].parent, _folder_name(item), item["runtimes"] or EVERYONE
+        if item["file"].name != "SKILL.md":
+            raise SkillError(f"Its SKILL.md is a link to {item['file']}, so it can’t be moved or copied here.")
+        if item["stays"] and not keep:
+            raise SkillError(f"This skill can only be copied. {item['stays']}")
+        if not base.is_dir():
+            raise SkillError(f"The folder is missing: {base}")
+        if _has(base, name):
+            raise SkillError(f"There is already a skill called {name} in {base}.")
+        if base.resolve().is_relative_to(source):
+            raise SkillError(f"{base.name} is inside this skill’s own folder.")
+        spot = ".claude" if tools == {"claude"} else ".cursor" if tools == {"cursor"} else ".agents"
+        target, link = base / spot / "skills" / name, base / ".claude" / "skills" / name
+        old = [] if keep else list(dict.fromkeys(path for _, path in item["at"] if _is_link(path)))
+        _carry(source, target, keep)
+        try:
+            made = [link] if "claude" in tools and link != target and _link(target, link) else []
+        except OSError as exc:
+            explorer._remove(target) if keep else _carry(target, source, False)
+            raise SkillError(f"Can’t make the link that Claude Code needs in {link.parent}: {exc.strerror or exc}") from exc
+        for path in old:
+            with contextlib.suppress(OSError):  # A link that leads nowhere does no harm.
+                os.unlink(path)
+        new = _key(target.resolve() / "SKILL.md")
+        PLACED[new] = {"from": source, "to": target, "keep": keep, "made": made, "old": old}
+        _scan()
+        return {"id": new}
+
+
+def back(skill_id: str) -> dict[str, str]:
+    """Take back a move, or put a copy into the trash."""
+    with LOCK:
+        was = PLACED.get(skill_id)
+        if not was or not was["to"].is_dir():
+            raise SkillError("This can’t be undone any more.")
+        source, target = was["from"], was["to"]
+        if was["keep"]:
+            programs.trash(target)
+        elif os.path.lexists(source):
+            raise SkillError(f"There is a new {source.name} in {source.parent}, so this can’t be undone.")
+        else:
+            _carry(target, source, False)
+        del PLACED[skill_id]
+        try:
+            for link in was["made"]:
+                if _is_link(link):
+                    os.unlink(link)
+            for link in was["old"]:
+                _link(source, link)
+        except OSError as exc:
+            raise SkillError(f"The skill is back, but not its link for Claude Code: {exc.strerror or exc}") from exc
+        finally:
+            _scan()
+        return {"id": _key(source / "SKILL.md")}

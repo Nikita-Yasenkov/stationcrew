@@ -20,7 +20,7 @@ export const PAGES = {
 };
 const AGAIN = 5000;
 
-// tools: what the pages need from the rest of the app: project(), keyRows(), themes().
+// tools: what the pages need from the rest of the app: project(), keyRows(), themes(), and onSkills() after one was moved.
 export function manageArea({ onChange, tools }) {
   let area = "", tab = "", page = null, readAt = 0, reading = false, again = false;
   const title = el("h1", { tabindex: -1 }), mark = el("span", { class: "row" }), actions = el("div", { class: "row own" }), tabs = el("div", { class: "sub", role: "tablist" });

@@ -246,6 +246,11 @@ class SkillBody(BaseModel):
     version: str
 
 
+class SkillPlaceBody(BaseModel):
+    to: str = Field(default="", max_length=4096)  # One of the user's folders, or nothing for all projects.
+    keep: bool = False  # Copy it, and keep the original.
+
+
 class ImportBody(BaseModel):
     ids: list[str] = Field(min_length=1, max_length=500)
 
@@ -982,6 +987,21 @@ def post_catalog_skill(skill_id: str, body: SkillBody) -> dict:
     return skills.save(skill_id, body.text, body.version)
 
 
+@app.get("/api/catalog/{skill_id}/places")
+def get_catalog_places(skill_id: str) -> dict:
+    return {"places": skills.places(skill_id)}
+
+
+@app.post("/api/catalog/{skill_id}/place")
+def post_catalog_place(skill_id: str, body: SkillPlaceBody) -> dict:
+    return skills.place(skill_id, body.to, body.keep)
+
+
+@app.post("/api/catalog/{skill_id}/back")
+def post_catalog_back(skill_id: str) -> dict:
+    return skills.back(skill_id)
+
+
 @app.get("/api/agent-files")
 def get_agent_files() -> dict:
     return {"files": agent_files.catalog()}
@@ -1182,8 +1202,9 @@ def post_memory(body: MemoryBody) -> dict:
 
 
 @app.get("/api/skills")
-def get_skills(runtime: str | None = None) -> dict:
-    return {"skills": agents.list_skills(runtime)}
+def get_skills(runtime: str | None = None, project: str = "") -> dict:
+    known = project and any(item["path"] == project for item in agents.list_folders()["folders"])
+    return {"skills": agents.list_skills(runtime, project if known else None)}
 
 
 @app.post("/api/agents")
