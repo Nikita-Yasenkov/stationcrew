@@ -31,7 +31,7 @@ export function bell() {
     draw();
   }
   function open() {
-    const problem = el("p", { class: "bad", role: "alert" }), body = el("div", { class: "flat" });
+    const problem = el("p", { class: "bad", role: "alert" }), body = el("div", { class: "flat" }), ways = el("div", { class: "row end" }), close = el("button", { class: "tb" }, t("pane.close"));
     const act = (label, work, main) => el("button", { type: "button", class: `tb ${main ? "pri" : ""}`, onclick: async (e) => {
       const pressed = e.currentTarget;
       pressed.disabled = true;
@@ -44,13 +44,19 @@ export function bell() {
     function show() {
       body.replaceChildren(...(
         !able() ? (apple() ? [el("p", {}, t("push.home")), el("ol", { class: "ways" }, ...["push.home1", "push.home2", "push.home3", "push.home4"].map((text) => el("li", {}, t(text))))] : [el("p", {}, t("push.unable"))])
-        : on ? [el("p", {}, t("push.onText")), el("div", { class: "row wrap" }, act("push.try", async () => { await api("push/test", {}); toast(t("push.sent")); }), act("push.turnOff", turnOff))]
+        : on ? [el("p", {}, t("push.onText"))]
         : Notification.permission === "denied" ? [el("p", {}, t("push.denied"))]
-        : [el("p", {}, t("push.text")), el("p", { class: "mute" }, t("push.private")), el("div", {}, act("push.turnOn", turnOn, true))]), problem);
+        : [el("p", {}, t("push.text")), el("p", { class: "mute" }, t("push.private"))]), problem);
+      // All buttons are in one row.
+      const focused = ways.contains(document.activeElement);
+      ways.replaceChildren(...(!able() || (!on && Notification.permission === "denied") ? [close]
+        : on ? [act("push.turnOff", turnOff), el("span", { class: "grow" }), act("push.try", async () => { await api("push/test", {}); toast(t("push.sent")); }), close]
+        : [close, act("push.turnOn", turnOn, true)]));
+      if (focused) close.focus();
     }
     show();
     const box = el("dialog", { class: "dlg", "aria-labelledby": "dialog-title", onclose: () => { box.remove(); button.focus(); } },
-      el("form", { method: "dialog" }, el("h2", { id: "dialog-title" }, t("push.title")), body, el("div", { class: "row end" }, el("button", { class: "tb" }, t("pane.close")))));
+      el("form", { method: "dialog" }, el("h2", { id: "dialog-title", tabindex: -1, autofocus: true }, t("push.title")), body, ways));
     document.body.append(box);
     box.showModal();
   }

@@ -1020,6 +1020,46 @@ class DevicePageTests(PageTests):
         await self.browser.cdp.send("Runtime.evaluate", {"expression": "delete visualViewport.height; delete visualViewport.offsetTop; visualViewport.dispatchEvent(new Event('resize'))"}, phone.session)
         self.assertEqual(await phone.do("document.body.getBoundingClientRect().bottom"), 844)
 
+    async def test_an_iphone_that_leaves_the_page_moved(self) -> None:
+        """Since iOS 26 the page can stay moved up after the keyboard has closed: the top bar under the clock, a gap at the bottom."""
+        phone = await self.phone()
+        await phone.do("location.hash = '#/chat/1'")
+        await phone.until("document.querySelector('.comp form')?.checkVisibility()")
+
+        async def pretend(height: str, top: str, event: str = "visualViewport.dispatchEvent(new Event('resize'))") -> None:
+            code = f"for (const [name, value] of [['height', {height}], ['offsetTop', {top}]]) Object.defineProperty(visualViewport, name, {{ get: () => value, configurable: true }}); {event}"
+            await self.browser.cdp.send("Runtime.evaluate", {"expression": code}, phone.session)
+
+        place = "(() => { const box = document.body.getBoundingClientRect(); return [box.top, box.bottom]; })()"
+        rest = await phone.do(place)
+        self.assertEqual(rest, [0, 844])
+        await pretend("500", "60")
+        self.assertEqual(await phone.do(place), [60, 560])
+        # The keyboard is gone, and what the user sees still begins 54 further down.
+        await pretend("844", "54")
+        self.assertEqual(await phone.do(place), [54, 898])
+        self.assertEqual(await phone.do("getComputedStyle(document.documentElement).getPropertyValue('--low').trim() !== '0px'"), True)
+        # Later it is put back without telling. Leaving a field or coming back to the app looks again.
+        await pretend("844", "0", "dispatchEvent(new Event('focusout'))")
+        await phone.until(f"String({place}) === '0,844'")
+        # Or it is the page itself that was scrolled.
+        await self.browser.cdp.send("Runtime.evaluate", {"expression": "document.documentElement.style.height = '900px'; document.documentElement.style.overflow = 'visible'; document.body.style.overflow = 'visible'; scrollTo(0, 50)"}, phone.session)
+        await phone.until("scrollY === 0")
+
+    async def test_what_an_installed_page_has_at_its_top(self) -> None:
+        """iOS blurs the top of an installed page, unless something fixed, as wide as the page and in one color is there."""
+        phone = await self.phone()
+        strip = "(() => { const e = document.querySelector('.edge'), box = e.getBoundingClientRect(), style = getComputedStyle(e); return [style.display, style.position, box.top, box.width, box.height, style.backgroundColor === getComputedStyle(document.querySelector('.top')).backgroundColor, style.opacity, style.pointerEvents]; })()"
+        self.assertEqual((await phone.do(strip))[0], "none")
+        # A browser can't be told that it is installed, so the rules for that count here without it.
+        rules = "[...document.styleSheets].filter(e => e.href.includes('app.css')).flatMap(e => [...e.cssRules]).filter(e => e.media?.mediaText.includes('display-mode: standalone'))"
+        self.assertEqual(await phone.do(f"{rules}.map(e => {{ e.media.mediaText = '(pointer: coarse)'; }}).length"), 2)
+        for width, height, up in ((390, 844, 47), (844, 390, 0)):
+            await phone.size(width, height)
+            self.assertEqual(await phone.do(strip), ["block", "fixed", 0, width, up, True, "1", "none"], width)
+            # It covers only the clock, no button.
+            self.assertEqual(await phone.do(f"[...document.querySelectorAll('.top button')].filter(e => e.checkVisibility() && e.getBoundingClientRect().top < {up}).length"), 0)
+
     async def test_the_flow_on_the_phone(self) -> None:
         self.working.pop("1")
         self.flow()
@@ -1144,9 +1184,14 @@ class DevicePageTests(PageTests):
         await until("document.querySelectorAll('.cr').length === 4 && document.querySelector('.bell.off').innerText === 'Notifications are off'")
         await on_phone("document.querySelector('.bell').click()")
         await until("document.querySelector('dialog').innerText.includes('empty signal')")
+        buttons = "[...document.querySelectorAll('dialog button')].map(e => [e.innerText, Math.round(e.getBoundingClientRect().top), Math.round(e.getBoundingClientRect().height)])"
+        texts, tops, heights = zip(*await on_phone(buttons))
+        self.assertEqual((texts, len(set(tops)), len(set(heights))), (("Close", "Turn on"), 1, 1))
         await on_phone("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Turn on').click()")
         await until("document.querySelector('dialog').innerText.includes('You are told') && !document.querySelector('.bell.off')")
         self.assertEqual(list(outside.wanted().values()), [SERVICE])
+        texts, tops, heights = zip(*await on_phone(buttons))
+        self.assertEqual((texts, len(set(tops)), len(set(heights))), (("Turn off", "Send a test", "Close"), 1, 1))
         with mock.patch.object(push, "send") as send:
             await on_phone("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Send a test').click()")
             await self.wait_for(lambda: send.called)
