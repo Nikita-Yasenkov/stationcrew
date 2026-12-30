@@ -243,10 +243,16 @@ worker = {"date": "", "days": list(book.DAYS), "times": ["01:30", "02:30", "08:0
 def show(day):
     begin = datetime.fromisoformat(f"{day} 00:00").timestamp()
     print(*[int(slot.at - begin) // 60 for slot in book.slots(worker, begin, begin + 86000)])
-os.environ["TZ"] = "CST6CDT"
+noon = lambda day: datetime.fromisoformat(f"{day} 12:00").astimezone().utcoffset()
+# Windows takes the days when the clock changes from its own settings, whatever TZ says. GitHub's computers have none.
+changes = os.name != "nt" or noon("2027-03-13") != noon("2027-03-14")
+os.environ["TZ"] = "CST6CDT" if os.name == "nt" else "CST6CDT,M3.2.0/2,M11.1.0/2"
 book.fresh_zone()
-for day in ("2027-01-10", "2027-03-14", "2027-11-07"):
-    show(day)
+show("2027-01-10")
+print(changes)
+if changes:
+    show("2027-03-14")
+    show("2027-11-07")
 now = 1798650000.0
 print(datetime.fromtimestamp(now))
 os.environ["TZ"] = "TST-9"
@@ -255,12 +261,12 @@ print(datetime.fromtimestamp(now), book.coming(worker, now, 1)[0].name)
 """
         done = subprocess.run([sys.executable, "-c", code, str(ROOT)], capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.splitlines(), [
-            "90 150 480",
-            "90 150 420",  # 2:30 is 3:30 on that day, and both 8:00 are an hour nearer to midnight
-            "90 210 540",  # 1:30 is the first of two
-            "2026-12-30 11:00:00", "2026-12-31 02:00:00 2026-12-31 02:30",
-        ])
+        winter, changes, *days, before, after = done.stdout.splitlines()
+        self.assertEqual((winter, before, after), ("90 150 480", "2026-12-30 11:00:00", "2026-12-31 02:00:00 2026-12-31 02:30"))
+        if sys.platform != "win32":
+            self.assertEqual(changes, "True")
+        # In spring, 2:30 is 3:30, and both 8:00 are an hour nearer to midnight. In autumn, 1:30 is the first of two.
+        self.assertEqual(days, ["90 150 420", "90 210 540"] if changes == "True" else [])
 
 
 class WordsTests(unittest.TestCase):
