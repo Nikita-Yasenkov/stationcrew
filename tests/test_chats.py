@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -436,13 +437,31 @@ class ChatTests(unittest.TestCase):
         prompt = agents.role_prompt(agents.require_agent(f"master-c{chat['id']}"), "Which version?")
         self.assertIn("read its history", prompt)
 
+    def test_resuming_from_the_command_line_waits_for_the_agents(self) -> None:
+        """The command is a program of its own. When it ends, the turns it started would end with it."""
+        chat = agents.send_chat(None, "Build login")["id"]
+        agents.main(["pause"])
+        self.reply(f"master-c{chat}", "HANDOFF researcher: Look at login")
+        self.assertEqual(agents.active_loops()[0]["status"], "paused")
+        done: list[str] = []
+
+        def turn(name: str, prompt: str) -> None:
+            time.sleep(0.2)
+            done.append(name)
+            if name.startswith("researcher"):
+                agents.send_message(f"master-c{chat}", "Findings", source="loop", run=agents.new_run())  # the next one starts from the first
+
+        with mock.patch.object(agents, "guarded_turn", side_effect=lambda name, prompt, *_: turn(name, prompt)):
+            agents.main(["resume"])
+        self.assertEqual(done, [f"researcher-c{chat}", f"master-c{chat}"])
+
     def test_new_chats_start_in_the_folder_chosen_last(self) -> None:
         one, two, three = (self.root / name for name in ("one", "two", "three"))
         for folder in (one, two, three):
             folder.mkdir()
         chat = agents.send_chat(None, "Hi", str(one))["id"]
         self.reply(f"master-c{chat}", "DONE: Hello")
-        agents.set_project(two)  # the classic page and the command line
+        agents.set_project(two)  # the command line
         self.assertEqual(agents.default_folder(), str(two.resolve()))
         agents.set_default_folder(str(three))  # the new chat screen
         self.assertEqual(agents.default_folder(), str(three.resolve()))

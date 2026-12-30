@@ -3746,10 +3746,6 @@ def list_snapshots() -> list[dict[str, Any]]:
     return [snapshot_agent(name) for name, agent in team_agents().items() if not agent.get("killed")]
 
 
-def list_killed() -> list[dict[str, Any]]:
-    return [snapshot_agent(name) for name, agent in team_agents().items() if agent.get("killed")]
-
-
 def backfill_timeline() -> None:
     if team.TIMELINE_PATH.exists() and team.TIMELINE_PATH.stat().st_size:
         return
@@ -3772,39 +3768,6 @@ def backfill_timeline() -> None:
     records.sort(key=lambda item: item[1][1:9] if item[1].startswith("[") else "")
     for name, record in records:
         team.record_log_line(name, record)
-
-
-def chat_messages(name: str) -> list[dict[str, str]]:
-    require_agent(name)
-    path = log_path(name)
-    if not path.exists():
-        return []
-    records: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("[") and "] " in line:
-            records.append(line)
-        elif records:
-            records[-1] += "\n" + line
-        else:
-            records.append(line)
-    messages: list[dict[str, str]] = []
-    prefix = f"{name}: "
-    for record in records:
-        stamp = ""
-        text = record
-        if record.startswith("[") and "] " in record:
-            stamp, text = record[1:].split("] ", 1)
-        if text.startswith("YOU: "):
-            raw = text[5:]
-            marker = "User message:"
-            if marker in raw:
-                raw = raw.split(marker, 1)[1].strip()
-            messages.append({"role": "user", "text": raw, "at": stamp})
-        elif text.startswith(prefix):
-            messages.append({"role": "assistant", "text": text[len(prefix) :], "at": stamp})
-        elif text.startswith(("ERROR:", "HANDOFF ", "RESULT ", "LOOP ", "CREATE ")):
-            messages.append({"role": "system", "text": text, "at": stamp})
-    return messages
 
 
 def create_agent(
@@ -3986,11 +3949,10 @@ def main(argv: list[str]) -> None:
         dispatch(argv)
     except AgentError as exc:
         raise SystemExit(str(exc)) from exc
-    # One-shot send returns immediately; wait so the turn can finish when
-    # the caller wants a completed run. Status/kill stay instant.
-    if argv[0] == "send":
-        name = argv[1]
-        worker = WORKERS.get(name)
-        if worker:
-            worker.join()
-            show_status(name)
+    # Turns run in this process, so they would end with it. Each one can start the next.
+    if any(worker.is_alive() for worker in list(WORKERS.values())):
+        print("Agents are working. Keep this open until they are done.", flush=True)
+    while running := next((worker for worker in list(WORKERS.values()) if worker.is_alive()), None):
+        running.join()
+    if argv[0] == "send" and argv[1] in WORKERS:
+        show_status(argv[1])

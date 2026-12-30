@@ -108,8 +108,8 @@ class FileTests(unittest.TestCase):
             self.assertIn("default-src 'self'", page.headers["content-security-policy"])
             self.assertIn("/static/app/main.js", page.text)
             self.assertEqual(client.get("/static/app/main.js").headers["cache-control"], "no-cache")
-            self.assertEqual(client.get("/workspace").headers["location"], "/")
-            self.assertEqual(client.get("/old").content, (APP.parent / "next.html").read_bytes())
+            for earlier in ("/workspace", "/old", "/classic"):
+                self.assertEqual(client.get(earlier).headers["location"], "/")
 
 
 @unittest.skipUnless(has_browser(), "needs Chrome or Edge")

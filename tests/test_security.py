@@ -29,8 +29,8 @@ class ServerAccessTests(unittest.TestCase):
         self.state = Path(tmp.name)
         for patch in (
             mock.patch.object(agents, "STATE_DIR", self.state),
-            mock.patch.object(agents, "stop_loop"),
-            mock.patch.object(agents, "loop_snapshot", return_value={}),
+            mock.patch.object(agents, "set_restart_silent"),
+            mock.patch.object(agents, "load_config", return_value={}),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -42,16 +42,16 @@ class ServerAccessTests(unittest.TestCase):
         self.assertEqual((reply.status_code, reply.headers["location"]), (303, "/"))
         self.assertIn("httponly", reply.headers["set-cookie"].lower())
 
-    def stop(self, **headers: str) -> int:
-        return self.client.post("/api/loop/stop", headers=headers).status_code
+    def change(self, **headers: str) -> int:
+        return self.client.post("/api/settings/restart_silent", json={"value": True}, headers=headers).status_code
 
     def test_the_access_link_signs_a_browser_in(self) -> None:
         self.assertEqual(self.client.get("/").status_code, 401)
-        self.assertEqual(self.stop(), 401)
-        agents.stop_loop.assert_not_called()
+        self.assertEqual(self.change(), 401)
+        agents.set_restart_silent.assert_not_called()
         self.sign_in()
         self.assertEqual(self.client.get("/").status_code, 200)
-        self.assertEqual(self.stop(origin=HERE), 200)
+        self.assertEqual(self.change(origin=HERE), 200)
 
     def test_wrong_or_missing_tokens_are_refused(self) -> None:
         for given in ("", "wrong", "é"):
@@ -62,17 +62,17 @@ class ServerAccessTests(unittest.TestCase):
     def test_other_websites_are_blocked_even_when_signed_in(self) -> None:
         self.sign_in()
         for origin in ("https://evil.example", "null", "http://127.0.0.1:3000", "http://localhost:8765"):
-            self.assertEqual(self.stop(origin=origin), 403, origin)
+            self.assertEqual(self.change(origin=origin), 403, origin)
         for site in ("cross-site", "same-site"):
-            self.assertEqual(self.client.get("/api/loop/none", headers={"sec-fetch-site": site}).status_code, 403)
-        agents.stop_loop.assert_not_called()
+            self.assertEqual(self.client.get("/api/none", headers={"sec-fetch-site": site}).status_code, 403)
+        agents.set_restart_silent.assert_not_called()
         # Following a link to the page is fine.
         self.assertEqual(self.client.get("/", headers={"sec-fetch-site": "cross-site"}).status_code, 200)
 
     def test_a_domain_pointed_at_this_computer_is_blocked(self) -> None:
         self.sign_in()
         for host in ("evil.example:8765", "127.0.0.1.evil.example", "", "[bad"):
-            self.assertEqual(self.stop(host=host), 403, host)
+            self.assertEqual(self.change(host=host), 403, host)
 
     def test_token_is_kept_and_never_empty(self) -> None:
         first = security.token()

@@ -272,33 +272,11 @@ def service_worker() -> Response:
 
 
 @app.get("/workspace")
-def workspace() -> RedirectResponse:
-    """Where the page was while it was being built."""
-    return RedirectResponse("/")
-
-
 @app.get("/old")
-def old_page() -> FileResponse:
-    """The page before the workspace. It stays until the user no longer needs it."""
-    return FileResponse(STATIC / "next.html")
-
-
 @app.get("/classic")
-def classic() -> FileResponse:
-    return FileResponse(STATIC / "index.html")
-
-
-@app.get("/api/agents")
-def get_agents() -> dict:
-    project = agents.current_project()
-    return {
-        "agents": agents.list_snapshots(),
-        "killed": agents.list_killed(),
-        "project": str(project) if project else None,
-        "loop": agents.loop_snapshot(),
-        "memory": agents.team.read_memory(),
-        "team_root": str(agents.team.team_root()),
-    }
+def earlier_pages() -> RedirectResponse:
+    """For bookmarks: where this page was while it was being built, and the two it replaced."""
+    return RedirectResponse("/")
 
 
 @app.exception_handler(agents.AgentError)
@@ -835,74 +813,6 @@ def post_preset_remove(name: str, body: FlagBody) -> dict:
     return {"ok": True}
 
 
-@app.post("/api/loop/stop")
-def stop_loop() -> dict:
-    agents.stop_loop("stopped from UI", outcome="stopped")
-    return {"loop": agents.loop_snapshot()}
-
-
-@app.post("/api/loop/pause")
-def pause_loop() -> dict:
-    try:
-        agents.pause_loop()
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-    return {"loop": agents.loop_snapshot()}
-
-
-@app.post("/api/loop/resume")
-def resume_loop() -> dict:
-    try:
-        agents.unpause_loop()
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-    return {"loop": agents.loop_snapshot()}
-
-
-@app.post("/api/loop/interrupt")
-def interrupt_loop(body: SendBody) -> dict:
-    try:
-        agents.interrupt_loop(body.message)
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-    return {"loop": agents.loop_snapshot()}
-
-
-@app.get("/api/timeline")
-def get_timeline() -> dict:
-    return {
-        "events": agents.team.read_timeline(),
-        "messages": agents.team.thread_messages(),
-    }
-
-
-@app.get("/api/master")
-def get_master() -> dict:
-    orchestrator = agents.find_orchestrator()
-    skills = []
-    if orchestrator:
-        skills = agents.list_skills(agents.require_agent(orchestrator)["runtime"])
-    return {
-        "orchestrator": orchestrator,
-        "messages": agents.team.thread_messages(),
-        "skills": skills,
-        "loop": agents.loop_snapshot(),
-    }
-
-
-@app.post("/api/master")
-def post_master(body: SendBody) -> dict:
-    try:
-        agents.send_master(body.message)
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-    return {
-        "orchestrator": agents.find_orchestrator(),
-        "messages": agents.team.thread_messages(),
-        "loop": agents.loop_snapshot(),
-    }
-
-
 @app.get("/api/commands")
 def get_commands() -> dict:
     try:
@@ -945,14 +855,6 @@ def post_memory(body: MemoryBody) -> dict:
     return {"text": agents.team.write_memory(body.text, *where), "path": str(agents.team.memory_path(*where))}
 
 
-@app.post("/api/project/pick")
-def pick_project() -> dict:
-    try:
-        return agents.pick_project_folder()
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
 @app.get("/api/skills")
 def get_skills(runtime: str | None = None) -> dict:
     return {"skills": agents.list_skills(runtime)}
@@ -973,66 +875,6 @@ def post_agent(body: CreateAgentBody) -> dict:
     except agents.AgentError as exc:
         raise api_error(exc) from exc
     return {"agent": agent}
-
-
-@app.get("/api/agents/{name}")
-def get_agent(name: str) -> dict:
-    try:
-        agent = agents.snapshot_agent(name)
-        return {
-            "agent": agent,
-            "messages": agents.chat_messages(name),
-            "skills": agents.list_skills(agent["runtime"]),
-        }
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
-@app.post("/api/agents/{name}/start")
-def start_agent(name: str) -> dict:
-    try:
-        agents.start_agent(name, reopen_terminal=False)
-        return {"agent": agents.snapshot_agent(name)}
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
-@app.post("/api/agents/{name}/send")
-def send_agent(name: str, body: SendBody) -> dict:
-    try:
-        agents.send_message(name, body.message)
-        return {
-            "agent": agents.snapshot_agent(name),
-            "messages": agents.chat_messages(name),
-        }
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
-@app.post("/api/agents/{name}/kill")
-def kill_agent(name: str) -> dict:
-    try:
-        agents.kill_agent(name)
-        return {"ok": True, "name": name}
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
-@app.post("/api/agents/{name}/restore")
-def restore_agent(name: str) -> dict:
-    try:
-        return {"agent": agents.restore_agent(name)}
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
-
-
-@app.post("/api/agents/{name}/respawn")
-def respawn_agent(name: str) -> dict:
-    try:
-        agents.respawn_agent(name)
-        return {"agent": agents.snapshot_agent(name)}
-    except agents.AgentError as exc:
-        raise api_error(exc) from exc
 
 
 # --- terminals ---
