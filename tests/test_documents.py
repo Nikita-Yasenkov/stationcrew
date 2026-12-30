@@ -883,7 +883,7 @@ class WordPageTests(PdfPageTests):
         self.assertIn("You changed this file here", await self.js("document.querySelector('.bars').innerText"))
         # With the button, for the keyboard and phones. The arrows go on to the next paragraph and save on the way.
         await self.js("[...document.querySelectorAll('.pdf-tools .tb')].find(e => e.innerText === 'Change text').click()")
-        await self.until(f"{field}.value === 'The slow fox'")
+        await self.until(f"{field}.value === 'The slow fox' && !document.querySelector('.word-bar').hidden")
         await self.js("document.querySelector('.word-bar [name=after]').click()")
         await self.until(f"{field}.value === 'Second'")
         await self.js(f"{field}.value = 'Third'")
