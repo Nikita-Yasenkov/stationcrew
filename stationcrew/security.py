@@ -73,12 +73,16 @@ def _from_other_site(request: Request) -> bool:
 
 def socket_allowed(socket: WebSocket) -> bool:
     """The same checks for a live connection, which the guard below does not see."""
+    if socket.scope.get("outside"):
+        return True  # outside.py checked it
     host = socket.headers.get("host", "")
     own_page = socket.headers.get("origin") in {f"http://{host}", f"https://{host}"}
     return _host_is_local(host) and own_page and _matches(socket.cookies.get(COOKIE))
 
 
 async def guard(request: Request, call_next) -> Response:
+    if request.scope.get("outside"):
+        return await call_next(request)  # Came through the other door, where outside.py checked it with its own rules.
     # A website can point its own domain at 127.0.0.1; its Host header gives it away.
     if not _host_is_local(request.headers.get("host", "")):
         return JSONResponse(status_code=403, content={"detail": "This server only answers on this computer."})

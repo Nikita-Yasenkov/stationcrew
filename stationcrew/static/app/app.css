@@ -247,6 +247,10 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .dlg form { display: flex; flex-direction: column; gap: 14px; }
 .dlg h2 { font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
 .end { justify-content: flex-end; flex-wrap: wrap; }
+.pairing { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.pairing[hidden] { display: none; }
+.pairing .qr { width: 240px; max-width: 100%; height: auto; border-radius: 8px; }
+.pairing .code { font-size: 22px; letter-spacing: .12em; user-select: all; }
 .veil { position: absolute; inset: 0; z-index: 20; background: var(--shade); }
 
 /* beside the chat, the list can be folded */

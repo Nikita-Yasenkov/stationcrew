@@ -28,6 +28,7 @@ from . import files
 from . import launch
 from . import security
 from . import mcps
+from . import outside
 from . import programs
 from . import providers
 from . import runs
@@ -68,7 +69,9 @@ async def lifespan(app: FastAPI):
     views.tidy()
     voice.begin()
     variables.begin()
+    await outside.door.start(app)
     yield
+    await outside.door.stop()
     await asyncio.to_thread(voice.close)
     await app.state.terminals.stop()
     await app.state.browser.stop()
@@ -294,6 +297,7 @@ def earlier_pages() -> RedirectResponse:
 @app.exception_handler(programs.ProgramError)
 @app.exception_handler(terminals.TerminalError)
 @app.exception_handler(variables.VariableError)
+@app.exception_handler(outside.OutsideError)
 def user_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
@@ -309,7 +313,7 @@ def get_chats() -> dict:
     project = agents.current_project()
     shared = getattr(app.state, "browser", None)
     browsing = sorted({space.chat for space in list(shared.spaces.values()) if space.pages}) if shared else []
-    return {"version": VERSION, "chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
+    return {"version": VERSION, "outside": outside.door.open, "chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
 
 
 @app.get("/api/settings")
@@ -321,6 +325,35 @@ def get_settings() -> dict:
 def post_restart_silent(body: FlagBody) -> dict:
     agents.set_restart_silent(body.value)
     return get_settings()
+
+
+# The user's other devices. None of this is on the list in outside.py, so it only works on this computer.
+@app.get("/api/outside")
+def get_outside() -> dict:
+    return outside.status()
+
+
+@app.post("/api/outside")
+async def post_outside(body: FlagBody) -> dict:
+    await outside.door.turn(app, body.value)
+    return outside.status()
+
+
+@app.post("/api/outside/code")
+def post_outside_code() -> dict:
+    return outside.new_code()
+
+
+@app.post("/api/outside/code/drop")
+def post_outside_code_drop() -> dict:
+    outside.drop_code()
+    return outside.status()
+
+
+@app.delete("/api/outside/devices/{device_id}")
+def delete_outside_device(device_id: str) -> dict:
+    outside.sign_out(device_id)
+    return outside.status()
 
 
 # Dictation. An error's text is a code here, and the page has the words for it.
@@ -391,8 +424,12 @@ def get_start() -> dict:
 
 
 @app.post("/api/chats")
-async def post_chat(body: NewChatBody) -> dict:
-    chat = await asyncio.to_thread(agents.send_chat, None, body.message, body.project, body.models, body.group, files=tagged(body.files))
+async def post_chat(body: NewChatBody, request: Request) -> dict:
+    if request.scope.get("outside") and body.project and not body.group:
+        # On this computer the user can pick any folder. From outside only those that are known already.
+        if body.project not in {item["path"] for item in (await asyncio.to_thread(agents.list_folders))["folders"]}:
+            raise HTTPException(403, "This folder isn't one of your projects.")
+    chat = await asyncio.to_thread(agents.send_chat, None, body.message, body.project, body.models, body.group, files=tagged(body.files, request))
     shared = getattr(app.state, "browser", None)
     # Pages the user opened before the first message belong to the chat now, and its agents can go on in them.
     space = shared and shared.spaces.pop((views.NEW_CHAT, browser.USER), None)
@@ -477,13 +514,15 @@ def post_view(chat_id: str, body: ViewBody) -> dict:
     return {"ok": True}
 
 
-def tagged(items: list[str | TaggedLines | AttachedFile]) -> list[str | dict[str, Any]]:
+def tagged(items: list[str | TaggedLines | AttachedFile], request: Request) -> list[str | dict[str, Any]]:
+    if request.scope.get("outside") and not all(isinstance(item, AttachedFile) for item in items):
+        raise HTTPException(403, "Files of a project can only be tagged on the computer that runs stationcrew.")
     return [item if isinstance(item, str) else item.model_dump() for item in items]
 
 
 @app.post("/api/chats/{chat_id}/send")
-def post_chat_message(chat_id: str, body: SendBody) -> dict:
-    return {"chat": agents.send_chat(chat_id, body.message, files=tagged(body.files), again=body.again)}
+def post_chat_message(chat_id: str, body: SendBody, request: Request) -> dict:
+    return {"chat": agents.send_chat(chat_id, body.message, files=tagged(body.files, request), again=body.again)}
 
 
 @app.post("/api/chats/{chat_id}/stop")
@@ -493,7 +532,7 @@ def post_chat_stop(chat_id: str) -> dict:
 
 
 @app.post("/api/chats/{chat_id}/agents/{alias}/{action}")
-def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip", "restart", "wait", "answer", "swap"], body: AgentBody) -> dict:
+def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", "give", "skip", "restart", "wait", "answer", "swap"], body: AgentBody, request: Request) -> dict:
     """Decide about one agent of the running request."""
     chats.get_chat(chat_id)
     if action == "give":
@@ -502,7 +541,7 @@ def post_chat_agent(chat_id: str, alias: str, action: Literal["stop", "resume", 
         agents.swap_provider(chat_id, alias, body.to)
         return {"ok": True}
     if action == "answer":
-        agents.answer_job(chat_id, alias, body.text, body.asked, tagged(body.files))
+        agents.answer_job(chat_id, alias, body.text, body.asked, tagged(body.files, request))
         return {"ok": True}
     {"stop": agents.stop_job, "resume": agents.resume_job, "skip": agents.skip_job, "restart": agents.restart_agent, "wait": agents.keep_waiting}[action](chat_id, alias)
     return {"ok": True}

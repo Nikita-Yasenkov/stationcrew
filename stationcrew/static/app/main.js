@@ -563,10 +563,11 @@ function build() {
   for (const button of toolButtons) if (TOOL_KEYS[button.kind]) button.title += ` (${TOOL_KEYS[button.kind]()})`;
   const tools = el("div", { class: "row tooling", role: "group", "aria-label": t("app.tools") }, back, ...toolButtons);
   const ownWindows = iconButton("monitor", t("win.list"), () => windowMenu(), { "aria-haspopup": "menu", "aria-expanded": "false", hidden: true });
-  bar = { back, toolButtons, tools, chat: chatButton, fold, project: projectButton, projectName, chatName, windows: ownWindows };
+  const door = iconButton("smartphone", t("dev.isOn"), () => openManage("set", "devices"), { hidden: true, class: "ib door" });
+  bar = { door, back, toolButtons, tools, chat: chatButton, fold, project: projectButton, projectName, chatName, windows: ownWindows };
   if (windowId) {
     $("top").append(chatButton, el("span", { class: "grow" }), back, el("button", { type: "button", class: "tb small", title: t("win.backNote"), onclick: leave }, icon("minimize-2"), t("win.back")));
-  } else $("top").append(...[logo("symbol")].filter(Boolean), fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, ownWindows, search, settings, tools);
+  } else $("top").append(...[logo("symbol")].filter(Boolean), fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, door, ownWindows, search, settings, tools);
   list = chatList($("chats"), { onNew: newChat, manageButtons, onMenu: chatMenu, onFolders: editFolders, onProject: newProject, onNewIn: (item) => run(() => useFolder(item.folders[0].path, item.id)) });
   const start = startView({ onChoose: pickFolder, onProject: newProject, onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };
@@ -707,6 +708,7 @@ async function check() {
     await loadViews();
     chats = data.chats;
     ({ folder, group, projects } = data);
+    bar.door.hidden = !data.outside;
     if (version && data.version !== version) updated = true;
     version = data.version;
     loaded = true;
