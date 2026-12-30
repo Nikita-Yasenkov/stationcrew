@@ -2497,7 +2497,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await self.size(width)
             await self.js("location.hash = '#/new'")
             await self.until("document.querySelector('.start h1')?.innerText.endsWith('my shop?')")
-            self.assertEqual((await self.js(names))[-4:], ["Files", "Browser", "Terminal", "Crew"])
+            self.assertEqual((await self.js(names))[-5:], ["Files", "Browser", "Terminal", "Crew", "Flow"])
         # Files: a file is tagged in the tree, and another one opened.
         await self.js(tool.format("Files"))
         row = "[...document.querySelectorAll('[role=treeitem]')].find(e => e.offsetParent && e.textContent.trim() === 'one.txt')"
