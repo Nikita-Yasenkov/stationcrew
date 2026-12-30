@@ -120,7 +120,7 @@ class ExplorerPageTests(PageTests):
         await self.answer("lib")
         await self.until("[...document.querySelectorAll('.tab')].some(e => e.title.startsWith('lib/out.ts'))")
         await self.until("document.querySelector('.cm-content')?.innerText.includes('line 1')")
-        await self.js("[...document.querySelectorAll('.toast button')].find(e => e.innerText.trim() === 'Undo')?.click()")
+        await self.js("[...document.querySelectorAll('.toast')].find(e => e.innerText.includes('Renamed to lib')).querySelector('button').click()")
         await self.until("[...document.querySelectorAll('.tab')].some(e => e.title.startsWith('src/out.ts'))")
         self.assertTrue((root / "src/out.ts").is_file())
         # With text that isn't saved it stays where it is.
