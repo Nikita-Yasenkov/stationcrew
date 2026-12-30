@@ -1,6 +1,6 @@
 ---
 name: cartoon-reel
-description: Makes a finished vertical cartoon reel (MP4, 1080 x 1920) for TikTok, Instagram Reels or YouTube Shorts about a silly recurring character, with AI-drawn pictures, a dry narrator and captions, without CapCut or another video editor. Uses Nano Banana for the pictures, ElevenLabs for the voice and FFmpeg for the cut, and asks the user for a missing API key. Use this whenever someone asks for a funny reel, TikTok, short, meme video, AI cartoon, "PS2 style" or "GTA style" story, an absurd story about a guy who does stupid things, a new episode about a character made earlier, or in Russian for a рилс, мультик, прикол or "историю про Лёху / Толика", even if they don't say how it should be made. Works in any language ElevenLabs speaks. Not for characters who talk with moving lips, such as talking-fruit dramas (those need a video model such as Kling), not for demos of an app (use app-demo), and not for videos of real people.
+description: Makes a finished vertical cartoon reel (MP4, 1080 x 1920) for TikTok, Instagram Reels or YouTube Shorts about a silly recurring character, with AI-drawn pictures, a dry narrator and captions, without CapCut or another video editor. Uses Nano Banana for the pictures, ElevenLabs for the voice and FFmpeg for the cut, and asks the user for a missing API key. Use this whenever someone asks for a funny reel, TikTok, short, meme video, AI cartoon, "PS2 style" or "GTA style" story, an absurd story about a guy who does stupid things, a new episode about a character made earlier, or in Russian for a рилс, мультик, прикол or "историю про Лёху / Толика", even if they don't say how it should be made. Works in any language ElevenLabs speaks. Also finds ElevenLabs voices like the narrator in a clip ("what voice is this?"). Not for characters who talk with moving lips, such as talking-fruit dramas (those need a video model such as Kling), not for demos of an app (use app-demo), and not for videos of real people.
 ---
 
 # Cartoon reel
@@ -49,7 +49,19 @@ Write in the user's language, and do it before you ask anything, so they have so
 
 Write `<work>/reel.json` (step 3) and run `reel.mjs cost <work>`. Then ask the user once, with the full script, the look in one sentence, the voices with their links, and the cost including a few pictures drawn twice. Go on when they say yes. If they told you not to ask, choose yourself and say what you chose, but missing keys and money still need their yes.
 
-Without a key for ElevenLabs, `voices` can't run yet. Leave the voice for the next question, and draw the cast in the meantime if the user agreed to that.
+Without a key for ElevenLabs, `voices` and `match` can't run yet. Leave the voice for the next question, and draw the cast in the meantime if the user agreed to that.
+
+### A voice like the one in a video
+
+When the user wants the voice they heard in some video, or only asks which voice it is, look for it instead of guessing. For the question alone, this step is enough: it needs FFmpeg and the ElevenLabs key, but no story and no Google key.
+
+1. **Ask for a file, and for their yes.** You need 10 to 30 seconds in which only the narrator speaks, with as little music as possible. A screen recording with the sound turned on will do. Don't download the video yourself. Say that this piece of sound goes to ElevenLabs; the picture and the file's name don't.
+2. **Run `reel.mjs match <clip> ru 4 20`.** The numbers are the seconds to compare, 3 to 60 of them. ElevenLabs' documentation names no price for this search.
+3. **Let the user compare.** Give them the first three voices with their links and one or two from the list for their language, if there is one. A voice listed for another language may still be the right one. The `id` of the one they choose goes into `voice.id`.
+
+Say what the result is: voices that sound alike. It doesn't show that the video was made with ElevenLabs, and a private or cloned voice, a real person or another service can't be found this way. To check a clip for ElevenLabs, the user can upload it at https://elevenlabs.io/ai-speech-classifier, which is unreliable for the model Eleven v3.
+
+If nothing comes close, offer the nearest calm voice from `voices`. Don't clone the narrator from the clip: that voice belongs to somebody.
 
 ## 3. Describe it
 
