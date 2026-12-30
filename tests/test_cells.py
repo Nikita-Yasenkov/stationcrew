@@ -53,6 +53,14 @@ class CellTests(unittest.TestCase):
         self.has(got[BOOK], '</sheets><calcPr fullCalcOnLoad="1"/>')
         self.assertEqual(set(self.after("Sales", "A1", "text", "Thing")), {ONE})
 
+    def test_empty_cells_and_rows(self) -> None:
+        # They close themselves, and what comes right after them has to stay.
+        rows = {1: '<c r="A1" s="1"/>', 2: '<c r="A2" s="2"><v>1</v></c><c r="B2" s="1"/>'}
+        book = sheets.make({"One": (rows, "")})
+        self.has(self.after("One", "A1", "number", 5, book=book)[ONE], '<row r="1"><c r="A1" s="1"><v>5</v></c></row><row r="2">')
+        self.has(self.after("One", "B2", "number", 5, book=book)[ONE], '<v>1</v></c><c r="B2" s="1"><v>5</v></c></row></sheetData>')
+        self.has(self.after("One", "C2", "number", 5, book=book)[ONE], '<c r="B2" s="1"/><c r="C2"><v>5</v></c></row></sheetData>')
+
     def test_values(self) -> None:
         for kind, value, wanted in (
             ("text", " <b>&\n_x000D_ ", 't="inlineStr"><is><t xml:space="preserve"> &lt;b&gt;&amp;\n_x005F_x000D_ </t></is></c>'), ("text", "00123", ">00123</t>"), ("number", 5.0, "><v>5</v></c>"),

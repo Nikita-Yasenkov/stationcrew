@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -160,7 +161,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(agents, "STATE_DIR", self.home / "test-chrome"):
             try:
                 await self.browser._connect()
-            except browser.BrowserError:  # A busy computer can need longer than a user would wait.
+            except (browser.BrowserError, subprocess.TimeoutExpired):  # A busy computer can need longer than a user would wait.
                 await self.browser._connect()
         web = self.web = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="error"))
         thread = threading.Thread(target=web.run, daemon=True)

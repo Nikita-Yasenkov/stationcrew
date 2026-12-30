@@ -2,25 +2,18 @@
 
 from __future__ import annotations
 
-import io
-import posixpath
 import re
-import zipfile
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any
 from xml.parsers import expat
 from xml.sax.saxutils import escape, quoteattr
 
-from . import formulas
+from . import formulas, office
 
-Splice = tuple[int, int, bytes]  # from, to, and what comes there
 CHECKS = 3_000_000  # After so many comparisons, every formula counts as one that needs the changed cell.
 LONGEST = 32_767  # characters in a cell
-
-
-class CellError(Exception):
-    """Raised for a change that can't be made here without harm to the file."""
+CellError = office.OfficeError
 
 
 @dataclass
@@ -50,54 +43,21 @@ class Sheet:
     after: tuple[int, int] | None = None  # the first row below the wanted one: its number and where it starts
 
 
-def _local(name: str) -> str:
-    return name.rpartition(":")[2]
-
-
-def _parser() -> Any:
-    parser = expat.ParserCreate()
-    parser.buffer_text = True
-
-    def refuse(*_: Any) -> None:
-        raise CellError("This file has parts that Excel files don't have.")
-
-    parser.StartDoctypeDeclHandler = refuse
-    return parser
-
-
-def _tag_end(raw: bytes, start: int) -> int:
-    """Where a start tag ends. A > can be part of an attribute."""
-    quote = 0
-    for at in range(start, len(raw)):
-        byte = raw[at]
-        if quote:
-            quote = 0 if byte == quote else quote
-        elif byte in b"\"'":
-            quote = byte
-        elif byte == 62:
-            return at + 1
-    raise CellError("This file is damaged.")
-
-
-def _end(raw: bytes, at: int) -> int:
-    """After an element, from where the parser says it ends: at its closing tag, or already after a tag that closes itself."""
-    return raw.index(b">", at) + 1 if raw.startswith(b"</", at) else at
-
-
 def read_sheet(raw: bytes, row: int = 0) -> Sheet:
     """Everything needed to change a cell in this row, and all formulas."""
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or re.match(rb"<\?xml[^>]*encoding=[\"'](?!utf-?8)", raw, re.I):
-        raise CellError("This file is written in an unusual way. Change it in Excel.")
+    office.check_encoding(raw)
     sheet = Sheet(raw)
-    parser = _parser()
+    parser = office.xml_parser()
     r = c = 0
     row_start = row_tag = cell_start = part_start = 0
     formula: Formula | None = None
     words: list[str] | None = None
+    starts: list[int] = []  # of the open elements
 
     def start(name: str, attrs: dict[str, str]) -> None:
         nonlocal r, c, row_start, row_tag, cell_start, part_start, formula, words
-        at, kind = parser.CurrentByteIndex, _local(name)
+        at, kind = parser.CurrentByteIndex, office.local(name)
+        starts.append(at)
         if kind == "c":
             if "r" in attrs:
                 found, c = formulas.place(attrs["r"])
@@ -109,7 +69,7 @@ def read_sheet(raw: bytes, row: int = 0) -> Sheet:
             cell_start, formula = at, None
         elif kind == "f":
             part_start, words = at, []
-            formula = Formula(r, c, "", (cell_start, _tag_end(raw, cell_start)), kind=attrs.get("t", ""), shared=attrs.get("si", ""), area=attrs.get("ref", ""))
+            formula = Formula(r, c, "", (cell_start, office.tag_end(raw, cell_start)), kind=attrs.get("t", ""), shared=attrs.get("si", ""), area=attrs.get("ref", ""))
         elif kind in {"v", "is"} and formula:
             part_start = at
         elif kind == "row":
@@ -118,11 +78,11 @@ def read_sheet(raw: bytes, row: int = 0) -> Sheet:
             else:
                 r += 1
                 sheet.unnamed = True
-            c, row_start, row_tag = 0, at, _tag_end(raw, at)
+            c, row_start, row_tag = 0, at, office.tag_end(raw, at)
             if r > row and sheet.after is None:
                 sheet.after = (r, at)
         elif kind == "sheetData":
-            sheet.data, sheet.prefix = (at, _tag_end(raw, at), 0), name[: -len(kind)]
+            sheet.data, sheet.prefix = (at, office.tag_end(raw, at), 0), name[: -len(kind)]
         elif kind == "mergeCell":
             sheet.merged.append(attrs.get("ref", ""))
         elif kind == "sheetProtection":
@@ -134,10 +94,10 @@ def read_sheet(raw: bytes, row: int = 0) -> Sheet:
 
     def end(name: str) -> None:
         nonlocal formula, words
-        kind = _local(name)
+        kind, begin = office.local(name), starts.pop()
         if kind not in {"c", "f", "v", "is", "row", "sheetData"}:
             return
-        at = _end(raw, parser.CurrentByteIndex)
+        at = office.end_of(raw, begin, parser.CurrentByteIndex)
         if kind == "f" and formula and words is not None:
             formula.text, formula.formula, words = "".join(words), (part_start, at), None
         elif kind in {"v", "is"} and formula:
@@ -173,16 +133,6 @@ def _spread(sheet: Sheet) -> None:
                 item.text = formulas.shifted(origin.text, item.row - origin.row, item.col - origin.col)
             except formulas.FormulaError:
                 item.text = ""
-
-
-def splice(raw: bytes, changes: list[Splice]) -> bytes:
-    out, at = [], 0
-    for start, end, new in sorted(changes):
-        if start < at:
-            raise CellError("This cell can't be changed here.")
-        out += [raw[at:start], new]
-        at = end
-    return b"".join([*out, raw[at:]])
 
 
 def _inside(area: str, row: int, col: int) -> bool:
@@ -234,65 +184,13 @@ def _clean(kind: str, value: Any, sheets: list[str]) -> Any:
     return bool(value) if kind == "bool" else ""
 
 
-class Book:
+class Book(office.Pack):
     """The parts of a workbook, and which of them are its sheets."""
 
     def __init__(self, data: bytes) -> None:
-        try:
-            self.pack = zipfile.ZipFile(io.BytesIO(data))
-            self.names = {info.filename.lower(): info.filename for info in self.pack.infolist()}
-            self.main = self._target("", "officeDocument") or "xl/workbook.xml"
-            self.workbook = self.read(self.main)
-        except (zipfile.BadZipFile, KeyError, NotImplementedError, RuntimeError, OSError) as exc:
-            raise CellError("This file is damaged.") from exc
-        if any(name.startswith("_xmlsignatures/") for name in self.names):
-            raise CellError("This file is signed. A change here would break the signature.")
+        super().__init__(data, "xl/workbook.xml")
         links = {link["Id"]: link for link in self.links(self.main)}
-        self.sheets = {attrs["name"]: links[key]["Target"] for attrs in self._elements(self.workbook, "sheet") if (key := next((value for name, value in attrs.items() if _local(name) == "id"), "")) in links}
-
-    def read(self, name: str) -> bytes:
-        return self.pack.read(self.names[name.lower()])
-
-    @staticmethod
-    def _elements(raw: bytes, wanted: str) -> list[dict[str, str]]:
-        found: list[dict[str, str]] = []
-        parser = _parser()
-        parser.StartElementHandler = lambda name, attrs: found.append(attrs) if _local(name) == wanted else None
-        try:
-            parser.Parse(raw, True)
-        except expat.ExpatError as exc:
-            raise CellError("This file is damaged.") from exc
-        return found
-
-    @staticmethod
-    def rels(part: str) -> str:
-        folder, name = posixpath.split(part)
-        return posixpath.join(folder, "_rels", f"{name}.rels")
-
-    def links(self, part: str) -> list[dict[str, str]]:
-        """What a part points to, with whole paths."""
-        name = self.rels(part)
-        if name.lower() not in self.names:
-            return []
-        return [{**link, "Target": posixpath.normpath(posixpath.join("/", posixpath.dirname(part), link.get("Target", ""))).lstrip("/")} for link in self._elements(self.read(name), "Relationship") if link.get("TargetMode") != "External"]
-
-    def _target(self, part: str, kind: str) -> str:
-        return next((link["Target"] for link in self.links(part) if link.get("Type", "").endswith(f"/{kind}")), "")
-
-    def saved(self, parts: dict[str, bytes], gone: set[str]) -> bytes:
-        """The same file with these parts changed."""
-        out = io.BytesIO()
-        with zipfile.ZipFile(out, "w") as pack:
-            pack.comment = self.pack.comment
-            for info in self.pack.infolist():
-                if info.filename in gone:
-                    continue
-                made = zipfile.ZipInfo(info.filename, info.date_time)
-                made.compress_type, made.external_attr, made.create_system, made.comment = info.compress_type, info.external_attr, info.create_system, info.comment
-                if made.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}:
-                    made.compress_type = zipfile.ZIP_DEFLATED
-                pack.writestr(made, parts[info.filename] if info.filename in parts else self.pack.read(info))
-        return out.getvalue()
+        self.sheets = {attrs["name"]: links[key]["Target"] for attrs in self.elements(self.text, "sheet") if (key := next((value for name, value in attrs.items() if office.local(name) == "id"), "")) in links}
 
 
 def _filled(item: Formula) -> list[tuple[int, int]]:
@@ -359,7 +257,7 @@ def _dependents(book: Book, sheets: dict[str, Sheet], where: tuple[str, int, int
     return found
 
 
-def _without_result(raw: bytes, item: Formula) -> list[Splice]:
+def _without_result(raw: bytes, item: Formula) -> list[office.Splice]:
     if item.value == (0, 0):
         return []
     start, end = item.tag
@@ -380,20 +278,20 @@ def _guard(book: Book, part: str, sheet: Sheet, row: int, col: int) -> None:
     for link in book.links(part):
         kind = link.get("Type", "").rpartition("/")[2]
         if kind == "table":
-            head = book._elements(book.read(link["Target"]), "table")[0]
+            head = book.elements(book.read(link["Target"]), "table")[0]
             (r1, c1), (r2, c2) = (formulas.place(name) for name in (head["ref"].split(":") * 2)[:2])
             if c1 <= col <= c2 and ((head.get("headerRowCount") != "0" and row == r1) or (head.get("totalsRowCount", "0") != "0" and row == r2)):
                 raise CellError("This is the name of a column, or a total, in a table. Change it in Excel.")
         elif kind == "pivotTable":
-            if any(_inside(place.get("ref", ""), row, col) for place in book._elements(book.read(link["Target"]), "location")):
+            if any(_inside(place.get("ref", ""), row, col) for place in book.elements(book.read(link["Target"]), "location")):
                 raise CellError("This cell belongs to a pivot table. Change it in Excel.")
 
 
-def _place_cell(sheet: Sheet, row: int, col: int, kind: str, value: Any) -> list[Splice]:
+def _place_cell(sheet: Sheet, row: int, col: int, kind: str, value: Any) -> list[office.Splice]:
     name, raw, p = f"{formulas.letters(col)}{row}", sheet.raw, sheet.prefix
     for c, start, end in sheet.cells:
         if c == col:
-            style = re.search(rb"\ss\s*=\s*[\"'](\d+)[\"']", raw[start:_tag_end(raw, start)])
+            style = re.search(rb"\ss\s*=\s*[\"'](\d+)[\"']", raw[start:office.tag_end(raw, start)])
             return [(start, end, _new_cell(p, name, style[1].decode() if style else "", kind, value))]
     made = _new_cell(p, name, "", kind, value)
     if not made:
@@ -421,7 +319,7 @@ def _calculate_on_opening(raw: bytes) -> bytes:
     """Tell Excel that results are missing."""
     found = re.search(rb"<(?:\w+:)?calcPr\b", raw)
     if found:
-        end = _tag_end(raw, found.start())
+        end = office.tag_end(raw, found.start())
         tag = re.sub(rb"\sfullCalcOnLoad\s*=\s*(\"[^\"]*\"|'[^']*')", b"", raw[found.start():end])
         close = b"/>" if tag.endswith(b"/>") else b">"
         return raw[:found.start()] + tag[: -len(close)].rstrip() + b' fullCalcOnLoad="1"' + close + raw[end:]
@@ -464,7 +362,7 @@ def change(data: bytes, sheet_name: str, cell: str, kind: str, value: Any = "") 
     except (KeyError, IndexError, formulas.FormulaError) as exc:
         raise CellError("This file is damaged.") from exc
     old = next((item for item in sheet.formulas if (item.row, item.col) == (row, col)), None)
-    edits: dict[str, list[Splice]] = {sheet_name: _place_cell(sheet, row, col, kind, value)}
+    edits: dict[str, list[office.Splice]] = {sheet_name: _place_cell(sheet, row, col, kind, value)}
     if old:
         sheet.formulas.remove(old)
         if old.kind == "shared" and old.area:
@@ -489,10 +387,10 @@ def change(data: bytes, sheet_name: str, cell: str, kind: str, value: Any = "") 
             if (name, item.row, item.col) != (sheet_name, row, col):
                 edits.setdefault(name, []).extend(_without_result(sheets[name].raw, item))
     real = {name.lower(): name for name in book.names.values()}
-    parts = {real[book.sheets[name].lower()]: splice(sheets[name].raw, changes) for name, changes in edits.items() if changes}
+    parts = {real[book.sheets[name].lower()]: office.splice(sheets[name].raw, changes) for name, changes in edits.items() if changes}
     gone: set[str] = set()
     if kind == "formula" or any(later.values()):
-        parts[real[book.main.lower()]] = _calculate_on_opening(book.workbook)
+        parts[real[book.main.lower()]] = _calculate_on_opening(book.text)
     if old or kind == "formula":
         # The order in which Excel calculates. It makes a new one, but a wrong one counts as damage.
         chains = [link["Target"] for link in book.links(book.main) if link.get("Type", "").endswith("/calcChain")]
@@ -501,5 +399,5 @@ def change(data: bytes, sheet_name: str, cell: str, kind: str, value: Any = "") 
             rels = real[book.rels(book.main).lower()]
             parts[rels] = _without_link(book.read(rels), b"Relationship", b"Type", re.compile(rb"/calcChain$"))
             types = real["[content_types].xml"]
-            parts[types] = _without_link(book.read(types), b"Override", b"PartName", re.compile(rb"/calcChain\.xml$", re.I))
+            parts[types] = _without_link(book.read(types), b"Override", b"PartName", re.compile(rb"/calcChain\.xml$", re.IGNORECASE))
     return book.saved(parts, gone)
