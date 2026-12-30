@@ -29,8 +29,10 @@ ACTIONS = {
     "flows",
     "saveflow",
     "startflow",
+    "workers",
+    "saveworker",
 }
-CHAT_ACTIONS = {"flows", "saveflow", "startflow"}  # these work only in chats
+CHAT_ACTIONS = {"flows", "saveflow", "startflow", "workers", "saveworker"}  # these work only in chats
 AGENT_ACTIONS = {"handoff", "kill", "restore", "respawn", "create", "update"}
 TEXT_ACTIONS = {"done", "ask"}
 DEFAULT_COMMANDS: list[dict[str, Any]] = [
@@ -157,6 +159,20 @@ DEFAULT_COMMANDS: list[dict[str, Any]] = [
         "action": "startflow",
         "usage": "STARTFLOW <id>",
         "help": "Start a flow, only if the user asks for it. Put TASK: and what the user wants from it on the next lines.",
+        "enabled": True,
+    },
+    {
+        "name": "WORKERS",
+        "action": "workers",
+        "usage": "WORKERS",
+        "help": "List the scheduled workers: jobs that start by themselves at set times. WORKERS and an id shows one. Both also tell you how to write one.",
+        "enabled": True,
+    },
+    {
+        "name": "SAVEWORKER",
+        "action": "saveworker",
+        "usage": "SAVEWORKER",
+        "help": "Prepare or change one, if the user wants something done later or regularly. Use WORKERS first, then put it as JSON on the next lines.",
         "enabled": True,
     },
 ]
@@ -589,12 +605,12 @@ FLOW_ID = re.compile(r"^\s*:?\s*[*_`<]*([A-Za-z0-9][A-Za-z0-9-]*)?[*_`>]*\s*(?::
 
 
 def _flow_command(name: str, action: str, rest: str, below: str) -> dict[str, str] | None:
-    """A command about flows: its line holds nothing but the flow's id, and SAVEFLOW can begin its JSON there."""
-    if action == "saveflow":
+    """A command about flows or workers: its line holds nothing but an id, and SAVEFLOW and SAVEWORKER can begin their JSON there."""
+    if action in {"saveflow", "saveworker"}:
         body = f"{rest}\n{below}".strip()
         return {"kind": action, "agent": "", "command": name, "target": "", "task": "", "text": body} if "{" in rest or not rest.strip(" :*_`") else None
     match = FLOW_ID.match(rest)
-    if not match or (action == "flows" and match[2]) or (action == "startflow" and not match[1]):
+    if not match or (action in {"flows", "workers"} and match[2]) or (action == "startflow" and not match[1]):
         return None
     return {"kind": action, "agent": "", "command": name, "target": (match[1] or "").lower(), "task": _task_text(f"{match[2] or ''}\n{below}"), "text": ""}
 

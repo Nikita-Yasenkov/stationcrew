@@ -15,7 +15,7 @@ const changed = () => { for (const draw of watchers.values()) draw(); };
 export const known = () => providers;
 export const problem = () => failed;
 // One draw function per place. A place that is built again takes over from its older self.
-export const watch = (place, draw) => { watchers.set(place, draw); };
+export const watch = (place, draw) => { watchers.set(place, draw); return () => { if (watchers.get(place) === draw) watchers.delete(place); }; };
 // Changes whenever the rows would look different.
 export const stamp = () => JSON.stringify([providers, [...checking], (providers || []).map((item) => waits(item.id))]);
 

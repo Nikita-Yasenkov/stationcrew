@@ -1,5 +1,5 @@
 // A question in the middle of the page. Resolves to null when cancelled, otherwise to the text typed (or ""), and to false for the second choice, no.
-import { t, el, icon } from "./util.js";
+import { t, el, icon, setText } from "./util.js";
 
 export const dialogOpen = () => !!document.querySelector("dialog[open]");
 // A window with something to read.
@@ -9,13 +9,23 @@ export function sheet(title, body) {
   document.body.append(box);
   box.showModal();
 }
-// A window with a form of its own. Resolves to true when it is accepted.
-export function form({ title, body, yes, off }) {
+// A window with a form of its own. Resolves to true when it is accepted. save(): what has to work first. If it fails, the window
+// says why and stays, with everything the user typed.
+export function form({ title, body, yes, off, save }) {
   return new Promise((resolve) => {
     let done = false;
+    const problem = el("p", { class: "bad", role: "alert" }), ok = el("button", { type: "submit", class: "tb pri", disabled: off }, yes);
+    async function submit(e) {
+      e.preventDefault();
+      if (ok.disabled) return;
+      ok.disabled = true;
+      setText(problem, "");
+      try { await save?.(); done = true; box.close(); } catch (error) { setText(problem, error instanceof TypeError ? t("down.title") : error.message); }
+      ok.disabled = false;
+    }
     const box = el("dialog", { class: "dlg", "aria-labelledby": "dialog-title", onclose: () => { box.remove(); resolve(done); } },
-      el("form", { onsubmit: (e) => { e.preventDefault(); done = true; box.close(); } }, el("h2", { id: "dialog-title" }, title), ...body,
-        el("div", { class: "row end" }, el("button", { type: "button", class: "tb", autofocus: true, onclick: () => box.close() }, t("app.cancel")), el("button", { type: "submit", class: "tb pri", disabled: off }, yes))));
+      el("form", { onsubmit: submit }, el("h2", { id: "dialog-title" }, title), ...body, save ? problem : null,
+        el("div", { class: "row end" }, el("button", { type: "button", class: "tb", autofocus: true, onclick: () => box.close() }, t("app.cancel")), ok)));
     document.body.append(box);
     box.showModal();
   });

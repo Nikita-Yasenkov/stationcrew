@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any
 
-from . import agents, outside, push
+from . import agents, outside, push, shifts
 
 log = logging.getLogger(__name__)
 LOOK_SECONDS = 3
@@ -22,7 +22,7 @@ WAIT_SECONDS = 8
 AGAIN_SECONDS = 60
 LONGEST = 180
 PROVIDERS = {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor"}
-Key = tuple[str, str]  # the chat, and what happened in it
+Key = tuple[str, str]  # the chat or the worker, and what happened in it
 
 
 def _plain(text: str | None) -> str:
@@ -79,6 +79,8 @@ class Notices:
         for chat in agents.list_chats():
             for what, (needed, text) in things(chat).items():
                 found[(chat["id"], what)] = {"chat": chat["id"], "title": chat["title"], "text": text, "needed": needed}
+        for item in shifts.news():
+            found[(f"worker {item['worker']}", item["key"])] = {key: item[key] for key in ("chat", "worker", "title", "text", "needed", "new")}
         return found
 
     def round(self) -> None:
@@ -89,7 +91,8 @@ class Notices:
             return
         now, at = self._look(), time.monotonic()
         if self.known is None:
-            self.known = set(now)
+            # Shifts that were missed while the computer was off are noted in the moment stationcrew starts. They are news.
+            self.known = {key for key, item in now.items() if not item.get("new")}
             return
         self.since = {key: seen for key, seen in self.since.items() if key in now}
         for key in now:
@@ -143,9 +146,9 @@ class Notices:
             raise
 
     def news(self, id: str) -> dict[str, Any]:
-        """What a device was woken for, as far as it is still true. count: the chats that need the user."""
+        """What a device was woken for, as far as it is still true. count: the chats and workers that need the user."""
         now, mine = self._look(), self._take(id)
-        return {"items": [now.get(key, item) for key, item in mine.items() if key in now or not key[0]], "count": len({item["chat"] for item in now.values() if item["needed"]})}
+        return {"items": [now.get(key, item) for key, item in mine.items() if key in now or not key[0]], "count": len({key[0] for key, item in now.items() if item["needed"]})}
 
     async def _run(self) -> None:
         while True:

@@ -13,10 +13,11 @@ import threading
 import time
 from typing import Any
 
-from . import agents, outside
+from . import agents, outside, shifts
 
 log = logging.getLogger(__name__)
 MODES = ("never", "work", "devices")  # devices: while agents work, and also while the user's other devices may connect
+SHIFTS = {"never": 0.0, "before": 8 * 3600.0, "always": float("inf")}  # how long before a worker's next shift. Until it is done, in any case.
 LOOK_SECONDS = 10
 REST_SECONDS = 60  # after the last work, so that a device can still be told about it
 AGAIN_SECONDS = 60
@@ -28,21 +29,34 @@ def mode() -> str:
     return found if found in MODES else "never"
 
 
-def set_mode(value: str) -> None:
-    if value not in MODES:
-        raise agents.AgentError("awake must be never, work or devices")
+def for_shifts() -> str:
+    found = agents.load_config().get("awake_shifts")
+    return found if isinstance(found, str) and found in SHIFTS else "never"
+
+
+def _set(key: str, value: str, allowed: Any) -> None:
+    if value not in allowed:
+        raise agents.AgentError(f"{key} must be one of: {', '.join(allowed)}")
     with agents.CONFIG_LOCK:
         cfg = agents.load_config()
-        cfg["awake"] = value
+        cfg[key] = value
         agents.save_config(cfg)
     awake.look()
+
+
+def set_mode(value: str) -> None:
+    _set("awake", value, MODES)
+
+
+def set_for_shifts(value: str) -> None:
+    _set("awake_shifts", value, SHIFTS)
 
 
 def _command() -> list[str]:
     """Holds the computer awake for as long as it runs. cat ends with our end of the pipe, so also when we crash."""
     if sys.platform == "darwin":
         return ["caffeinate", "-i", "cat"]
-    return ["systemd-inhibit", "--what=idle:sleep", "--who=stationcrew", "--why=Agents are working, or your devices are connected", "--mode=block", "cat"]
+    return ["systemd-inhibit", "--what=idle:sleep", "--who=stationcrew", "--why=Agents are working or about to, or your devices are connected", "--mode=block", "cat"]
 
 
 class Awake:
@@ -56,13 +70,15 @@ class Awake:
         self.thread: threading.Thread | None = None
 
     def status(self) -> dict[str, Any]:
-        return {"mode": mode(), "held": self.held, "problem": self.problem}
+        return {"mode": mode(), "shifts": for_shifts(), "held": self.held, "problem": self.problem}
 
     def wanted(self) -> bool:
-        now = mode()
-        if now == "never":
+        now, early = mode(), SHIFTS[for_shifts()]
+        if now == "never" and not early:
             return False
-        if any(chat.get("working") for chat in agents.list_chats()):
+        busy = [chat for chat in agents.list_chats() if chat.get("working")]
+        # A shift that is due starts a moment later. The time after the last work also covers that.
+        if (now != "never" and busy) or (early and (any(chat.get("worker") for chat in busy) or shifts.rota.soon(early))):
             self.worked = time.monotonic()
         return time.monotonic() - self.worked < REST_SECONDS or (now == "devices" and outside.is_on())
 

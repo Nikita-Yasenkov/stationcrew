@@ -800,6 +800,65 @@ p.bad { color: var(--bad); }
 .card.made > h3 svg { flex: none; color: var(--run); }
 .about-flow > p { max-width: 70ch; margin-bottom: 12px; }
 .about-flow > .pictured { max-width: 720px; }
+
+/* scheduled workers */
+.worker { display: flex; flex-direction: column; gap: 16px; }
+.worker > * { flex: none; width: 100%; max-width: 720px; }
+.worker > .tb { align-self: flex-start; width: auto; }
+.worker > .part { padding: 6px 0 0; }
+.form > .part { padding: 6px 0 0; }
+.computer { display: flex; flex-direction: column; gap: 18px; }
+.workers > .computer { max-width: 752px; padding: 4px 16px 20px; }
+.computer b { font-weight: 500; }
+.worker .state svg, .rota svg, .notes svg { flex: none; width: 18px; height: 18px; color: var(--icon); }
+.worker .state { gap: 10px; }
+.rota { gap: 10px; align-items: flex-start; color: var(--bad); }
+.rota svg { color: inherit; margin-top: 2px; }
+.page > .rota { padding: 0 16px 12px; }
+.facts { margin: 0; display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px 16px; }
+.facts dt { color: var(--mute); }
+.facts dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.facts dd .mute { display: block; }
+.notes { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 8px; }
+.notes li { padding: 10px 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-start; }
+.notes li + li { border-top: 1px solid var(--line); }
+.notes li > svg { margin-top: 2px; }
+.notes .bad svg { color: var(--bad); }
+.notes .grow { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.worker summary, .worker-card summary { cursor: pointer; font-weight: 500; }
+.worker details[open] > summary, .worker-card details[open] > summary { margin-bottom: 12px; }
+/* The chat can be much narrower than the window. */
+.worker-card { container: worker-card / inline-size; }
+@container worker-card (max-width: 460px) {
+  .notes .grow { flex-basis: 120px; }
+  .facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .facts dd { margin-bottom: 10px; }
+}
+.left-note { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.left { margin-top: 12px; }
+.left summary { cursor: pointer; color: var(--mute); }
+.left[open] summary { margin-bottom: 8px; }
+.newer { justify-content: space-between; }
+.newer > span { flex: 1 1 240px; }
+.shifts { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.shifts .li { min-height: 52px; }
+.shifts .li:last-child { border-bottom: 0; }
+.shifts .open .el { white-space: normal; overflow-wrap: anywhere; }
+.seen { max-height: 50vh; overflow: auto; }
+.hours { gap: 10px; }
+.hour .in { width: 130px; }
+@media (max-width: 599.98px) {
+  .facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .facts dd { margin-bottom: 10px; }
+  .workers .open .el { white-space: normal; }
+  .hour .in { width: 150px; }
+  /* Beside three buttons, nothing would be left of the name. So they get a row of their own, with words instead of icons. */
+  .head:has(.own > :nth-child(3)) { flex-wrap: wrap; height: auto; padding-block: 8px; }
+  .head .own:has(> :nth-child(3)) { order: 1; flex: 0 0 100%; }
+  .own:has(> :nth-child(3)) .short { width: auto; padding: 0 12px; }
+  .own:has(> :nth-child(3)) .short svg { display: none; }
+  .own:has(> :nth-child(3)) .short span { display: inline; }
+}
 .comp .tools .ib.on { color: var(--run); }
 .me .with { margin-top: 6px; display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--icon); }
 .me .with svg { width: 14px; height: 14px; }

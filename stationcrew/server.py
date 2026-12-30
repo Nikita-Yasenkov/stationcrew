@@ -19,6 +19,7 @@ from starlette.requests import ClientDisconnect
 
 from . import agent_files
 from . import agents
+from . import at_login
 from . import attachments
 from . import awake
 from . import browser
@@ -30,6 +31,7 @@ from . import files
 from . import flow_book
 from . import launch
 from . import security
+from . import shifts
 from . import mcps
 from . import notices
 from . import once
@@ -44,6 +46,7 @@ from . import terminals
 from . import variables
 from . import views
 from . import voice
+from . import worker_book
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -78,7 +81,9 @@ async def lifespan(app: FastAPI):
     await outside.door.start(app)
     notices.notices.begin()
     awake.awake.begin()
+    shifts.rota.begin()  # after the work that was cut off is picked up
     yield
+    await asyncio.to_thread(shifts.rota.end)
     await asyncio.to_thread(awake.awake.end)
     await notices.notices.end()
     await outside.door.stop()
@@ -338,6 +343,8 @@ def earlier_pages() -> RedirectResponse:
 @app.exception_handler(variables.VariableError)
 @app.exception_handler(outside.OutsideError)
 @app.exception_handler(push.PushError)
+@app.exception_handler(worker_book.WorkerError)
+@app.exception_handler(at_login.LoginError)
 def user_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
@@ -353,7 +360,7 @@ def get_chats() -> dict:
     project = agents.current_project()
     shared = getattr(app.state, "browser", None)
     browsing = sorted({space.chat for space in list(shared.spaces.values()) if space.pages}) if shared else []
-    return {"version": VERSION, "outside": outside.door.open, "chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
+    return {"version": VERSION, "outside": outside.door.open, "chats": [{**chat, "pages": shared.waiting(chat["id"]) if shared else []} for chat in agents.list_chats()], "workers": shifts.troubled(), "browsing": browsing, "project": str(project) if project else None, "folder": agents.default_folder(), "group": agents.default_group(), "projects": agents.list_projects()}
 
 
 @app.get("/api/settings")
@@ -368,7 +375,8 @@ def post_restart_silent(body: FlagBody) -> dict:
 
 
 class AwakeBody(BaseModel):
-    mode: Literal["never", "work", "devices"]
+    mode: Literal["never", "work", "devices"] | None = None
+    shifts: Literal["never", "before", "always"] | None = None  # before a worker's next shift
 
 
 @app.get("/api/awake")
@@ -378,8 +386,27 @@ def get_awake() -> dict:
 
 @app.post("/api/awake")
 def post_awake(body: AwakeBody) -> dict:
-    awake.set_mode(body.mode)
+    if body.mode:
+        awake.set_mode(body.mode)
+    if body.shifts:
+        awake.set_for_shifts(body.shifts)
     return awake.awake.status()
+
+
+class LoginBody(BaseModel):
+    on: bool
+
+
+# Whether stationcrew starts when the user logs in to this computer. Not for their other devices.
+@app.get("/api/at-login")
+def get_at_login() -> dict:
+    return at_login.status()
+
+
+@app.post("/api/at-login")
+def post_at_login(body: LoginBody) -> dict:
+    at_login.turn(body.on)
+    return at_login.status()
 
 
 # The user's other devices. None of this is on the list in outside.py, so it only works on this computer.
@@ -559,7 +586,73 @@ class FlowBody(BaseModel):
 def post_flow(flow_id: str, what: Literal["rename", "copy", "undo", "remove", "restore"], body: FlowBody) -> dict:
     change = {"rename": flow_book.rename, "copy": flow_book.copied, "undo": flow_book.undo, "remove": flow_book.remove, "restore": flow_book.restore}[what]
     flow = agents.change_flows(change, flow_id, *({"rename": [body.name], "undo": [body.version]}.get(what) or []))
+    if not flow:
+        shifts.flow_is_gone(flow_id)
     return {**get_flows(), "id": flow["id"] if flow else None}
+
+
+@app.get("/api/workers")
+def get_workers() -> dict:
+    return shifts.overview()
+
+
+@app.get("/api/workers/{worker_id}")
+def get_worker(worker_id: str) -> dict:
+    return shifts.detail(worker_id)
+
+
+class WorkerBody(BaseModel):
+    worker: dict[str, Any]  # As in worker_book.check, which says what is wrong with it.
+    project: str | None = None
+    group: str = ""
+    fresh: bool = False  # Take the flow as it is now, not the copy that the worker has.
+    version: int = 0  # Then also which version of it the user saw.
+    seen: str = ""  # The mark of the worker that the user changed, see worker_book.same.
+
+
+@app.post("/api/workers")
+def post_worker(body: WorkerBody) -> dict:
+    return shifts.save(body.worker, body.project, body.group)
+
+
+@app.post("/api/workers/{worker_id}")
+def post_worker_change(worker_id: str, body: WorkerBody) -> dict:
+    return shifts.save(body.worker, body.project, body.group, worker_id, body.fresh, body.seen, body.version)
+
+
+class WorkerStartBody(BaseModel):
+    draft: bool = False  # Try the change that waits, or a worker that was never on.
+    seen: str = ""  # Its mark, if it is a draft.
+
+
+@app.post("/api/workers/{worker_id}/start")
+def post_worker_start(worker_id: str, body: WorkerStartBody, request: Request) -> dict:
+    if body.draft and request.scope.get("outside"):
+        raise HTTPException(403, "A worker can only be tried on the computer that runs stationcrew.")
+    return {"chat": chats.get_chat(shifts.rota.start_now(worker_id, body.draft, body.seen if body.draft else None))}
+
+
+class NoteBody(BaseModel):
+    text: str = ""  # nothing clears it
+    seen: str = ""  # the note as the user had it in front of them
+
+
+@app.post("/api/workers/{worker_id}/note")
+def post_worker_note(worker_id: str, body: NoteBody) -> dict:
+    return shifts.change_note(worker_id, body.text, body.seen)
+
+
+class WorkerSeenBody(BaseModel):
+    seen: str = ""  # To switch it on: the mark of what the user has seen.
+
+
+@app.post("/api/workers/{worker_id}/{what}")
+def post_worker_state(worker_id: str, what: Literal["on", "off", "drop", "remove", "restore"], body: WorkerSeenBody | None = None) -> dict:
+    if what == "on":
+        shifts.change(worker_book.turn_on, worker_id, shifts.rota.now(), shifts.rota.zone, body.seen if body else "")
+    else:
+        shifts.change({"off": worker_book.turn_off, "drop": worker_book.drop_draft, "remove": worker_book.remove, "restore": worker_book.restore}[what], worker_id)
+    return shifts.overview()
 
 
 @app.get("/api/start")

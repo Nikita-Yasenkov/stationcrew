@@ -34,7 +34,7 @@ for folder in (ROOT, ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from stationcrew import agents, attachments, browser, certificate, chats, notices, once, outside, push, security, server, views, voice  # noqa: E402
+from stationcrew import agents, attachments, browser, certificate, chats, notices, once, outside, push, security, server, shifts, views, voice, worker_book  # noqa: E402
 from test_workspace import PageTests, use_home  # noqa: E402
 
 FAR = "https://some-name.duckdns.org:8766"
@@ -46,6 +46,7 @@ OPEN = {
     "POST /api/attachments/{key}/discard", "GET /api/voice", "WS /api/voice/listen",
     "GET /api/push", "POST /api/push", "POST /api/push/off", "POST /api/push/test", "GET /api/news", "GET /api/presets", "GET /api/flows",
     "POST /api/flows/{flow_id}/{what}",  # only undo: test_a_phone_can_only_undo_a_flow
+    "GET /api/workers", "GET /api/workers/{worker_id}", "POST /api/workers/{worker_id}/start", "POST /api/workers/{worker_id}/{what}",  # only off: test_what_a_phone_can_do_with_a_worker
 }
 
 
@@ -155,8 +156,8 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
                 continue
             path = route.path
             for method in ["WS"] if isinstance(route, WebSocketRoute) or not hasattr(route, "methods") else sorted(route.methods - {"HEAD"}):
-                filled = path.replace("{action}", "stop") if "agents" in path else path.replace("{action}", "install").replace("{what}", "undo")
-                for name in ("chat_id", "flow_id", "alias", "key", "runtime", "skill_id", "project_id", "variable_id", "provider", "name", "terminal_id", "device_id"):
+                filled = path.replace("{action}", "stop") if "agents" in path else path.replace("{action}", "install").replace("{what}", "off" if "workers" in path else "undo")
+                for name in ("chat_id", "flow_id", "alias", "key", "runtime", "skill_id", "project_id", "variable_id", "worker_id", "provider", "name", "terminal_id", "device_id"):
                     filled = filled.replace("{%s}" % name, "x1")
                 if any(method == one and pattern.fullmatch(filled) for one, pattern in outside.ALLOWED):
                     allowed.add(f"{method} {path}")
@@ -179,6 +180,22 @@ class DoorTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(agents, "change_flows", return_value=None) as change:
             got = await phone.post("/api/flows/build/undo", json={"version": 3}, headers={"origin": FAR})
         self.assertEqual((got.status_code, change.call_args.args[1:]), (200, ("build", 3)))
+
+    async def test_what_a_phone_can_do_with_a_worker(self) -> None:
+        phone, now = await self.pair(), time.time()
+        for name in ("Mail", "Tests"):
+            shifts.change(worker_book.save, worker_book.check({"name": name, "task": "x", "days": ["mon"], "times": ["08:00"]}, now, {}))
+        shifts.change(worker_book.turn_on, "mail", now)
+        self.assertEqual([one["on"] for one in (await phone.get("/api/workers")).json()["workers"]], [True, False])
+        for path, body in (("", {"worker": {}}), ("/tests", {"worker": {}}), ("/tests/on", {}), ("/mail/drop", {}), ("/mail/remove", {}), ("/mail/restore", {}), ("/tests/start", {"draft": True}), ("/mail/note", {"text": "x"})):
+            self.assertEqual((await phone.post(f"/api/workers{path}", json=body, headers={"origin": FAR})).status_code, 403, path)
+        for path, body in (("at-login", {"on": True}), ("awake", {"shifts": "always"})):
+            self.assertEqual((await phone.post(f"/api/{path}", json=body, headers={"origin": FAR})).status_code, 403, path)
+            self.assertEqual((await phone.get(f"/api/{path}")).status_code, 403, path)
+        with mock.patch.object(shifts.rota, "start_now", return_value=chats.create_chat("x", None)["id"]) as start:
+            self.assertEqual((await phone.post("/api/workers/mail/start", json={}, headers={"origin": FAR})).status_code, 200)
+        self.assertEqual(start.call_args.args, ("mail", False, None))
+        self.assertEqual((await phone.post("/api/workers/mail/off", headers={"origin": FAR})).json()["workers"][0]["on"], False)
 
     async def test_nobody_can_shut_the_door(self) -> None:
         port, now = outside.status()["port"], asyncio.get_running_loop()
@@ -521,7 +538,7 @@ class NoticeTests(unittest.TestCase):
 
         news = notices.Notices()
         with mock.patch.object(agents, "list_chats", side_effect=lambda: chats_), mock.patch.object(outside, "wanted", side_effect=lambda: devices), mock.patch.object(outside, "contact", return_value="https://x.example"), \
-                mock.patch.object(outside, "want", side_effect=lambda id, _: devices.pop(id)), mock.patch.object(push, "send", side_effect=send), mock.patch.object(notices.time, "monotonic", side_effect=lambda: clock[0]):
+                mock.patch.object(shifts, "news", return_value=[]), mock.patch.object(outside, "want", side_effect=lambda id, _: devices.pop(id)), mock.patch.object(push, "send", side_effect=send), mock.patch.object(notices.time, "monotonic", side_effect=lambda: clock[0]):
 
             def after(seconds: float) -> int:
                 clock[0] += seconds
@@ -566,6 +583,30 @@ class NoticeTests(unittest.TestCase):
             after(3)
             after(9)
             self.assertEqual((devices, after(60)), ({}, 5))
+
+
+    def test_what_happened_to_a_worker(self) -> None:
+        said = lambda key, **more: {"worker": "mail", "key": key, "title": "Mail", "text": key, "needed": False, "chat": "", "new": True, **more}  # noqa: E731
+        told, found, clock = [], [said("failed:1", needed=True, new=False), said("missed:x")], [1000.0]
+        news = notices.Notices()
+        with mock.patch.object(agents, "list_chats", return_value=[row(id="mail", last_kind="ask")]), mock.patch.object(outside, "wanted", return_value={"phone": SERVICE}), mock.patch.object(outside, "contact", return_value="https://x.example"), \
+                mock.patch.object(shifts, "news", side_effect=lambda: found), mock.patch.object(push, "send", side_effect=lambda *_: told.append(1)), mock.patch.object(notices.time, "monotonic", side_effect=lambda: clock[0]):
+
+            def after(seconds: float) -> int:
+                clock[0] += seconds
+                news.round()
+                return len(told)
+
+            # A shift that was missed while the computer was off is noted in the moment stationcrew starts, and told. What is older isn't.
+            self.assertEqual((after(0), after(3), after(9)), (0, 0, 1))
+            got = news.news("phone")
+            self.assertEqual([(item["worker"], item["chat"], item["text"]) for item in got["items"]], [("mail", "", "missed:x")])
+            self.assertEqual(got["count"], 2)  # the chat's question, and the worker that was switched off. They only have the same id.
+            found.append(said("busy:y", chat="7"))
+            after(3)
+            found[1]["new"] = False
+            self.assertEqual((after(9), after(60)), (2, 2))
+            self.assertEqual([item["chat"] for item in news.news("phone")["items"]], ["7"])
 
 
 TOKEN = "11111111-duck-token-2222"
@@ -1212,6 +1253,9 @@ class DevicePageTests(PageTests):
             with mock.patch.object(notices.notices, "news", return_value=news):
                 shown = await self.signal(phone, address, workers)
             self.assertIn([title, body], shown)
+        items = [{"chat": "", "worker": "mail", "title": "Mail", "text": "Missed.", "needed": False}, {"chat": "", "worker": "post", "title": "Post", "text": "Missed, too.", "needed": False}, {"chat": "2", "worker": "post", "title": "Post", "text": "Waits.", "needed": False}]
+        with mock.patch.object(notices.notices, "news", return_value={"items": items, "count": 0}):
+            self.assertEqual(sorted(await self.signal(phone, address, workers)), [["Mail", "Missed."], ["Post", "Missed, too."], ["Post", "Waits."]])
         with mock.patch.object(notices.notices, "news", side_effect=HTTPException(503)):
             self.assertIn("turn on WireGuard", json.dumps(await self.signal(phone, address, workers)))
         await on_phone("[...document.querySelectorAll('dialog button')].find(e => e.innerText === 'Turn off').click()")

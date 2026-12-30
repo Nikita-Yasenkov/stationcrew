@@ -82,7 +82,8 @@ def get_chat(chat_id: str) -> dict[str, Any]:
         return _find(_load(), chat_id)
 
 
-def create_chat(first_message: str, project: str | None, group: str = "") -> dict[str, Any]:
+def create_chat(first_message: str, project: str | None, group: str = "", **more: Any) -> dict[str, Any]:
+    """more: the "worker" and the "slot" of a scheduled worker's shift, see shifts.py."""
     with LOCK:
         items = _load()
         line = " ".join(blank(first_message).split())
@@ -100,6 +101,7 @@ def create_chat(first_message: str, project: str | None, group: str = "") -> dic
             "last_who": None,
             "last_text": "",
             "archived": False,
+            **more,
         }
         items.append(chat)
         _save(items)

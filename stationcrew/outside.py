@@ -80,6 +80,8 @@ ALLOWED = [(method, re.compile(pattern)) for method, pattern in (
     ("GET", r"/api/presets"),
     ("GET", r"/api/flows"),
     ("POST", r"/api/flows/[^/]+/undo"),
+    ("GET", r"/api/workers(/[^/]+)?"),
+    ("POST", r"/api/workers/[^/]+/(off|start)"),  # switching on needs the computer: a worker goes on after a device is signed out
 )]
 
 _code: dict[str, Any] = {}  # the code for pairing: only here, never on the disk

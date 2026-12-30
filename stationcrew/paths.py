@@ -11,6 +11,16 @@ CONFIG_PATH = ROOT / "agents.json"
 STATE_DIR = ROOT / "state"
 
 
+def use(home: Path) -> None:
+    """Another home. Only right at the start, because other modules keep these paths when they are loaded."""
+    global ROOT, CONFIG_PATH, STATE_DIR
+    ROOT = home.expanduser().resolve()
+    CONFIG_PATH, STATE_DIR = ROOT / "agents.json", ROOT / "state"
+    os.environ.pop("STATIONCREW_HOME", None)
+    if ROOT != (Path.home() / ".stationcrew").resolve():
+        os.environ["STATIONCREW_HOME"] = str(ROOT)
+
+
 def read_file(path: Path) -> str:
     """Windows refuses to open a file in the moment another thread replaces it."""
     for _ in range(20):

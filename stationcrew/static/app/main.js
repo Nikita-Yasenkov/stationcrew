@@ -33,13 +33,13 @@ import { say, sayNow } from "./say.js";
 import { poll as pollSignIns } from "./providers.js";
 import { lookFor } from "./web.js";
 import { foldersDialog } from "./folders.js";
-import { questions, held, needsYou, endOf, silent, signs, signText, pagesOf, pageText } from "./status.js";
+import { questions, held, needsYou, pastShifts, endOf, silent, signs, signText, pagesOf, pageText } from "./status.js";
 
 const $ = (id) => document.getElementById(id), root = document.documentElement;
 const wide = matchMedia("(min-width: 1000px)");
 // On the user's phone the chat list is the first page.
 const listFirst = () => AWAY && !location.hash && matchMedia("(max-width: 599.98px)").matches;
-let chats = [], projects = [], folder = null, group = "", loaded = false, floating = false;
+let chats = [], projects = [], failed = null, folder = null, group = "", loaded = false, floating = false;
 let bar, list, view, log, box, outs, needs, work, manage, docked, chatSize, wantCard = "", side = "chat";   // side: what a narrow window shows
 let terminalsLoaded = false;
 let talk = null, newModels = {};   // the open chat with its events; the models picked for the next new chat
@@ -273,10 +273,10 @@ const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(foldersOf(chat
 
 /* ---------- menus ---------- */
 let sideBefore = "chat";   // where a narrow window goes back to
-async function openManage(area, tab) {
-  if (AWAY) { toast(t("away.only")); return; }
+async function openManage(area, tab, item) {
+  if (!PAGES[area]) { toast(t("away.only")); return; }
   if (!manage.area()) sideBefore = side;
-  if (!await manage.open(area, tab)) return;
+  if (!await manage.open(area, tab, item)) return;
   if (floating) foldList(false, false);
   side = "work";
   draw();
@@ -284,7 +284,22 @@ async function openManage(area, tab) {
 }
 async function toggleManage(area) { if (manage.area() === area && workShown()) { if (await manage.close()) box.focus(); } else openManage(area); }
 const themeButton = () => { const button = iconButton("sun-moon", t("set.theme"), () => { const { now, pick, options } = themes(); openMenu(button, options.map(([value, name, label]) => ({ icon: name, label, checked: value === now, run: () => pick(value) })), t("set.theme")); }, { "aria-haspopup": "menu", "aria-expanded": "false" }); return button; };
-const manageButtons = () => AWAY ? [bell(), el("span", { class: "grow" }), themeButton()] : Object.entries(PAGES).map(([area, page]) => Object.assign(iconButton(page.icon, t(page.label), () => toggleManage(area), { "aria-pressed": "false", class: "ib mg" }), { area }));
+const showWorker = (id) => openManage("team", "workers", id);
+// A link to a worker, such as from a notification. The chat behind it stays.
+function followWorker(before) {
+  const id = location.hash.match(/^#\/worker\/([^/]+)$/)?.[1];
+  if (!id) return false;
+  history.replaceState(null, "", before);
+  showWorker(decodeURIComponent(id));
+  return true;
+}
+// Opens a chat that this page may not know yet.
+async function showChat(id) {
+  await tick(true);
+  if (openId() !== id) location.hash = `#/chat/${encodeURIComponent(id)}`; else if (await manage.close()) toChat();
+}
+const manageButtons = () => AWAY ? [bell(), el("span", { class: "grow" }), ...pageButtons(), themeButton()] : pageButtons();
+const pageButtons = () => Object.entries(PAGES).map(([area, page]) => Object.assign(iconButton(page.icon, t(page.label), () => toggleManage(area), { "aria-pressed": "false", class: "ib mg" }), { area }));
 // The frame of an installed app has the colour of the top bar.
 const applyTheme = (value) => { if (value) root.dataset.theme = value; else delete root.dataset.theme; colorWindow(); };
 const colorWindow = () => document.querySelector("meta[name=theme-color]").setAttribute("content", getComputedStyle($("top")).backgroundColor);
@@ -313,6 +328,7 @@ function palette() {
     openPalette([
       { icon: "plus", label: t("list.new"), run: newChat },
       { icon: "message-circle-question-mark", label: t("pal.next"), run: nextNeed },
+      { icon: "calendar-clock", label: t("worker.tab"), run: () => openManage("team") },
       ...(chat && busy(chat) ? [{ icon: "circle-stop", label: t("chat.stop"), run: () => stop(chat) }] : []),
       ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? nameOf(item.group, item.project) : "", run: go(item.id) })),
       ...looks,
@@ -356,6 +372,7 @@ function palette() {
 // Goes to the next chat that needs the user, and to its first button.
 function nextNeed() {
   const waiting = chats.filter(needsYou);
+  if (!waiting.length && failed?.length) { showWorker(failed[0].id); return; }
   if (!waiting.length) { toast(t("say.none")); return; }
   const next = waiting[(waiting.findIndex((chat) => chat.id === openId()) + 1) % waiting.length];
   wantCard = next.id;
@@ -454,13 +471,15 @@ const moveMenu = (chat, button, at) => run(async () => {
 function chatMenu(chat, button, at) {
   if (!chat) return;
   const act = (path, body) => () => run(async () => { await api(`chats/${chat.id}/${path}`, body); await tick(true); });
-  if (AWAY) { if (busy(chat)) openMenu(button, [{ icon: "circle-stop", label: t("list.stop"), run: () => stop(chat) }], t("list.more", { chat: chat.title }), at); return; }
+  const worker = chat.worker && !windowId ? [{ icon: "calendar-clock", label: t("worker.look"), run: () => showWorker(chat.worker) }] : [];
+  if (AWAY) { if (busy(chat) || worker.length) openMenu(button, [...(busy(chat) ? [{ icon: "circle-stop", label: t("list.stop"), run: () => stop(chat) }] : []), ...worker], t("list.more", { chat: chat.title }), at); return; }
   openMenu(button, [
     { icon: "pencil", label: t("list.rename"), run: async () => {
       const title = await ask({ title: t("list.renameTitle"), label: t("list.name"), value: chat.title, yes: t("list.rename") });
       if (title && title !== chat.title && await act("title", { title })()) toast(t("toast.renamed", { name: title }), act("title", { title: chat.title }));
     } },
     { icon: "folder", label: t("project.move"), off: busy(chat), run: () => moveMenu(chat, button, at) },
+    ...worker,
     ...(windowId ? [] : [{ icon: "monitor", label: t("win.open"), run: () => chatWindow(chat) }]),
     { icon: "circle-stop", label: t("list.stop"), off: !busy(chat), run: () => stop(chat) },
     { icon: "box", label: t(chat.archived ? "list.unarchive" : "list.archive"), run: async () => {
@@ -630,7 +649,7 @@ function build() {
   const projectButton = el("button", { type: "button", class: "pick project", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => menuOpen() ? closeMenu() : projectMenu() }, icon("folder"), projectName, icon("chevron-down"));
   const settings = el("span", { class: "row settings", role: "group", "aria-label": t("app.manage") }, ...(AWAY ? [] : manageButtons()));
   const chatButton = el("button", { type: "button", class: "pick", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => chatMenu(openChat(), chatButton) }, icon("message-square"), chatName, icon("chevron-down"));
-  needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true), onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, place: placeOf });
+  needs = needsButton({ onAnswer: answer, onDone: () => box.focus(true), onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, onWorker: showWorker, place: placeOf });
   const search = iconButton("search", `${t("top.search")} (${keys("K")})`, palette, { class: "ib search" });
   const back = iconButton("message-square", t("top.back"), () => { if (forTabs && side === "chat") { side = "work"; draw(); work.areas()[0]?.enter(); } else toChat(); }, { "aria-pressed": "false" });
   const toolButtons = Object.entries(TOOLS).map(([kind, [name, label]]) => Object.assign(iconButton(name, t(label), () => toggleTool(kind), { "aria-pressed": "false" }), { kind }));
@@ -646,7 +665,7 @@ function build() {
   const start = startView({ onChoose: pickFolder, onProject: newProject, onPick: (button) => menuOpen() ? closeMenu() : projectMenu(button), onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
   view = { start, name };
   down = downScreen({ onTry: () => tick(true) });
-  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, onFlow: toFlow, onFlows: () => openManage("team", "flows"), place: () => placeOf() });
+  log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, onFlow: toFlow, onFlows: () => openManage("team", "flows"), onWorker: windowId ? (id) => toMain(`#/worker/${encodeURIComponent(id)}`) : showWorker, onEditWorker: windowId || AWAY ? null : (id) => openManage("team", "workers", { edit: id }), showChat, place: () => placeOf() });
   docked = dock({ onAnswer: answerHere, onOpen: toChat, place: () => placeOf() });
   work = workArea({ group: groupNow, narrow: () => !roomy(), onBack: leave, onChange: draw, onEmpty: () => { if (forTabs) { leave(); return; } side = "chat"; draw(); box.focus(); }, onStop: () => stop(openChat()), onAct: act, onGive: giveMenu, onQuestion: (who) => { if (isDocked() || !roomy()) toChat(); log.focusCard(who); }, onFile: (path) => work.openFile(path), onTag: addTag });
   manage = manageArea({ onChange: () => {
@@ -654,7 +673,7 @@ function build() {
     if (!manage.area()) side = work.has() ? sideBefore : "chat";
     draw();
     if (left) box.focus();
-  }, tools: { project, group: groupNow, themes, keyRows, toFlow, onSkills: () => box.skills() } });
+  }, tools: { project, group: groupNow, themes, keyRows, toFlow, showChat, onSkills: () => box.skills() } });
   const body = $("body"), chatPart = el("section", { class: "chat", "aria-label": t("top.back") });
   // The work side keeps at least 500 pixels.
   chatSize = grip({ vertical: true, label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
@@ -674,7 +693,7 @@ function draw() {
   setAttr(bar.project, "title", parts ? parts.map((item) => item.path).join("\n") : where || name);
   setText(bar.chatName, chat ? chat.title : t("list.new"));
   setAttr(bar.chat, "aria-label", t("top.chat", { chat: chat ? chat.title : t("list.new") }));
-  bar.chat.disabled = !chat || (AWAY && !busy(chat));   // nothing else in its menu works there
+  bar.chat.disabled = !chat || (AWAY && !busy(chat) && !chat.worker);   // nothing else in its menu works there
   const ready = talkReady(), here = chatHere();
   // The chat moved to another project, or the last tab is gone.
   if (windowId && ready && windowOf() && !leaving && (windowOf().root !== (foldersOf(here)[0]?.path || "") || (forTabs && !tabsOf(windowOf()).length))) { leave(); return; }
@@ -699,12 +718,12 @@ function draw() {
   outs.draw(here.id);
   box.open(here.id);
   box.draw(!!chat && busy(chat));
-  const unread = chats.reduce((sum, item) => sum + (item.archived ? 0 : item.unread), 0);
+  const past = pastShifts(chats), unread = chats.reduce((sum, item) => sum + (item.archived || past.has(item.id) ? 0 : item.unread), 0);
   if (forTabs) document.title = `${work.title()} – ${chat ? chat.title : t("list.new")} – stationcrew`;
   else document.title = `${unread ? `(${unread}) ` : ""}${chat ? chat.title : t("list.new")} – stationcrew`;
   list.update(chats, chat?.id || "", projects);
-  needs.draw(chats);
-  if (!windowId) badge(chats.filter(needsYou).length);
+  needs.draw(chats, failed || []);
+  if (!windowId) badge(chats.filter(needsYou).length + (failed?.length || 0));
   if (chat && wantCard === chat.id && talk?.chat.id === chat.id) { wantCard = ""; if (!(dockIt ? docked : log).focusCard()) box.focus(); }
 }
 
@@ -791,6 +810,9 @@ async function check() {
     await loadViews();
     chats = data.chats;
     ({ folder, group, projects } = data);
+    const before = failed;
+    failed = data.workers;
+    if (before && !windowId) for (const one of failed) if (!before.some((other) => other.id === one.id)) toast(t("worker.wasOff", { name: one.name }), () => showWorker(one.id), "worker.show");
     if (AWAY && chosen) ({ folder, group } = chosen);
     bar.door.hidden = !data.outside || AWAY;
     if (version && data.version !== version) updated = true;
@@ -840,6 +862,8 @@ watchDocs(() => draw());
 watchTerminals(() => { terminalsLoaded = true; draw(); });
 // Links to a chat on the old page.
 if (/^#chat\//.test(location.hash)) history.replaceState(null, "", location.hash.replace("#", "#/"));
+const wanted = /^#\/worker\//.test(location.hash) && location.hash;
+if (wanted) history.replaceState(null, "", "#/new");
 build();
 watchViews((id) => { if (id) work.reload(id); else box.follow(); });
 watchWindows(() => { if (windowId && !windowOf()) keepWindow(); else if (loaded) { work.reload(openId() || NEW); drawNotice(); } }, () => { flushDocs().then(shut); });
@@ -851,8 +875,8 @@ colorWindow();
 drawList();
 wide.addEventListener("change", () => { closeMenu(false); floating = false; });
 addEventListener("resize", draw);
-addEventListener("hashchange", () => {
-  if (!windowId) { opened(); return; }
+addEventListener("hashchange", (e) => {
+  if (!windowId) { if (!followWorker(new URL(e.oldURL).hash || "#/new")) opened(); return; }
   const to = location.hash;
   if (to.startsWith("#/window/")) return;
   history.replaceState(null, "", `#/window/${windowId}`);   // this window stays with its chat
@@ -915,6 +939,7 @@ if (listFirst()) foldList(true, false);
 if (!AWAY) await loadTerminals();
 await tick();
 if (forTabs) work.areas()[0]?.enter(); else box.focus();
+if (wanted && !windowId) { history.replaceState(null, "", wanted); followWorker("#/new"); }
 // Which windows are still open? Three quick questions, so the notice about the others comes soon.
 if (windows().length) for (const wait of [300, 600, 900]) setTimeout(() => { callRoll(); drawNotice(); }, wait);
 loadModels(draw);
