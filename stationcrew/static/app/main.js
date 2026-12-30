@@ -4,6 +4,7 @@ import { openMenu, closeMenu, menuOpen } from "./menu.js";
 import { chatList } from "./chat-list.js";
 import { conversation } from "./conversation.js";
 import { composer } from "./composer.js";
+import { dictationOf } from "./dictate.js";
 import { startView } from "./start.js";
 import { downScreen } from "./down.js";
 import { keepPage, badge } from "./install.js";
@@ -274,7 +275,7 @@ function themes() {
 }
 function keyRows() {
   return [
-    ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["top.files", keys("E", true)], ["top.terminal", keys("J")], ["key.save", keys("S")], ["chat.stop", keys(".", true)], ["set.keys", keys("/")],
+    ["top.search", keys("K")], ["pal.next", keys(".")], ["top.list", keys("B")], ["top.files", keys("E", true)], ["top.terminal", keys("J")], ["key.save", keys("S")], ["chat.stop", keys(".", true)], ["voice.talk", keys("Space", true)], ["set.keys", keys("/")],
     ["key.areas", "F6"], ["key.areasBack", MAC ? "⇧F6" : "Shift+F6"], ["chat.send", MAC ? "Return" : "Enter"], ["key.line", MAC ? "⇧Return" : "Shift+Enter"],
     ["chat.commands", "/"], ["tag.add", "@"], ["key.menu", MAC ? t("key.more") : "Shift+F10"], ["key.close", "Esc"], ["key.leaveEditor", "Esc, Tab"], ["key.leave", MAC ? "⇧Esc" : "Shift+Esc"],
   ].map(([label, combo]) => [t(label), combo]);
@@ -772,6 +773,12 @@ addEventListener("keydown", (e) => {
   } else if (mod && e.shiftKey && !e.altKey && e.code === "Period") {
     e.preventDefault();
     stop(openChat());
+  } else if (mod && e.shiftKey && !e.altKey && e.code === "Space") {
+    e.preventDefault();
+    if (e.repeat) return;
+    closeMenu(false);
+    const field = dictationOf(document.activeElement);
+    if (field) field.toggle(); else box.dictate();
   } else if (mod && e.shiftKey && !e.altKey && e.code === "KeyE") {
     e.preventDefault();
     closeMenu(false);

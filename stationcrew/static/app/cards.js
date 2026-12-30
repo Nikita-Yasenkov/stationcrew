@@ -2,6 +2,7 @@
 import { t, el, icon, iconButton, setText, agentName } from "./util.js";
 import { suggest } from "./suggest.js";
 import { tagging, sending as toSend } from "./tags.js";
+import { dictation } from "./dictate.js";
 import { markdown } from "./markdown.js";
 import { silentText, signText, pageText } from "./status.js";
 import { NAMES, offerOf } from "./models.js";
@@ -35,15 +36,16 @@ export function questionCard({ who, text, options = [], asked, chat, onAnswer, p
     const field = el("input", { class: "in", type: "text", "aria-label": t("ask.box"), placeholder: t("ask.box"), autocomplete: "off" });
     const tags = tagging({ field, place, get: () => files, set: (next) => { files = next; }, redraw: () => list.draw() });
     const list = suggest({ field, label: t("tag.suggest"), sources: [tags.source], onUse() {} });
-    field.addEventListener("keydown", (e) => { if (!e.isComposing) list.key(e); });
-    const form = el("form", { class: "reply", onsubmit: async (e) => { e.preventDefault(); if (field.value.trim() && !sending && await tags.ready()) answer(field.value, toSend(files)); }, onkeydown: (e) => {
+    const mic = dictation({ field });
+    field.addEventListener("keydown", (e) => { if (!e.isComposing && !list.key(e)) mic.key(e); });
+    const form = el("form", { class: "reply", onsubmit: async (e) => { e.preventDefault(); if (mic.on()) mic.finish(); else if (field.value.trim() && !sending && await tags.ready()) answer(field.value, toSend(files)); }, onkeydown: (e) => {
       if (e.defaultPrevented) return;
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
       e.stopPropagation();   // closes only the answer, not the list around it
       close();
-    } }, tags.node, el("div", { class: "row" }, tags.clip, field, el("button", { type: "submit", class: "ib go", "aria-label": t("ask.send"), title: t("ask.send") }, icon("arrow-up")), iconButton("x", t("app.cancel"), () => close()), tags.input), list.list);
-    const close = () => { tags.drop(); choices(true); };
+    } }, tags.node, el("div", { class: "row" }, tags.clip, field, mic.button, el("button", { type: "submit", class: "ib go", "aria-label": t("ask.send"), title: t("ask.send") }, icon("arrow-up")), iconButton("x", t("app.cancel"), () => close()), tags.input), mic.line, list.list);
+    const close = () => { mic.drop(); tags.drop(); choices(true); };
     tags.dropOn(form);
     row.replaceChildren(form);
     field.focus();

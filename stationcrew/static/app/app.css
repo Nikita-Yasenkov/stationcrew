@@ -205,6 +205,14 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .reply { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
 .reply .menu.slash { position: static; max-height: 200px; box-shadow: none; }
 
+/* dictation */
+.ib.mic[aria-pressed=true] { background: var(--on); color: var(--run); }
+.hearing { gap: 10px; padding: 0 0 0 6px; color: var(--mute); font-size: 13px; }
+.hearing[hidden] { display: none; }
+.level { display: flex; align-items: center; gap: 3px; height: 16px; color: var(--run); }
+.level i { width: 3px; height: 100%; border-radius: 2px; background: currentColor; transform: scaleY(.15); transition: transform .1s; }
+.form progress { width: 100%; accent-color: var(--run); }
+
 /* a new chat */
 .start { margin: auto; padding: 28px 20px; width: min(600px, 100%); display: flex; flex-direction: column; gap: 20px; align-items: flex-start; }
 .start .row { flex-wrap: wrap; }
@@ -374,7 +382,7 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .docked .card { margin: 10px 12px 0; padding: 10px 12px; gap: 8px; max-height: 40vh; overflow: auto; }
 [data-docked=true] .comp { width: auto; margin: 10px 12px 12px; }
 [data-docked=true] .comp form { flex-flow: row wrap; align-items: center; padding: 6px; }
-[data-docked=true] .comp .tagged { flex: 0 0 100%; }
+[data-docked=true] .comp .tagged, [data-docked=true] .comp .hearing { flex: 0 0 100%; }
 [data-docked=true] .comp textarea { flex: 1; }
 [data-docked=true] .comp .tools { flex: none; }
 [data-docked=true] .comp .opt, [data-docked=true] .comp .grow { display: none; }

@@ -1,8 +1,10 @@
-// Settings: the theme, how agents run, and the list of shortcuts.
-import { t, el, api, setAttr } from "./util.js";
+// Settings: the theme, how agents run, dictation, and the list of shortcuts.
+import { t, el, api, setAttr, setText, keys } from "./util.js";
 import { choice, flipField } from "./form.js";
 import { toast } from "./toast.js";
 import { installField } from "./install.js";
+import { ask } from "./dialog.js";
+import { voice, onVoice, look, install, cancel, remove, turn, problemText, share, mb } from "./voice.js";
 
 const still = (node) => () => ({ node, title: () => "", actions: () => [], dirty: () => false, back() {}, failed() {}, async load() {} });
 export function lookPage({ themes }) {
@@ -24,5 +26,34 @@ export function workPage() {
     }));
   };
   return { ...still(box)(), failed(message) { if (!box.querySelector(".sw")) box.replaceChildren(); toast(message); }, async load() { show((await api("settings")).restart_silent); } };
+}
+export function voicePage() {
+  const box = el("div", { class: "form" }), part = el("div", { class: "f", role: "group", "aria-label": t("voice.download") }), sw = el("div");
+  const status = el("p", { class: "mute", role: "status" }), problem = el("p", { class: "bad", role: "alert" }), bar = el("progress", { max: 100, "aria-label": t("voice.download") }), buttons = el("div", { class: "row wrap" });
+  part.append(el("b", {}, t("voice.download")), status, bar, problem, buttons);
+  const button = (label, run, main) => el("button", { type: "button", class: `tb ${main ? "pri" : ""}`, "data-key": label, onclick: async (e) => { e.currentTarget.disabled = true; await run(); draw(true); } }, t(label));
+  let shown = "";
+  function draw(again) {
+    const now = voice();
+    if (!now) return;
+    if (!sw.firstChild) sw.append(flipField(t("voice.on"), t("voice.onNote", { keys: keys("Space", true) }), now.on, turn)); else setAttr(sw.querySelector(".sw"), "aria-checked", String(now.on));
+    const { state, step } = now, part = share(now);
+    setText(status, { unsupported: "", off: t("voice.offNote", { size: mb(now.size) }), loading: t(step === "unpack" ? "voice.unpacking" : "voice.loadingNote", { got: mb(now.got), size: mb(now.size), part }), ready: t("voice.readyNote", { size: mb(now.used) }) }[state]);
+    status.hidden = state === "unsupported";
+    bar.hidden = state !== "loading";
+    if (step === "unpack") bar.removeAttribute("value"); else bar.value = part;
+    setText(problem, problemText(now));
+    problem.hidden = !problem.textContent;
+    const wanted = state + !!now.used;
+    if (!again && wanted === shown) return;
+    const inside = buttons.contains(document.activeElement);
+    shown = wanted;
+    const drop = button("voice.remove", async () => { if (await ask({ title: t("voice.removeTitle"), body: t("voice.removeBody", { size: mb(now.used) }), yes: t("voice.remove"), bad: true }) !== null) await remove(); });
+    buttons.replaceChildren(...{ unsupported: now.used ? [drop] : [], off: [button("voice.get", install, true), ...(now.used ? [drop] : [])], loading: [button("app.cancel", cancel)], ready: [drop] }[state]);
+    if (inside) buttons.firstElementChild?.focus();
+  }
+  const off = onVoice(() => { if (box.isConnected || !shown) draw(); else off(); });
+  box.append(sw, part, el("p", { class: "mute" }, t("voice.private")), el("p", { class: "mute" }, t("voice.credit")));
+  return { ...still(box)(), async load() { await look(); draw(); } };
 }
 export const keysPage = ({ keyRows }) => still(el("ul", { class: "page" }, ...keyRows().map(([label, combo]) => el("li", { class: "li slim ink" }, el("span", { class: "grow" }, label), el("kbd", {}, combo)))))();

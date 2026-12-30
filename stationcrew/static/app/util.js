@@ -39,12 +39,12 @@ export function el(tag, props = {}, ...children) {
   return node;
 }
 
-const SVG = "http://www.w3.org/2000/svg";
+const SVG = "http://www.w3.org/2000/svg", EXTRA = new Set(["mic"]);   // in icons-extra.svg
 export function icon(name) {
   const svg = document.createElementNS(SVG, "svg"), use = document.createElementNS(SVG, "use");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("aria-hidden", "true");
-  use.setAttribute("href", `/static/app/icons.svg#i-${name}`);
+  use.setAttribute("href", `/static/app/${EXTRA.has(name) ? "icons-extra" : "icons"}.svg#i-${name}`);
   svg.append(use);
   return svg;
 }

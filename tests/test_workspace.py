@@ -91,10 +91,12 @@ class FileTests(unittest.TestCase):
         code = "\n".join(path.read_text(encoding="utf-8") for path in APP.glob("*.js"))
         used = set(re.findall(r'"([a-z]+\.[A-Za-z0-9]+)"', code)) - {"strings.json"}
         self.assertEqual(used - set(ours) - set(extra), set())
-        icons = set(re.findall(r'<symbol id="i-([a-z0-9-]+)"', (APP / "icons.svg").read_text(encoding="utf-8")))
+        icons, more = (set(re.findall(r'<symbol id="i-([a-z0-9-]+)"', (APP / name).read_text(encoding="utf-8"))) for name in ("icons.svg", "icons-extra.svg"))
+        self.assertEqual(icons & more, set())
+        self.assertEqual(more, set(re.findall(r'"([a-z0-9-]+)"', re.search(r"EXTRA = new Set\(\[(.*?)\]", code)[1])))
         named = set(re.findall(r'icon(?:Button)?\("([a-z0-9-]+)"', code)) | set(re.findall(r'icon: "([a-z0-9-]+)"', code))
         self.assertTrue(named)
-        self.assertEqual(named - icons, set())
+        self.assertEqual(named - icons - more, set())
 
     def test_the_page_needs_the_access_link(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(agents, "STATE_DIR", Path(tmp)):

@@ -34,6 +34,7 @@ from . import skills
 from . import tags
 from . import terminals
 from . import views
+from . import voice
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -64,6 +65,7 @@ async def lifespan(app: FastAPI):
     agents.resume_loop()
     views.tidy()
     yield
+    await asyncio.to_thread(voice.close)
     await app.state.terminals.stop()
     await app.state.browser.stop()
 
@@ -308,6 +310,68 @@ def get_settings() -> dict:
 def post_restart_silent(body: FlagBody) -> dict:
     agents.set_restart_silent(body.value)
     return get_settings()
+
+
+# Dictation. An error's text is a code here, and the page has the words for it.
+@app.get("/api/voice")
+def get_voice() -> dict:
+    return voice.status()
+
+
+@app.post("/api/voice")
+def post_voice(body: FlagBody) -> dict:
+    voice.set_on(body.value)
+    return voice.status()
+
+
+@app.post("/api/voice/{action}")
+def post_voice_action(action: Literal["install", "cancel", "remove"]) -> dict:
+    try:
+        {"install": voice.install, "cancel": voice.cancel, "remove": voice.remove}[action]()
+    except voice.VoiceError as exc:
+        return {**voice.status(), "error": str(exc)}
+    return voice.status()
+
+
+@app.websocket("/api/voice/listen")
+async def listen(socket: WebSocket) -> None:
+    """The user's voice one way, as 16-bit numbers at 16 kHz, and what was said the other. Closing it throws the rest away."""
+    if not security.socket_allowed(socket):
+        await socket.close(1008)
+        return
+    await socket.accept()
+    ear = voice.Ear()
+
+    async def show() -> None:
+        while True:
+            message = await ear.heard.get()
+            await socket.send_json(message)
+            if message.get("done") or message.get("error"):
+                return
+
+    async def take() -> None:
+        while (message := await socket.receive())["type"] != "websocket.disconnect":
+            if data := message.get("bytes"):
+                await asyncio.to_thread(ear.sound, data)
+            elif message.get("text") == "finish":
+                await asyncio.to_thread(ear.finish)
+
+    jobs: list[asyncio.Task] = []
+    try:
+        await asyncio.to_thread(ear.start)
+        jobs = [asyncio.create_task(job()) for job in (show, take)]
+        await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+    except voice.VoiceError as exc:
+        await socket.send_json({"error": str(exc)})
+    finally:
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        await asyncio.to_thread(ear.close)
+    try:
+        await socket.close()
+    except (RuntimeError, WebSocketDisconnect):
+        pass  # the page closed it first
 
 
 @app.get("/api/start")
