@@ -411,8 +411,8 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .file:focus-visible { outline-offset: -2px; }
 .file img { display: block; max-width: 100%; margin: 16px auto; }
 .doc { padding: 16px; max-width: 792px; }
-/* a PDF */
-.pdf { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* a PDF or a table */
+.doc-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .pdf-tools { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 5px 12px 5px 16px; border-bottom: 1px solid var(--line); }
 .pdf-tools .in { height: 28px; }
 .pdf-tools .in.num { width: 48px; text-align: center; }
@@ -425,13 +425,37 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .pages:focus-visible { outline-offset: -2px; }
 /* PDF.js counts the edge of a page outside of its width. */
 :where(.pdfViewer, .pdfViewer *) { box-sizing: content-box; }
-.pdf-over { position: absolute; inset: 0; overflow: auto; background: var(--bg); }
-.pdf-over form { max-width: 360px; margin: 32px auto; padding: 0 16px; }
+.doc-over { position: absolute; z-index: 5; inset: 0; overflow: auto; background: var(--bg); }
+.cell-bar { flex: none; display: flex; align-items: center; gap: 12px; min-height: 39px; padding: 5px 12px 5px 16px; border-bottom: 1px solid var(--line); }
+.spot { flex: none; min-width: 48px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.formula { flex: 1; max-height: 63px; overflow: auto; font-family: var(--mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sheet-about { flex: none; padding: 6px 16px; border-bottom: 1px solid var(--line); }
+.grid { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; background: var(--bg); font-size: 13px; line-height: 25px; }
+.grid:focus-visible { outline-offset: -2px; }
+.grid-all { position: relative; }
+.grid-top { position: sticky; z-index: 3; top: 0; height: 26px; background: var(--chrome); }
+.line { position: absolute; left: 0; width: 100%; height: 26px; }
+.cell { position: absolute; top: 0; height: 26px; padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: solid var(--line); border-width: 0 1px 1px 0; font-variant-numeric: tabular-nums; }
+.cell.right { text-align: right; }
+.cell.middle, .cell.name { text-align: center; }
+.cell.waits { color: var(--mute); font-style: italic; }
+.cell.joined { z-index: 1; background: var(--bg); }
+.cell[aria-selected=true] { outline: 2px solid var(--run); outline-offset: -2px; }
+.cell.name, .side, .corner { background: var(--chrome); color: var(--icon); }
+.side, .corner { position: sticky; z-index: 2; left: 0; width: 56px; height: 26px; border: solid var(--line); border-width: 0 1px 1px 0; text-align: center; font-variant-numeric: tabular-nums; }
+.corner { z-index: 4; }
+.cell.name.on, .side.on { background: var(--on); color: var(--ink); font-weight: 600; }
+.sheets { flex: none; display: flex; overflow-x: auto; background: var(--chrome); border-top: 1px solid var(--line); }
+.sheet { flex: none; height: 34px; padding: 0 14px; border: 0; border-right: 1px solid var(--line); background: none; color: var(--icon); white-space: nowrap; }
+.sheet[aria-selected=true] { background: var(--bg); color: var(--ink); font-weight: 600; }
+.sheet:focus-visible, .formula:focus-visible { outline-offset: -2px; }
+.doc-over form { max-width: 360px; margin: 32px auto; padding: 0 16px; }
 @media (max-width: 599.98px) {
   .pdf-tools { padding-inline: 8px; }
   .pdf-tools .in { height: 40px; font-size: 16px; }
   .pdf-find .in { max-width: none; }
-  .pdf-tools > .tb { display: none; }   /* it is in the menu too */
+  .sheet { height: 44px; }
+  .pdf-tools > .tb, .cell-bar > .tb { display: none; }   /* it is in the menu too */
 }
 .code { flex: 1; min-width: 0; min-height: 0; overflow: hidden; position: relative; }
 .code:has(.cm-focused)::after { content: ""; position: absolute; z-index: 300; inset: 0; border: 2px solid var(--run); pointer-events: none; }

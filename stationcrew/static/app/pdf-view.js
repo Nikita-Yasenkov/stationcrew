@@ -1,5 +1,6 @@
 // The pages of a PDF: scrolling, zoom, search and copying. PDF.js draws them; it is loaded when the first PDF is opened.
-import { t, el, icon, iconButton, setText, setAttr } from "./util.js";
+import { t, el, iconButton, setText, setAttr } from "./util.js";
+import { cover } from "./cover.js";
 
 const LIB = new URL("./lib/pdfjs/", import.meta.url).href;
 const WHOLE = 20 * 1048576;   // Up to this size the whole file is read at once, so its pages stay readable when it changes.
@@ -28,29 +29,15 @@ export function pdfView({ label, extra }) {
   const found = el("span", { class: "mute", role: "status" }), before = iconButton("chevron-up", t("pdf.before"), () => search(true)), after = iconButton("chevron-down", t("pdf.after"), () => search(false));
   const tools = el("div", { class: "pdf-tools", role: "group", "aria-label": t("pdf.tools") },
     el("div", { class: "row tight" }, page, count), el("div", { class: "row tight" }, less, fit, more), el("div", { class: "row tight pdf-find" }, find, found, before, after), extra);
-  const old = el("div", { class: "note", role: "status" }, icon("triangle-alert"), el("span", { class: "grow" }));
-  const over = el("div", { class: "pdf-over" });
-  const node = el("div", { class: "pdf" }, tools, old, el("div", { class: "stage" }, box, over));
+  const cape = cover(() => box.focus()), node = el("div", { class: "doc-view pdf" }, tools, cape.line, el("div", { class: "stage" }, box, cape.over));
   const controls = [page, less, more, fit, find, before, after];
   // wanted is the file to show, shown the one on the screen, task the one being opened.
-  let lib = null, viewer = null, links = null, bus = null, finder = null, shown = null, task = null, wanted = null, failedAt = 0, password = "", covered = "", broken = "", place = null, sought = "", ended = false;
+  let lib = null, viewer = null, links = null, bus = null, finder = null, shown = null, task = null, wanted = null, failedAt = 0, password = "", broken = "", place = null, sought = "", ended = false;
   const stop = new AbortController();
 
-  /* ---------- what is over the pages: a message, or the question for the password ---------- */
-  function cover(key, ...content) {
-    if (covered === key) return;
-    const inside = over.contains(document.activeElement);
-    covered = key;
-    over.hidden = !key;
-    over.replaceChildren(...content);
-    if (key.startsWith("password") && inside) over.querySelector("input").focus();
-    else if (inside && !key) focus();
-  }
-  const message = (text) => cover(text, el("p", { class: "mute pad", role: "status" }, text));
-  function warn(text) { old.hidden = !text; setText(old.lastElementChild, text); }
   function askPassword(answer, wrong) {
     const field = el("input", { class: "in", type: "password", "aria-label": t("pdf.password"), autocomplete: "off", required: true });
-    cover(`password ${wrong} ${Date.now()}`, el("form", { class: "f", onsubmit: (e) => { e.preventDefault(); if (!field.value) return; password = field.value; message(t("web.loading")); answer(password); } },
+    cape.show(`password ${wrong} ${Date.now()}`, el("form", { class: "f", onsubmit: (e) => { e.preventDefault(); if (!field.value) return; password = field.value; cape.message(t("web.loading")); answer(password); } },
       el("p", { role: "status" }, t(wrong ? "pdf.wrong" : "pdf.locked")), field, el("div", { class: "row" }, el("button", { type: "submit", class: "tb pri" }, t("pdf.open")))));
   }
 
@@ -59,7 +46,7 @@ export function pdfView({ label, extra }) {
   async function load() {
     if (ended || task || !wanted || wanted.key === shown?.key || !visible() || Date.now() - failedAt < AGAIN) return;
     const file = wanted, mine = task = { key: file.key };
-    if (!shown) message(t("web.loading"));
+    if (!shown) cape.message(t("web.loading"));
     try {
       lib ||= await loadLib();
       if (ended) return;
@@ -68,7 +55,7 @@ export function pdfView({ label, extra }) {
       let tried = false;
       mine.loading = pdf.getDocument({
         url: file.url, password: password || undefined, cMapUrl: `${LIB}cmaps/`, cMapPacked: true, standardFontDataUrl: `${LIB}standard_fonts/`, wasmUrl: `${LIB}wasm/`, iccUrl: `${LIB}iccs/`,
-        disableRange: !big, disableStream: big, disableAutoFetch: big, rangeChunkSize: PART, isOffscreenCanvasSupported: true,
+        disableRange: !big, disableStream: big, disableAutoFetch: big, rangeChunkSize: PART,
       });
       mine.loading.onPassword = (answer, reason) => {
         askPassword(answer, reason === pdf.PasswordResponses.INCORRECT_PASSWORD && tried);
@@ -84,7 +71,7 @@ export function pdfView({ label, extra }) {
       // A damaged file is read again when it changes, everything else after a moment.
       const damaged = ["InvalidPDFException", "FormatError"].includes(error?.name);
       if (damaged) broken = file.key; else { failedAt = Date.now(); console.error(error); }
-      if (shown) { cover(""); warn(t("pdf.old")); } else message(t(damaged ? "pdf.broken" : lib ? "pdf.failed" : "pdf.noViewer"));
+      if (shown) { cape.hide(); cape.warn(t("pdf.old")); } else cape.message(t(damaged ? "pdf.broken" : lib ? "pdf.failed" : "pdf.noViewer"));
     } finally { if (task === mine) task = null; }
     next();
   }
@@ -122,8 +109,8 @@ export function pdfView({ label, extra }) {
     viewer.setDocument(doc);
     links.setDocument(doc);
     last?.loading.destroy();
-    warn("");
-    cover("");
+    cape.warn("");
+    cape.hide();
     for (const control of controls) control.disabled = false;
   }
 
@@ -190,10 +177,9 @@ export function pdfView({ label, extra }) {
   node.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f" && shown) { e.preventDefault(); find.focus(); find.select(); }
   });
-  const focus = () => (over.querySelector("input") || box).focus();
+  const focus = () => (cape.over.querySelector("input") || box).focus();
 
   for (const control of controls) control.disabled = true;
-  over.hidden = old.hidden = true;
   return {
     node, focus,
     show(file) { wanted = file; next(); },

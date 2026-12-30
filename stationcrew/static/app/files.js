@@ -6,12 +6,14 @@ import { markdown } from "./markdown.js";
 import { toast } from "./toast.js";
 import { ask } from "./dialog.js";
 import { pdfView } from "./pdf-view.js";
+import { sheetView } from "./sheet-view.js";
 import { say } from "./say.js";
 import { compareView, goLine, selectedLines } from "./editor.js";
 import { docOf, readDoc, openDoc, scrollBack, closeDoc, saveDoc, discard, accept, keepMine, useTheirs, undoChange, textOf, changeText, conflictText, theirsText, fileMarks } from "./docs.js";
 
 const AGAIN = 3000;   // milliseconds between looks at the disk
 const query = (values) => new URLSearchParams(values).toString();
+const isTable = (name) => /\.(csv|tsv)$/i.test(name);
 const isMarkdown = (name) => /\.(md|mdc|markdown)$/i.test(name);
 const unfolded = new Map();   // folder of a project -> its open folders, the same in every tree. "" is the folder itself.
 
@@ -173,7 +175,7 @@ export function fileView(path, { onOpen, onTag }) {
   const editButton = iconButton("pencil", t("file.edit"), () => setSource(!source));
   const tagButton = iconButton("plus", t("tag.message"), () => tag());
   const main = el("div", { class: "fill" }, bars, body, code, compared), node = el("div", { class: "fill over" }, main, tree.node);
-  let root = "", folders = [], doc = null, source = false, line = 0, readAt = 0, error = "", drawn = "", drawnBars = "", comparing = null, wanted = false, told = "", place = null, pdf = null;
+  let root = "", folders = [], doc = null, source = false, line = 0, readAt = 0, error = "", drawn = "", drawnBars = "", comparing = null, wanted = false, told = "", place = null, paper = null, texts = 0;
   tree.node.classList.add("beside");
   tree.node.hidden = true;
 
@@ -185,8 +187,8 @@ export function fileView(path, { onOpen, onTag }) {
   tree.node.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); showTree(false); treeButton.focus(); } });
   main.addEventListener("pointerdown", () => showTree(false));
 
-  const formatted = () => isMarkdown(path) && !source;
-  const focus = () => { if (pdf && !pdf.node.hidden) pdf.focus(); else if (doc?.view && !code.hidden) doc.view.focus(); else if (comparing && !compared.hidden) comparing.view.focus(); else body.focus(); };
+  const twoWays = isMarkdown(path) || isTable(path), formatted = () => twoWays && !source;
+  const focus = () => { if (paper && !paper.node.hidden) paper.focus(); else if (doc?.view && !code.hidden) doc.view.focus(); else if (comparing && !compared.hidden) comparing.view.focus(); else body.focus(); };
   function setSource(on) { source = on; show(); focus(); }
   const act = (work, text) => { const back = work(doc); show(); if (text) toast(text, back); focus(); };
 
@@ -245,24 +247,28 @@ export function fileView(path, { onOpen, onTag }) {
     try { await api("files/launch", at(got)); toast(t("toast.launched")); } catch (problem) { toast(problem instanceof TypeError ? t("app.error") : problem.message); }
   }
   const launchButton = (small) => el("button", { type: "button", class: `tb ${small || ""}`, onclick: launch }, t("file.launch"));
-  function showPdf(got) {
-    if (!pdf) { pdf = pdfView({ label: path, extra: launchButton("small") }); main.append(pdf.node); }
-    pdf.node.hidden = false;
-    pdf.show({ url: `/api/files/pdf?${query({ ...at(got), v: got.modified })}`, key: `${got.full} ${got.modified}`, size: got.size });
-    if (place !== node.parentNode) { pdf.scrollBack(); place = node.parentNode; }
+  // A PDF or a table, in a viewer of its own. A table shows text that isn't saved yet too.
+  function showPaper(got) {
+    const kind = got.kind === "pdf" ? pdfView : sheetView;
+    if (paper?.kind !== kind) { dropPaper(); paper = { kind, ...kind({ label: path, extra: launchButton("small") }) }; main.append(paper.node); }
+    paper.node.hidden = false;
+    if (doc.dirty && doc.state.doc !== paper.typed) { paper.typed = doc.state.doc; texts += 1; }
+    paper.show(doc.dirty ? { text: textOf(doc), key: `text ${texts}`, table: true } : { url: `/api/files/document?${query({ ...at(got), v: got.modified })}`, key: `${got.full} ${got.modified}`, size: got.size, table: isTable(path), old: /\.xls$/i.test(path) });
+    if (place !== node.parentNode) { paper.scrollBack(); place = node.parentNode; }
   }
+  function dropPaper() { paper?.end(); paper?.node.remove(); paper = null; }
 
   /* ---------- the file ---------- */
   function show() {
     if (!doc) return;
-    const got = doc.info, text = !!doc.state, asDoc = text && formatted(), isPdf = !text && !error && got?.kind === "pdf";
+    const got = doc.info, text = !!doc.state, asDoc = text && formatted(), asPaper = !comparing && !error && !doc.gone && (text ? asDoc && isTable(path) : ["pdf", "sheet"].includes(got?.kind));
     if (wanted && !doc.theirs) wanted = false;
     if (comparing && (!wanted || comparing.theirs !== doc.theirs || comparing.mine !== doc.state.doc)) { comparing.view.destroy(); comparing = null; }
     if (wanted && !comparing) comparing = { theirs: doc.theirs, mine: doc.state.doc, view: compareView({ mine: textOf(doc), theirs: doc.theirs.text, name: doc.name, label: `${t("file.compare")}: ${path}`, parent: compared }) };
     compared.hidden = !comparing;
     code.hidden = !text || asDoc || !!comparing;
-    body.hidden = !!comparing || (text && !asDoc) || isPdf;
-    if (isPdf) showPdf(got); else if (pdf) pdf.node.hidden = true;
+    body.hidden = !!comparing || (text && !asDoc) || asPaper;
+    if (asPaper) showPaper(got); else if (paper) paper.node.hidden = true;
     if (!code.hidden) {
       if (!doc.view) openDoc(doc, code); else if (place !== node.parentNode) scrollBack(doc);
       place = node.parentNode;
@@ -270,7 +276,7 @@ export function fileView(path, { onOpen, onTag }) {
     }
     if (!body.hidden) showOther(got, asDoc);
     tagButton.hidden = !doc.info || !!doc.gone || !!error;
-    editButton.hidden = !text || !isMarkdown(path);
+    editButton.hidden = !text || !twoWays;
     setAttr(editButton, "aria-pressed", source);
     const now = listBars(), key = now.map((item) => item.key).join("|");
     if (key !== drawnBars) {
@@ -315,9 +321,7 @@ export function fileView(path, { onOpen, onTag }) {
   function leave() {
     comparing?.view.destroy();
     comparing = null;
-    pdf?.end();
-    pdf?.node.remove();
-    pdf = null;
+    dropPaper();
     if (doc) closeDoc(doc);
     doc = null;
   }
@@ -326,7 +330,7 @@ export function fileView(path, { onOpen, onTag }) {
     buttons: [tagButton, editButton, treeButton],
     menu: () => [
       ...(tagButton.hidden ? [] : [{ icon: "plus", label: tagLabel(), run: tag }]),
-      ...(doc?.state && isMarkdown(path) ? [{ icon: source ? "file" : "pencil", label: t(source ? "file.formatted" : "file.edit"), run: () => setSource(!source) }] : []),
+      ...(doc?.state && twoWays ? [{ icon: source ? "file" : "pencil", label: t(!source ? "file.edit" : isTable(path) ? "file.table" : "file.formatted"), run: () => setSource(!source) }] : []),
       ...(doc?.state && (doc.dirty || doc.gone) && !doc.theirs ? [{ icon: "save", label: t("file.save"), run: save }] : []),
       ...(doc?.info?.program && !doc.gone && !error ? [{ icon: "laptop", label: t("file.launch"), run: launch }] : []),
       ...(doc?.info?.full ? [{ icon: "copy", label: t("file.copyPath"), run: async () => toast(t(await copy(doc.info.full) ? "toast.copied" : "toast.noCopy")) }] : []),

@@ -15,6 +15,7 @@ from . import agents
 from . import edits
 from . import programs
 from . import team
+from . import unpack
 
 TEXT_LIMIT = 1_000_000
 SAVE_LOCK = threading.Lock()
@@ -34,11 +35,16 @@ IMAGES = {
     ".ico": "image/x-icon",
     ".svg": "image/svg+xml",
 }
-PDF = "application/pdf"
+SHEETS = (".xlsx", ".xlsm", ".xls")
+TABLES = (".csv", ".tsv")
 
 
 class FileError(Exception):
     """Raised for user-facing explorer errors."""
+
+
+class TooLarge(FileError):
+    """Raised when a document would need too much memory."""
 
 
 def _known() -> list[Path]:
@@ -352,26 +358,41 @@ def open_path(root: str, path: str, seen: float = 0, exact: bool = False, group:
             return {**out, "kind": "image"}
         if full.suffix.lower() == ".pdf":
             return {**out, "kind": "pdf"}
+        if full.suffix.lower() in SHEETS:
+            return {**out, "kind": "sheet"}
         with full.open("rb") as fh:
             raw = fh.read(TEXT_LIMIT)
     except OSError as exc:
         raise FileError(f"Can't read {full.name}: {exc.strerror}") from exc
     if not raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) and b"\0" in raw[:8192]:
-        return {**out, "kind": "binary"}
+        return {**out, "kind": "sheet" if full.suffix.lower() in TABLES else "binary"}
     text, written = _decode(raw)
     cut = stat.st_size > TEXT_LIMIT
     out.update(kind="text", text=text.replace("\r\n", "\n"), cut=cut, version=_version(raw), locked=cut or not written)
     return {**out, "edit": edits.load(full), "by": _who(full)}
 
 
-def pdf(root: str, path: str, seen: float) -> Path:
-    """A PDF is read in parts. Parts of two versions don't fit together, so seen says which one is being read."""
+_measured: dict[tuple[str, float], bool] = {}
+
+
+def document(root: str, path: str, seen: float) -> tuple[Path, str]:
+    """A document for its viewer. A PDF is read in parts, and parts of two versions don't fit together, so seen says which one is being read."""
     full = _inside(_root(root), path)
-    if full.suffix.lower() != ".pdf" or not full.is_file():
-        raise FileError("That is not a PDF.")
-    if full.stat().st_mtime != seen:
-        raise FileError("This PDF has changed.")
-    return full
+    suffix = full.suffix.lower()
+    if suffix not in (".pdf", *SHEETS, *TABLES) or not full.is_file():
+        raise FileError("That is not a document that can be shown.")
+    if (modified := full.stat().st_mtime) != seen:
+        raise FileError("This file has changed.")
+    if suffix == ".pdf":
+        return full, "application/pdf"
+    key = str(full), modified
+    if key not in _measured:
+        if len(_measured) > 100:
+            _measured.clear()
+        _measured[key] = unpack.fits(full)
+    if not _measured[key]:
+        raise TooLarge("This file is too large to be shown here.")
+    return full, "application/octet-stream"
 
 
 def launch(root: str, path: str) -> None:

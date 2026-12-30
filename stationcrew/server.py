@@ -569,9 +569,13 @@ def get_file_image(root: str, path: str) -> FileResponse:
     return FileResponse(full, media_type=kind, headers=SANDBOX)
 
 
-@app.get("/api/files/pdf")
-def get_file_pdf(root: str, path: str, v: float) -> FileResponse:
-    return FileResponse(files.pdf(root, path, v), media_type=files.PDF, headers=SANDBOX)
+@app.get("/api/files/document")
+def get_document(root: str, path: str, v: float) -> FileResponse:
+    try:
+        full, kind = files.document(root, path, v)
+    except files.TooLarge as exc:
+        raise HTTPException(413, str(exc)) from exc
+    return FileResponse(full, media_type=kind, headers=SANDBOX)
 
 
 class LaunchBody(BaseModel):
