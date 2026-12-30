@@ -75,6 +75,30 @@ else:
     time.sleep(60)
 """
 
+# Like Claude Code: it stays open while a command it started in the background runs, and then takes one more turn.
+LEAVES = r"""
+import json, pathlib, subprocess, sys
+name, who, first, then, seconds, kind = sys.argv[1:]
+text = sys.stdin.read()
+def out(**e): print(json.dumps(e), flush=True)
+def tasks(*items): out(type="system", subtype="background_tasks_changed", tasks=list(items))
+out(type="system", subtype="init", session_id="s1")
+if not name.startswith(who):
+    out(type="result", result="DONE: ok" if "RESULT from" in text else "HANDOFF researcher\nTASK: Look")
+elif "Their answer:" in text:
+    out(type="result", result="Used it")
+else:
+    child = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({seconds})"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pathlib.Path(name + ".pid").write_text(str(child.pid))
+    if kind != "old": tasks({"task_id": "b1", "task_type": kind, "description": "Start the app server"})
+    out(type="result", result=first)
+    child.wait()
+    if kind != "old": tasks()
+    out(type="system", subtype="init", session_id="s1")
+    out(type="assistant", message={"content": [{"type": "text", "text": then}]})
+    out(type="result", result=then, origin={"kind": "task-notification"})
+"""
+
 
 class JobTests(unittest.TestCase):
     _start_agent = test_loops.LoopTests._start_agent
@@ -530,6 +554,118 @@ class JobTests(unittest.TestCase):
         chat = self.hanging("leaves", 60)
         self.assertEqual(self.finished(chat), "ready")
         self.assertLess(time.monotonic() - started, 10)
+
+    def leaving(self, who: str, first: str, then: str = "It has ended.", seconds: float = 60, kind: str = "local_bash", left: float = 0.5) -> str:
+        """Start a chat in which this agent ends its reply while something it started still runs."""
+        folder = self.root / "project"
+        folder.mkdir(exist_ok=True)
+        command = lambda agent, prompt, session: [sys.executable, "-c", LEAVES, agent["name"], who, first, then, str(seconds), kind]  # noqa: E731
+        agents.run_turn = self._orig["run_turn"]
+        for name, value in (("LOOK_SECONDS", 0.2), ("LEFT_SECONDS", left), ("build_command", command), ("agent_cwd", lambda *_: folder)):
+            patch = mock.patch.object(agents, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(self.end_all)
+        self.began = time.monotonic()
+        return agents.send_chat(None, "Go")["id"]
+
+    def still_runs(self, name: str) -> bool:
+        return bool(agents.process_made(int((self.root / "project" / f"{name}.pid").read_text())))
+
+    def said(self, chat: str, kind: str) -> list[str]:
+        return [event["text"] for event in chats.read_events(chat) if event["kind"] == kind]
+
+    STOPPED = "{} had finished, so stationcrew stopped what it had left running in the background: Start the app server."
+
+    def test_a_server_left_in_the_background_does_not_hold_up_a_finished_agent(self) -> None:
+        for report in ("All six checks passed.\n\nSTATUS: passed", "**STATUS: done**\nThe film is ready."):
+            with self.subTest(report):
+                chat = self.leaving("researcher", report)
+                self.assertEqual(self.finished(chat), "ok")
+                self.assertLess(time.monotonic() - self.began, 15)
+                name = f"researcher-c{chat}"
+                self.assertEqual(self.said(chat, "result"), [f"{report}\n\n({self.STOPPED.format('researcher')})"])
+                self.assertEqual((agents.read_state(name)["status"], self.said(chat, "note")), ("idle", []))
+                self.assertFalse(self.still_runs(name))
+                self.assertNotIn("EXIT", agents.log_path(name).read_text(encoding="utf-8"))
+
+    def test_an_agent_that_waits_for_its_command_keeps_its_time(self) -> None:
+        for kind in ("local_bash", "old"):  # an old version doesn't say what still runs
+            with self.subTest(kind):
+                chat = self.leaving("researcher", "The tests are running. I'll report when they finish.", "3 tests fail.\n\nSTATUS: fix_requested", 2, kind)
+                self.assertEqual(self.finished(chat), "ok")
+                self.assertGreater(time.monotonic() - self.began, 2)
+                self.assertEqual(self.said(chat, "result"), ["3 tests fail.\n\nSTATUS: fix_requested"])
+
+    def test_a_late_message_is_added_to_the_report_and_does_not_replace_it(self) -> None:
+        # A subagent is always waited for. A command may end by itself in the time it still has.
+        for kind, seconds, left in (("local_agent", 2, 0.3), ("local_bash", 1, 10)):
+            with self.subTest(kind):
+                chat = self.leaving("researcher", "The report.\n\nSTATUS: passed", "The clean-up is done.", seconds, kind, left)
+                self.assertEqual(self.finished(chat), "ok")
+                self.assertEqual(self.said(chat, "result"), ["The report.\n\nSTATUS: passed\n\nThe clean-up is done."])
+
+    def test_a_server_the_master_left_does_not_hold_up_its_answer(self) -> None:
+        chat = self.leaving("master", "DONE: The page works.")
+        self.assertEqual(self.finished(chat), "The page works.")
+        self.assertLess(time.monotonic() - self.began, 15)
+        self.assertEqual(self.said(chat, "note"), [self.STOPPED.format("master")])
+        self.assertFalse(self.still_runs(f"master-c{chat}"))
+
+    def test_a_question_is_asked_at_once_although_a_server_still_runs(self) -> None:
+        chat = self.leaving("researcher", "ASK: Which port?\nOPTION: 4000")
+        asked = self.wait(lambda: self.questions(chat))["researcher"]
+        self.assertLess(time.monotonic() - self.began, 15)
+        self.assertEqual((asked["text"], asked["options"], self.said(chat, "note")), ("Which port?", ["4000"], [self.STOPPED.format("researcher")]))
+        agents.answer_job(chat, "researcher", "4000", asked["asked"])
+        self.assertEqual(self.finished(chat), "ok")
+
+    def test_stop_works_while_a_left_command_is_given_time(self) -> None:
+        chat = self.leaving("researcher", "STATUS: passed", left=60)
+        name = f"researcher-c{chat}"
+        self.wait((self.root / "project" / f"{name}.pid").exists)
+        self.wait(lambda: agents.read_state(name).get("last_reply") == "STATUS: passed")
+        agents.stop_chat(chat)
+        self.assertEqual(self.finished(chat), "You stopped this.")
+        self.assertEqual(agents.read_state(name)["status"], "stopped")
+        self.assertFalse(self.still_runs(name))
+
+    def test_which_words_mean_that_an_agent_has_finished(self) -> None:
+        master, tester = ({"name": f"{name}-c1", "alias": name, "role": role, "chat": "1"} for name, role in (("master", "orchestrator"), ("tester", "tester")))
+        for agent, text, how in (
+            (tester, "Fine.\n\nSTATUS: passed", "report"),
+            (tester, "**STATUS:** fix_requested", "report"),
+            (tester, "ASK: Which one?", "command"),
+            (tester, "The full suite is still running. I'll report when it finishes.", ""),
+            (tester, "STATUS: still running", ""),
+            (master, "DONE: Fine.", "report"),
+            (master, "HANDOFF tester\nTASK: Test it", "command"),
+            (master, "FLOW go on", "command"),
+            (master, "I'm watching the run, and I'll report when it's done.", ""),
+        ):
+            self.assertEqual(agents.Ending(agent).finished(text), how, text)
+        # A command stays as it is, whatever the master says later, and a new one replaces it.
+        ending, state = agents.Ending(master), {}
+        for reply, kept in (("HANDOFF tester\nTASK: Test it", "HANDOFF tester\nTASK: Test it"), ("The server has stopped.", "HANDOFF tester\nTASK: Test it"), ("DONE: Not needed.", "DONE: Not needed."), ("One more thing.", "DONE: Not needed.\n\nOne more thing.")):
+            state["last_reply"] = reply
+            ending.see({"type": "result"}, state)
+            self.assertEqual(state["last_reply"], kept)
+        # One that says it waits again is waited for, also after an earlier report.
+        ending, state = agents.Ending(tester), {"last_reply": "STATUS: passed"}
+        ending.see({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_type": "local_bash"}]}, state)
+        ending.see({"type": "result"}, state)
+        self.assertTrue(ending.due)
+        ending.see({"type": "system", "subtype": "init"}, state)
+        state["last_reply"] = "The second run is still going."
+        ending.see({"type": "result"}, state)
+        self.assertIsNone(ending.due)
+
+    def test_claude_is_told_how_to_end_with_something_in_the_background(self) -> None:
+        chat = self.begin("HANDOFF researcher\nTASK: Look")
+        for alias, words in (("master", "without a controller command"), ("researcher", "without a STATUS line")):
+            agent = agents.require_agent(f"{alias}-c{chat}")
+            self.assertIn(words, agents.role_prompt(agent, "x"))
+            self.assertNotIn("in the background", agents.role_prompt({**agent, "runtime": "codex"}, "x"))
 
     def test_time_asleep_does_not_count(self) -> None:
         life = {"run": None, "silent": 0.0}
