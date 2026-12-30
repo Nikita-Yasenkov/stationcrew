@@ -168,7 +168,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agents, "backfill_timeline"),
             mock.patch.object(agents, "resume_loop"),
             mock.patch.object(agents, "current_project", return_value=None),
-            # The page must never start a real provider from a test.
+            # The page must never start a real provider from a test, and none has to be installed for one.
+            mock.patch.object(agents, "which_runtime", side_effect=lambda runtime: runtime),
             mock.patch.object(agents, "send_chat", side_effect=self.send),
             mock.patch.object(agents, "stop_chat", side_effect=lambda number: self.working.pop(number, None)),
             mock.patch.object(agents, "chat_status", side_effect=lambda item, loops: {**item, "working": self.working.get(item["id"]), "jobs": self.jobs.get(item["id"], [])}),

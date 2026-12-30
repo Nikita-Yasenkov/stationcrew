@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -71,9 +72,13 @@ class FindAppTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve() / "fnm" / "aliases" / "default"
             folder.mkdir(parents=True)
-            for name in ("claude.cmd", "codex.cmd"):
-                (folder / name).write_text("@echo 1.0", encoding="utf-8")
-            clean = {"APPDATA": str(Path(tmp).resolve()), "LOCALAPPDATA": tmp, "FNM_DIR": "", "PATH": ""}
+            windows = os.name == "nt"
+            for name in ("claude", "codex"):
+                app = folder / (f"{name}.cmd" if windows else name)
+                app.write_text("@echo 1.0", encoding="utf-8")
+                app.chmod(0o755)
+            home = Path(tmp).resolve()
+            clean = {"APPDATA": str(home), "LOCALAPPDATA": tmp, "FNM_DIR": "", "PATH": ""} if windows else {"FNM_DIR": str(home / "fnm"), "PATH": ""}
             with mock.patch.dict(agents.os.environ, clean), mock.patch.object(agents, "_runtime_works", return_value=True):
                 for runtime in ("claude", "codex"):
                     self.assertEqual(Path(agents.which_runtime(runtime)).parent, folder)
