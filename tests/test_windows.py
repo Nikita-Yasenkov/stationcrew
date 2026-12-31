@@ -363,6 +363,34 @@ class WindowTests(PageTests):
         await self.wait_for(lambda: not self.others(), 12)
         await self.until(f"!{self.LIST}.length")
 
+    async def test_a_browser_tab_the_user_opened(self) -> None:
+        await self.begin()
+        address, shared = self.colored(), server.app.state.browser
+        pages = lambda: [page for space in shared.spaces.values() for page in space.pages]  # noqa: E731
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        await self.until(f"{self.TABS}.join() === 'Browser'")
+        await self.js("[...document.querySelectorAll('.own [aria-label=\"New browser tab\"]')].find(e => e.offsetParent).click()")
+        await self.type(f"{address}/one")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.TABS}.join() === 'Browser,one'", 20)
+        before = pages()
+        # It goes on in a window, and the Browser button still opens the other one here.
+        await self.pick("Open in its own window")
+        window = await self.other()
+        await self.see(window, f"{self.TABS}.join() === 'one' && document.querySelector('canvas')?.getAttribute('aria-label') === 'Page: one'")
+        await self.until(f"{self.TABS}.join() === 'Browser'")
+        self.assertEqual((pages(), len(before)), (before, 1))
+        await asyncio.sleep(0.6)  # the arrangement is saved
+        await self.reload()
+        await self.until(f"{self.TABS}.join() === 'Browser'")
+        # Closing it closes its page and the window. Undo is in the main one, and opens it there.
+        await self.press_on("document.querySelector('.tx')", window)
+        await self.wait_for(lambda: not self.others() and not pages())
+        await self.until("document.querySelector('.toast')?.innerText.includes('Closed one')")
+        await self.js("document.querySelector('.toast button').click()")
+        await self.until(f"{self.TABS}.join() === 'Browser,one'")
+        await self.paint(red=True)
+
     async def test_the_shared_browser_and_the_team(self) -> None:
         await self.begin()
         for label in ("Browser", "Team activity"):

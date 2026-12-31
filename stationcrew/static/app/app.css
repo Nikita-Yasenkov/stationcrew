@@ -173,6 +173,13 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .chip:hover { background: var(--hover); }
 .chip[aria-expanded=true] { background: var(--on); }
 .chip svg:last-child { width: 13px; height: 13px; }
+/* A narrow box has no room for the names of both the model and the folder, so there the folder gets a line of its own above the other buttons. */
+.comp form { container: message / inline-size; }
+.where-to { max-width: 100%; }
+@container message (max-width: 560px) {
+  :root:not([data-docked=true], [data-away]) .tools:has(.where-to:not([hidden])) { position: relative; padding-top: var(--first-line, 32px); }
+  .where-to { position: absolute; top: 0; left: 0; }
+}
 .menu.slash { position: absolute; bottom: calc(100% + 6px); left: 0; width: 100%; max-width: 100%; max-height: 280px; }
 .slash [role=option] { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: 6px; cursor: pointer; }
 .slash [role=option]:hover { background: var(--hover); }
@@ -227,6 +234,8 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .start { margin: auto; padding: 28px 20px; width: min(600px, 100%); min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 20px; align-items: flex-start; }
 .start > * { flex: none; max-width: 100%; }
 .start .row { flex-wrap: wrap; }
+.focus { display: flex; flex-direction: column; gap: 8px; }
+.focus .tb { min-width: 0; max-width: 100%; flex: 0 1 auto; }
 .start h1 { font-size: 24px; font-weight: 600; letter-spacing: -.01em; line-height: 1.25; overflow-wrap: anywhere; outline: 0; }
 
 /* menus and dialogs */
@@ -293,6 +302,7 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
   .ref .ib { width: 40px; }
   .comp { width: calc(100% - 20px); margin-bottom: max(10px, var(--low)); }
   .chip { height: 40px; }
+  .comp .tools { --first-line: 44px; }
   .job { min-height: 44px; }
   .slash [role=option] { height: 44px; }
   textarea { font-size: 16px; }
@@ -361,6 +371,7 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .tab { height: 100%; padding: 0 8px 0 12px; border: 0; background: none; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .tab:focus-visible, .tx:focus-visible { outline-offset: -3px; }
 .tab svg { width: 15px; height: 15px; }
+.tab .words { max-width: 200px; overflow: hidden; text-overflow: ellipsis; }
 .tab .where { color: var(--mute); font-weight: 400; }
 .where:empty { display: none; }
 .tx { width: 26px; height: 26px; margin-right: 4px; }

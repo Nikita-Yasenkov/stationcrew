@@ -4,10 +4,11 @@ import { draftOf, setDraft, tagsOf, setTags, setFlow } from "./views.js";
 import { suggest } from "./suggest.js";
 import { tagging, sending as toSend } from "./tags.js";
 import { modelButton, anyReady } from "./models.js";
+import { focusButton } from "./focus.js";
 import { dictation } from "./dictate.js";
 import { flowPick } from "./flow-pick.js";
 
-export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam, place }) {
+export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam, getFocus, setFocus, place }) {
   const said = new Set();   // the messages that were at least partly spoken
   let key = "", busy = false, sending = false, skills = [], skillsFor = "", looked = "";
   const box = el("textarea", { rows: 1, "aria-label": t("chat.box"), placeholder: t("chat.box"), autocomplete: "off" });
@@ -23,8 +24,8 @@ export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam,
   const stop = iconButton("circle-stop", `${t("chat.stop")} (${keys(".", true)})`, () => { onStop(); box.focus(); }, { class: "ib box", hidden: true });
   const slash = iconButton("square-slash", t("chat.commands"), () => list.toggle("/"), { class: "ib opt" });
   const tag = el("button", { type: "button", class: "ib opt at", "aria-label": t("tag.add"), title: `${t("tag.add")} (@)`, onclick: () => list.toggle("@") }, "@");
-  const model = modelButton(getModel, async (who, choice) => { await setModel(who, choice); loadSkills(); }, getTeam);
-  const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, flow.node, tags.node, box, mic.line, el("div", { class: "row tools" }, tags.clip, tags.input, slash, tag, flow.button, model.button, el("span", { class: "grow" }), mic.button, stop, send));
+  const model = modelButton(getModel, async (who, choice) => { await setModel(who, choice); loadSkills(); }, getTeam), focus = focusButton(getFocus, setFocus);
+  const form = el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, flow.node, tags.node, box, mic.line, el("div", { class: "row tools" }, tags.clip, tags.input, slash, tag, flow.button, model.button, focus.button, el("span", { class: "grow" }), mic.button, stop, send));
   const node = el("div", { class: "comp" }, list.list, form);
   tags.dropOn(form);
 
@@ -39,9 +40,9 @@ export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam,
   function names() { box.placeholder = box.disabled ? t("chat.boxOff") : flow.asks() || t("chat.box"); }
   function ready() { send.disabled = sending || box.disabled || !(box.value.trim() || flow.bare()); }
 
-  /* the / list: skills the master's provider has, with those in the chat's project */
+  /* the / list: skills the master's provider has, with those in every folder of the chat's project */
   async function loadSkills() {
-    const wanted = new URLSearchParams({ runtime: model.runtime(), project: place().root }).toString();
+    const { root, group } = place(), wanted = new URLSearchParams({ runtime: model.runtime(), project: root, group }).toString();
     if (AWAY || wanted === skillsFor) return;   // the list at / is not there
     skillsFor = wanted;
     try { const found = (await api(`skills?${wanted}`)).skills; if (wanted === skillsFor) { skills = found; list.draw(); } } catch { skillsFor = ""; }
@@ -88,7 +89,7 @@ export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam,
       mic.finish();   // what is still coming goes to the message it was meant for
       key = name;
       box.value = draftOf(name);
-      grow(); ready(); list.hide(); tags.draw(); model.draw(); flow.draw(); names();
+      grow(); ready(); list.hide(); tags.draw(); model.draw(); focus.draw(); flow.draw(); names();
     },
     // Another window went on with the same message.
     follow() {
@@ -113,6 +114,7 @@ export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam,
       flow.draw();
       mic.draw();
       model.draw();
+      focus.draw();
       loadSkills();
       const { root, group } = place(), where = JSON.stringify([key, root, group]);
       tag.hidden = !root;

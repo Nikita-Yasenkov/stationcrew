@@ -3,23 +3,24 @@ import { t, el, icon, api, logo, setText, setAttr, AWAY } from "./util.js";
 import { lister, nothing } from "./form.js";
 import { anyReady } from "./models.js";
 import { known, problem, watch, stamp, checkAll, poll, row } from "./providers.js";
+import { focusLine } from "./focus.js";
 
 const IDEAS = ["chat.start1", "chat.start2", "chat.start3"], EMPTY = ["chat.new1", "chat.new2"];
 const ORDER = ["sign", "ready", "none"];
 
-export function startView({ onChoose, onProject, onPick, onSeed, onProviders }) {
+export function startView({ onChoose, onProject, onPick, onSeed, onProviders, getFocus, setFocus }) {
   const title = el("h1");
   const choose = el("button", { type: "button", class: "tb pri", onclick: onChoose }, icon("folder-open"), t("first.choose"));
   const make = el("button", { type: "button", class: "tb", onclick: () => onProject(make) }, icon("layers"), t("folders.new"));
   // On a narrow screen the top bar has no room for the project.
   const here = el("span", { class: "el" }), pick = el("button", { type: "button", class: "tb which", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => onPick(pick) }, icon("folder"), here, icon("chevron-down"));
-  const places = el("div", { class: "row" }, choose, make);
+  const places = el("div", { class: "row" }, choose, make), focus = focusLine(getFocus, setFocus);
   const seeds = (keys) => el("div", { class: "row" }, ...keys.map((key) => el("button", { type: "button", class: "tb", onclick: () => onSeed(t(key)) }, t(key))));
   const ideas = seeds(IDEAS), fresh = seeds(EMPTY);
   const heading = el("h2", { class: "part" }, t("first.prov")), rows = el("ul", { "aria-label": t("first.prov") }), show = lister(rows);
   const again = el("div", { class: "row" }, el("button", { type: "button", class: "tb", onclick: checkAll }, icon("refresh-cw"), t("prov.again")), el("button", { type: "button", class: "tb", onclick: onProviders }, t("prov.all")));
   const providers = el("div", { class: "provs" }, heading, rows, again);
-  const node = el("section", { class: "start" }, logo("combined", "stationcrew"), title, pick, places, ideas, fresh, providers);
+  const node = el("section", { class: "start" }, logo("combined", "stationcrew"), title, pick, focus.node, places, ideas, fresh, providers);
   let where = "", name = "", looked = "", emptyIn = "", asked = false;
 
   async function look(path) {
@@ -37,6 +38,7 @@ export function startView({ onChoose, onProject, onPick, onSeed, onProviders }) 
     const help = !where || none;
     setText(title, !where ? t("first.title") : none ? t("noprov.title") : t("chat.start", { project: name }));
     places.hidden = !!where || AWAY;
+    focus.draw(!help);
     setText(here, name);
     setAttr(pick, "aria-label", t("top.project", { project: name }));
     ideas.hidden = help || emptyIn === where;

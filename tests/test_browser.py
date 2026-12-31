@@ -104,9 +104,9 @@ class AccessTests(StateCase):
                 self.assertIn(says, result["content"][0]["text"])
 
     def test_the_live_panel_is_for_the_signed_in_page_only(self) -> None:
-        def connects(**headers: str) -> bool:
+        def connects(query: str = "", **headers: str) -> bool:
             try:
-                with self.client.websocket_connect("ws://127.0.0.1:8765/api/chats/1/browser", headers=headers) as socket:
+                with self.client.websocket_connect(f"ws://127.0.0.1:8765/api/chats/1/browser{query}", headers=headers) as socket:
                     return socket.receive_json()["tabs"] == []
             except WebSocketDisconnect:
                 return False
@@ -115,6 +115,8 @@ class AccessTests(StateCase):
         self.assertFalse(connects(**own))
         self.client.get("/", params={"token": security.token()})
         self.assertTrue(connects(**own))
+        self.assertTrue(connects("?tab=m1k2", **own))
+        self.assertFalse(connects("?tab=../x", **own))
         self.assertFalse(connects(host="127.0.0.1:8765"))
         self.assertFalse(connects(**{**own, "origin": "https://evil.example"}))
         self.assertFalse(connects(origin="http://evil.example", host="evil.example"))
@@ -650,17 +652,21 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("# Shop", await asyncio.wait_for(waits, 5))
 
     async def test_the_user_and_the_agent_look_at_different_tabs(self) -> None:
-        viewer = browser.Viewer("1")
-        self.browser.viewers.add(viewer)
+        viewer, beside = browser.Viewer("1"), browser.Viewer("1", "a")
+        self.browser.viewers |= {viewer, beside}
         page = await self.use("open", url=f"{self.site}/count")
         space = self.browser.spaces[("1", "tester")]
         mine = space.current
-        await self.browser.user_action(viewer, {"do": "open", "url": f"{self.site}/two", "fresh": True, "take": True})
-        other = self.browser.seen(viewer)
+        await self.browser.user_action(beside, {"do": "open", "url": f"{self.site}/two", "take": True})
+        other = self.browser.seen(beside)
         self.assertEqual((other.number, other.held, space.current), (2, True, mine))
         self.assertIn("clicks 1", await self.use("click", ref=self.ref(page, "More")))
-        state = self.browser.state(viewer)
-        self.assertEqual((state["title"], state["spot"], [tab["current"] for tab in state["pages"]]), ("Two", None, [True, False]))
+        state = self.browser.state(beside)
+        self.assertEqual((state["title"], state["spot"], [tab["n"] for tab in state["pages"]], state["at"]["n"]), ("Two", None, [2], 1))
+        # The panel that follows the agent has nothing to do with it, until the user looks at it there.
+        self.assertEqual([tab["n"] for tab in self.browser.state(viewer)["pages"]], [1])
+        await self.browser.user_action(viewer, {"do": "pick", "page": other.target})
+        self.assertEqual([(tab["n"], tab["current"]) for tab in self.browser.state(viewer)["pages"]], [(1, True), (2, False)])
         # What the user does names the tab they saw, wherever the pane went meanwhile.
         await self.browser.user_action(viewer, {"do": "pick", "page": mine.target})
         self.assertIsNone(viewer.page)  # Follows the agent again.
@@ -672,6 +678,46 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.4)
         await self.browser.user_action(viewer, {"do": "close"})
         self.assertIn("The user closed tab 1", await asyncio.wait_for(waits, 5))
+
+    async def test_tabs_the_user_opened_have_their_own_pages(self) -> None:
+        main, one, two = browser.Viewer("1"), browser.Viewer("1", "a"), browser.Viewer("1", "b")
+        self.browser.viewers |= {main, one, two}
+        for viewer, path in ((main, ""), (one, "/two"), (two, "/count")):
+            await self.browser.user_action(viewer, {"do": "open", "url": f"{self.site}{path}"})
+        titles = lambda: [self.browser.state(viewer)["title"] for viewer in (main, one, two)]  # noqa: E731
+        self.assertEqual(titles(), ["Shop", "Two", "Count"])
+        # The user goes back to the first of them and asks an agent, which goes on in that one.
+        self.browser.arrive(one)
+        self.assertIn("Page: Two", await self.use("snapshot"))
+        self.assertEqual(titles(), ["Two", "Two", "Count"])  # the panel without a page of its own follows the agent
+        # Another address doesn't replace what the user has there.
+        page = await self.use("open", url=self.site)
+        self.assertIn("Tab: 4 (you have 4 tabs", page)
+        self.assertEqual(titles(), ["Shop", "Two", "Count"])
+        self.assertIn("Tab: 4", await self.use("open", url=f"{self.site}/long"))  # its own it does
+        # A window that a page opens stays with the tab it came from.
+        await self.use("switch", tab=2)
+        await self.use("open", url=self.site)
+        shop = self.browser.spaces[("1", "tester")].current
+        shop.own = "a"
+        await self.use("click", ref=self.ref(await self.use("snapshot"), "New window"))
+        await self.use("wait", seconds=1)
+        popup = self.browser.spaces[("1", "tester")].current
+        self.assertEqual((popup.opener, popup.own), (shop, "a"))
+        # Reading a page is using it. One that nobody looks at is closed after a while.
+        self.browser.viewers.discard(two)
+        for page in self.browser.spaces[("1", "tester")].pages:
+            page.used -= browser.IDLE_SECONDS + 1
+        watched = [self.browser.seen(viewer) for viewer in (main, one)]
+        await self.browser.close_idle()
+        self.assertTrue(all(page.open for page in watched))
+        self.assertEqual(self.browser.state(browser.Viewer("1", "b"))["page"], "")
+        # Closing the tab closes every page in it, also while an agent waits in one.
+        waits = asyncio.create_task(self.use("wait", fails=True, text="never", seconds=20))
+        await asyncio.sleep(0.4)
+        await self.browser.close_own("1", "a")
+        self.assertIn("The user closed tab", await asyncio.wait_for(waits, 5))
+        self.assertFalse(any(page.own == "a" for page in self.browser.spaces[("1", "tester")].pages))
 
     async def test_an_agent_does_not_read_what_the_user_is_typing(self) -> None:
         viewer = browser.Viewer("1")

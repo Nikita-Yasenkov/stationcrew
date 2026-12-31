@@ -1,7 +1,8 @@
 // The browser the agents and the user share: a live picture of the page, and the user's mouse and keyboard.
-import { t, el, icon, iconButton, setText, setAttr, arrange, agentName, load, save } from "./util.js";
+import { t, el, icon, iconButton, setText, setAttr, arrange, agentName, api, load, save } from "./util.js";
 import { toast } from "./toast.js";
 import { say } from "./say.js";
+import { hearStorage } from "./link.js";
 
 const YOU = "You";   // the page the user opened, as the server calls it
 const held = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
@@ -13,34 +14,60 @@ document.addEventListener("paste", (e) => { const view = document.activeElement;
 let sought = "";
 export const lookFor = (who) => { sought = who; };
 
-export function webView() {
-  // fresh: the user is entering an address for a new tab. blank: this tab has no picture yet.
-  let chatId = "", socket = null, retry = 0, state = null, working = [], frame = 0, drawn = 0, opening = false, fresh = false, blank = true, driven = false;
+/* ---------- the tabs the user opened ---------- */
+// What each one shows: id -> {chat, url, title}. The server closes a page nobody used for a while, and it opens again when the user comes back to its tab.
+const MOST = 200;   // the tabs of a deleted chat are not told apart, so the oldest go
+let kept = load("webTabs") || {};
+hearStorage("webTabs", () => { kept = load("webTabs") || {}; });
+export function keepPage(id, page) {
+  kept = load("webTabs") || {};
+  if (page) kept[id] = page; else delete kept[id];
+  for (const old of Object.keys(kept).slice(0, -MOST)) delete kept[old];
+  save("webTabs", kept);
+}
+const hostOf = (url) => { try { return new URL(url).host; } catch { return url; } };
+export const newPage = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+export const pageName = (id) => kept[id] ? kept[id].title || hostOf(kept[id].url) : t("web.tab");
+export const pagesOf = (chat) => Object.keys(kept).filter((id) => kept[id].chat === chat);
+// The chat that isn't sent yet has an id now.
+export function movePages(from, to) { for (const id of pagesOf(from)) keepPage(id, { ...kept[id], chat: to }); }
+// was: for keepPage, so that its tab opens the address again. An empty tab has none.
+export async function closePage(chat, id) {
+  const name = pageName(id), was = kept[id];
+  await api(`chats/${encodeURIComponent(chat)}/pages/close`, { tab: id });
+  keepPage(id, null);
+  return { name, was };
+}
+
+// own: the tab the user opened, by its id. The one without shows what the agents do.
+export function webView(own, { onNew, onName }) {
+  // wanted: an address to open as soon as the server answers. blank: this tab has no picture yet.
+  let chatId = "", socket = null, retry = 0, state = null, working = [], frame = 0, drawn = 0, opening = false, wanted = "", blank = true, driven = false;
   // Every action says which tab the user saw, so it never lands in another one.
   const tell = (action) => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ page: state?.page, ...action })); };
 
   const button = (name, key, action) => iconButton(name, t(key), () => tell({ do: action }));
-  const back = button("arrow-left", "web.back", "back"), forward = button("arrow-right", "web.forward", "forward"), refresh = button("refresh-cw", "web.refresh", "reload"), shut = button("x", "web.close", "close"), plus = iconButton("plus", t("web.tab"), () => startNew());
+  const back = button("arrow-left", "web.back", "back"), forward = button("arrow-right", "web.forward", "forward"), refresh = button("refresh-cw", "web.refresh", "reload"), shut = button("x", "web.close", "close"), plus = iconButton("plus", t("web.add"), onNew);
   const address = el("input", { class: "in", type: "text", inputmode: "url", "aria-label": t("web.address"), placeholder: t("web.address"), autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
   const bar = el("form", { class: "addr", onsubmit: (e) => {
     e.preventDefault();
     const url = address.value.trim();
-    if (!url || !state || address.readOnly) return;
-    opening = true;
-    // A tab the user opens beside a working agent is the user's until they hand it over.
-    tell({ do: "open", url, fresh, take: isWorking() });
-    fresh = false;
+    if (!url || address.readOnly || !(state || own)) return;
     address.blur();
-    if (state.url) view.focus();
+    openPage(url);
+    if (state?.url) view.focus();
     show();
-  } }, back, forward, refresh, address, plus, shut);
-  address.addEventListener("keydown", (e) => { if (e.key === "Escape" && fresh && state?.page) { e.preventDefault(); e.stopPropagation(); stopNew(); plus.focus(); } });
+  } }, back, forward, refresh, address, shut);
+  function openPage(url) {
+    opening = url !== "about:blank";
+    wanted = state ? "" : url;
+    address.value = url;
+    // A tab the user opens beside a working agent is the user's until they hand it over.
+    if (state) tell({ do: "open", url, take: isWorking() });
+  }
   const pages = el("div", { class: "filt", role: "group", "aria-label": t("web.agents") }), chips = new Map();
   const tabs = el("div", { class: "filt webtabs", role: "group", "aria-label": t("web.pages") }), tabChips = new Map();
-  const newChip = el("button", { type: "button", class: "fc", "aria-pressed": "true", onclick: () => address.focus() }, t("web.tab"));
   const isWorking = () => !!state?.who && state.who !== YOU && (working.includes(state.who) || state.tabs.some((item) => item.who === state.who && item.busy));
-  function startNew() { fresh = true; address.value = ""; show(); address.focus(); }
-  function stopNew() { fresh = false; address.value = state?.url || ""; show(); }
 
   const question = el("p", { class: "grow" }), reply = el("input", { class: "in", "aria-label": t("web.answer"), autocomplete: "off" });
   const asks = el("form", { class: "note asks", role: "alert", hidden: true, onsubmit: (e) => { e.preventDefault(); tell({ do: "dialog", accept: true, text: reply.value }); view.focus(); } },
@@ -84,18 +111,28 @@ export function webView() {
 
   /* the page's picture and state */
   function connect() {
-    const ws = socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/chats/${encodeURIComponent(chatId)}/browser`);
+    const ws = socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/chats/${encodeURIComponent(chatId)}/browser${own && `?tab=${own}`}`);
     ws.binaryType = "blob";
+    wanted ||= kept[own]?.url || "";
+    opening = !!wanted;
     ws.onmessage = async (e) => {
       if (ws !== socket) return;
       if (typeof e.data === "string") {
-        const data = JSON.parse(e.data);
-        opening = false;
-        if (data.error) toast(data.error);
-        else {
+        const data = JSON.parse(e.data), first = !state;
+        if (data.error) {
+          opening = false;
+          toast(data.error);
+          if (!state?.page && document.activeElement === document.body) address.focus();
+        } else {
           // Pictures that come after this message are of this tab; those still being prepared are of the one before.
           if (data.page !== state?.page) { drawn = frame; blank = true; view.getContext("2d").clearRect(0, 0, view.width, view.height); }
+          if (!data.page && (first || state.page) && document.activeElement !== address) address.value = "";
+          if (own && state?.page && !data.page) keepPage(own, null);   // the agent closed it, or it closed itself
           state = data;
+          if (first || data.url) opening = false;   // a new page is empty at first
+          if (first && wanted && !data.page) openPage(wanted);
+          wanted = "";
+          remember();
         }
         show();
         return;
@@ -112,6 +149,11 @@ export function webView() {
     };
     ws.onclose = () => { if (ws !== socket) return; socket = null; state = null; show(); retry = setTimeout(() => { retry = 0; connect(); }, 2000); };
   }
+  function remember() {
+    const { url, title } = state, old = kept[own];
+    if (own && url && (!old || old.url !== url || old.title !== title || old.chat !== chatId)) keepPage(own, { chat: chatId, url, title });
+    if (own) onName();
+  }
   function rest() {
     clearTimeout(retry);
     retry = 0;
@@ -121,7 +163,7 @@ export function webView() {
     old?.close();
   }
   function chip(who) {
-    if (!chips.has(who)) chips.set(who, el("button", { type: "button", class: "fc", onclick: () => { fresh = false; tell({ do: "pick", who, page: "" }); } }, icon(who === YOU ? "user" : "bot"), nameOf(who)));
+    if (!chips.has(who)) chips.set(who, el("button", { type: "button", class: "fc", onclick: () => tell({ do: "pick", who, page: "" }) }, icon(who === YOU ? "user" : "bot"), nameOf(who)));
     setAttr(chips.get(who), "aria-pressed", who === state.who);
     return chips.get(who);
   }
@@ -129,7 +171,7 @@ export function webView() {
   function tabChip(item) {
     if (!tabChips.has(item.id)) {
       const mark = el("span", { class: "row still" }), title = el("span", { class: "el" });
-      tabChips.set(item.id, Object.assign(el("button", { type: "button", class: "fc", onclick: () => { fresh = false; tell({ do: "pick", page: item.id }); show(); } }, mark, el("span", { class: "mute num" }, String(item.n)), title), { mark, words: title }));
+      tabChips.set(item.id, Object.assign(el("button", { type: "button", class: "fc", onclick: () => tell({ do: "pick", page: item.id }) }, mark, el("span", { class: "mute num" }, String(item.n)), title), { mark, words: title }));
     }
     const chip = tabChips.get(item.id), name = item.title || item.url || t("web.empty"), kind = item.held ? "user" : item.current && state.who !== YOU ? "bot" : "globe";
     if (chip.kind !== kind) { chip.kind = kind; chip.mark.replaceChildren(icon(kind)); chip.mark.classList.toggle("bot", kind === "bot"); }
@@ -137,39 +179,37 @@ export function webView() {
     const label = `${t("web.nth", { n: item.n, title: name })}${kind === "user" ? `. ${t("web.you")}` : kind === "bot" ? `. ${t("web.here", { agent: nameOf(state.who) })}` : ""}`;
     setAttr(chip, "aria-label", label);
     setAttr(chip, "title", label);
-    setAttr(chip, "aria-pressed", !fresh && item.id === state.page);
+    setAttr(chip, "aria-pressed", item.id === state.page);
     return chip;
   }
   function show() {
-    const page = !!state?.url && !fresh, tab = state?.tabs.find((item) => item.who === state.who), ask = state?.dialog;
-    if (sought && state?.page) { fresh = false; tell({ do: "pick", who: sought, page: "" }); sought = ""; }
-    if (!state?.page) fresh = false;
-    // While an agent works, its page is only the user's after taking it over.
-    driven = page && isWorking() && !state.held;
-    if (document.activeElement !== address && !opening && !fresh) address.value = state?.url || "";
+    const page = !!state?.url, theirs = !own || state?.at?.id === state?.page, tab = state?.tabs.find((item) => item.who === state.who), ask = state?.dialog;
+    if (!own && sought && state?.page) { tell({ do: "pick", who: sought, page: "" }); sought = ""; }
+    // While an agent works, its page is only the user's after taking it over. A tab the user opened stays theirs as long as the agent is in another one.
+    driven = page && theirs && isWorking() && !state.held;
+    if (document.activeElement !== address && !opening && state?.page) address.value = state.url;
     address.readOnly = driven;
     for (const part of [back, forward, refresh]) part.disabled = !page || driven;
-    shut.hidden = !state?.page || fresh;
-    plus.hidden = !state?.page || fresh;
-    tabs.hidden = !fresh && !(state?.pages.length > 1);
+    tabs.hidden = !(state?.pages.length > 1);
+    shut.hidden = !state?.page || (!!own && tabs.hidden);   // the tab itself has one
     for (const id of tabChips.keys()) if (!state?.pages.some((item) => item.id === id)) tabChips.delete(id);
-    arrange(tabs, tabs.hidden ? [] : [...state.pages.map(tabChip), ...(fresh ? [newChip] : [])]);
-    pages.hidden = !(state?.tabs.length > 1);
+    arrange(tabs, tabs.hidden ? [] : state.pages.map(tabChip));
+    pages.hidden = !!own || !(state?.tabs.length > 1);
     arrange(pages, pages.hidden ? [] : state.tabs.map((item) => chip(item.who)));
     if (!page && document.activeElement === view) address.focus();
     view.hidden = !page;
     setAttr(view, "aria-label", t("web.page", { title: state?.title || state?.url || "" }));
     empty.hidden = page;
-    setText(empty, !state ? t("web.wait") : opening ? t("web.opening") : fresh ? t("web.new") : t("web.start"));
+    setText(empty, !state ? t("web.wait") : opening ? t("web.opening") : t(own ? "web.new" : "web.start"));
     foot.hidden = !page;
-    stepsButton.hidden = !state?.steps?.length;
+    stepsButton.hidden = !theirs || !state?.steps?.length;
     steps.classList.toggle("off", !page || stepsButton.hidden);
     setAttr(stepsButton, "aria-expanded", !steps.hidden);
     list();
     place();
-    const agent = driven, own = state?.pages.find((item) => item.current), away = agent && own && own.id !== state.page;
+    const agent = driven, at = state?.at, away = agent && at && at.id !== state.page;
     if (mark.agent !== agent || !mark.firstChild) { mark.agent = agent; mark.replaceChildren(icon(agent ? "bot" : "user")); mark.classList.toggle("bot", !!agent); }
-    setText(user, away ? t(own.held ? "web.waits" : "web.away", { agent: nameOf(state.who), n: own.n }) : agent ? t("web.agent", { agent: nameOf(state.who) }) : state?.held && state.wanted && isWorking() ? t("say.web", { agent: nameOf(state.who) }) : t("web.you"));
+    setText(user, away ? t(at.held ? "web.waits" : "web.away", { agent: nameOf(state.who), n: at.n }) : agent ? t("web.agent", { agent: nameOf(state.who) }) : state?.held && state.wanted && isWorking() ? t("say.web", { agent: nameOf(state.who) }) : t("web.you"));
     control.hidden = !agent && !state?.held;
     setText(control, state?.held ? t("web.hand", { agent: nameOf(state.who) }) : t("term.take"));
     control.classList.toggle("pri", !!state?.held);
@@ -248,6 +288,10 @@ export function webView() {
 
   return {
     node,
+    buttons: [plus],
+    menu: () => [{ icon: "plus", label: t("web.add"), run: onNew }],
+    // A new tab starts at its address.
+    focus: () => { if (!state?.page && !wanted && !kept[own]) address.focus(); },
     // Pictures are only sent while someone looks.
     rest, end: rest,
     draw({ chat }) {

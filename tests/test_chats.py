@@ -668,6 +668,100 @@ class ChatTests(unittest.TestCase):
             agents.send_chat(chat["id"], "And now?")
         self.assertEqual(chats.get_chat(chat["id"])["count"], count)
 
+    def test_a_chat_works_in_the_folder_the_user_chose(self) -> None:
+        web, api, shared = self.folders("web", "api", "shared")
+        made = agents.save_project("", "Shop", [web, api, shared])
+        team.write_memory("The page uses Svelte.", web["path"])
+        team.write_memory("The server uses Go.", api["path"])
+        chat = agents.send_chat(None, "Raise the price", None, None, made["id"], focus=api["path"])["id"]
+        self.assertEqual((chats.get_chat(chat)["project"], chats.get_chat(chat)["focus"]), (web["path"], api["path"]))
+        master = agents.require_agent(f"master-c{chat}")
+        self.assertEqual(str(master["cwd"]), api["path"])
+        self.assertEqual(agents.other_folders(chats.get_chat(chat)), [web["path"], shared["path"]])
+        prompt = agents.role_prompt(master, "x")
+        for part in (f"Work in folder: {api['path']}.", f"all of them: api (the api): {api['path']}; web", "The user chose api for this chat: do the work there", "so every task is in that folder", "Go."):
+            self.assertIn(part, prompt)
+        self.assertNotIn("Svelte", prompt)
+        # Its other agents start there too, unless their task is elsewhere: then they aren't told to stay.
+        self.reply(master["name"], "HANDOFF researcher\nTASK: Look\n\nHANDOFF researcher\nFOLDER: web\nTASK: Change the page")
+        first, second = (agents.require_agent(f"{name}-c{chat}") for name in ("researcher", "researcher-2"))
+        self.assertEqual({str(first["cwd"]), str(second["cwd"])}, {api["path"]})
+        self.assertIn("The user chose api", agents.role_prompt(first, "x"))
+        self.assertNotIn("The user chose api", agents.role_prompt(second, "x"))
+        self.assertIn(f"But your task is in web, so work in {web['path']}.", agents.role_prompt(second, "x"))
+        # The program really starts there, and may write in the others.
+        started = []
+
+        def popen(cmd: list[str], **more: Any) -> Any:
+            started.append((more["cwd"], [cmd[n + 1] for n, part in enumerate(cmd) if part == "--add-dir"]))
+            raise OSError("not started")
+
+        with mock.patch.object(agents, "which_runtime", side_effect=lambda runtime: runtime), mock.patch.object(agents.subprocess, "Popen", side_effect=popen), self.assertRaisesRegex(OSError, "not started"):
+            RUN_TURN(first["name"], "Look")
+        self.assertEqual((started[0][0], started[0][1][:2]), (api["path"], [web["path"], shared["path"]]))
+
+    def test_another_folder_for_a_chat_that_exists(self) -> None:
+        web, api = self.folders("web", "api")
+        made = agents.save_project("", "Shop", [web, api])
+        chat = agents.send_chat(None, "Hi", None, None, made["id"])["id"]
+        name = f"master-c{chat}"
+        self.assertNotIn("The user chose", agents.role_prompt(agents.require_agent(name), "x"))
+        with self.assertRaisesRegex(agents.AgentError, "is working"):
+            agents.focus_chat(chat, api["path"])
+        self.reply(name, "DONE: ok")
+        # The main folder is where its agents are already, so they go on. In another one they start over and read the chat.
+        agents.focus_chat(chat, web["path"])
+        self.assertFalse(chats.get_chat(chat).get("moved"))
+        self.assertIn("The user chose web", agents.role_prompt(agents.require_agent(name), "x"))
+        agents.focus_chat(chat, api["path"])
+        self.assertEqual((str(agents.require_agent(name)["cwd"]), chats.get_chat(chat)["moved"]), (api["path"], True))
+        count = chats.get_chat(chat)["count"]
+        agents.focus_chat(chat, api["path"])  # nothing new, so nothing is said
+        self.assertEqual((chats.get_chat(chat)["count"], chats.read_events(chat)[-1]["text"]), (count, "Now working in api"))
+        agents.focus_chat(chat, "")
+        self.assertEqual((str(agents.require_agent(name)["cwd"]), chats.read_events(chat)[-1]["text"]), (web["path"], "Now working in all folders of the project"))
+        with self.assertRaisesRegex(agents.AgentError, "no longer in this project"):
+            agents.focus_chat(chat, str(self.root))
+        with self.assertRaisesRegex(agents.AgentError, "no longer in this project"):
+            agents.send_chat(None, "Hi", None, None, made["id"], focus=str(self.root))
+        # A chosen folder that is gone is said before the message is taken.
+        agents.focus_chat(chat, api["path"])
+        (self.root / "api").rename(self.root / "api-new")
+        with self.assertRaisesRegex(agents.AgentError, "works in is missing"):
+            agents.send_chat(chat, "And now?")
+        agents.focus_chat(chat, "")
+        with self.assertRaisesRegex(agents.AgentError, "missing at the moment"):
+            agents.focus_chat(chat, api["path"])
+
+    def test_the_chosen_folder_when_the_project_changes(self) -> None:
+        web, api, shared = self.folders("web", "api", "shared")
+        made = agents.save_project("", "Shop", [web, api, shared])
+        chat = agents.send_chat(None, "Hi", None, None, made["id"], focus=api["path"])["id"]
+        name, cwd = f"master-c{chat}", lambda: str(agents.require_agent(f"master-c{chat}")["cwd"])
+        with self.assertRaisesRegex(agents.AgentError, "is working in api"):
+            agents.save_project(made["id"], "Shop", [web, shared])
+        with self.assertRaisesRegex(agents.AgentError, "is working in api"):
+            agents.remove_project(made["id"])
+        self.assertEqual(len(agents.list_projects()), 1)
+        self.reply(name, "DONE: ok")
+        # Another main folder doesn't move its agents.
+        agents.save_project(made["id"], "Shop", [shared, web, api])
+        self.assertEqual((chats.get_chat(chat)["project"], chats.get_chat(chat).get("moved"), cwd()), (shared["path"], None, api["path"]))
+        self.assertNotIn("note", [kind for kind, _ in self.kinds(chat)])
+        # Without its folder it goes on in the main one, and says so.
+        agents.save_project(made["id"], "Shop", [shared, web])
+        self.assertEqual((chats.get_chat(chat)["focus"], chats.get_chat(chat)["moved"], cwd()), ("", True, shared["path"]))
+        self.assertEqual(chats.read_events(chat)[-1]["text"], f"Now working in {shared['path']}")
+        # The same when the project is removed, or the chat moves to another one.
+        agents.focus_chat(chat, web["path"])
+        agents.remove_project(made["id"])
+        self.assertEqual((chats.get_chat(chat)["focus"], chats.get_chat(chat)["group"], cwd()), ("", "", shared["path"]))
+        again = agents.save_project("", "Shop", [web, api])
+        agents.move_chat(chat, "", again["id"])
+        agents.focus_chat(chat, api["path"])
+        agents.move_chat(chat, shared["path"])
+        self.assertEqual((chats.get_chat(chat)["focus"], cwd()), ("", shared["path"]))
+
     def test_each_provider_is_given_the_further_folders(self) -> None:
         with mock.patch.object(agents, "which_runtime", side_effect=lambda runtime: runtime):
             for runtime in ("claude", "codex", "cursor"):

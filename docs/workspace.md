@@ -41,7 +41,9 @@ If stationcrew stops, the page shows the command that starts it again and reconn
 - Its folders are listed under its name; press them, or the plus and folder button, to change them. That button also turns a plain folder into a project and brings its chats along.
 - A new project doesn't take over chats its folders already have; move those with **Move to another project**.
 - **Remove project** keeps the chats and deletes no files. Taking a folder out deletes nothing.
-- Agents start in the first folder and can read and change files in all of them. They are told to follow each folder's own `AGENTS.md` or `CLAUDE.md`.
+- Agents can read and change files in all of its folders, and start in the first one. They are told to follow each folder's own `AGENTS.md` or `CLAUDE.md`.
+- To keep a chat to one folder, pick it on the page of a new chat, or later with the folder button in the message box. Agents then start in that folder, and change files in the others only if you ask. After a switch, they begin new sessions and the master rereads the chat's history.
+- Agents know the skills in every folder of the project, and so does the list at `/`.
 - Folders inside one another can't be combined.
 - A folder that is missing is left out until it is back. If it is the one agents start in, you are asked to put it back or move the chat.
 - The master names the folder for each task, and you see it on the agent's line.
@@ -145,9 +147,11 @@ Each chat keeps its own arrangement. Windows narrower than 600 pixels, such as o
 - Agents can open pages, click, type, take screenshots and read the console, on websites and on your local dev servers.
 - You can click and type in the page too, for example to sign in.
 - While an agent uses the page, a pointer shows where it clicks, and **What the agent did** lists its steps.
-- Each agent has its own tabs, as many as it needs, and the first one continues in those you opened. A link that opens a new window becomes a tab too.
-- You can look at one tab while the agent works in another, and open tabs of your own with **+**.
-- A tab closes after 30 minutes without use.
+- **+** opens a new browser tab beside it, as in a terminal. Each has a page of its own, goes by the page's title, and can be moved like any other tab. Closing the tab closes the page, and **Undo** opens it again.
+- The **Browser** tab itself follows the agents. Each agent has its own pages, as many as it needs, in a row below the address. You can look at one while the agent works in another.
+- An agent can also read and use the pages you opened, and the first one starts in the one you looked at last. When it opens another address, it leaves the pages in your own tabs as they are.
+- A link that opens a new window stays in the same tab, in a row below the address.
+- A page closes after 30 minutes without use. One in a tab of your own opens again when you go back to it.
 - **Not supported yet:** file downloads and uploads, and local files; only web addresses open.
 
 ### Taking over a tab

@@ -42,7 +42,7 @@ const listFirst = () => AWAY && !location.hash && matchMedia("(max-width: 599.98
 let chats = [], projects = [], failed = null, folder = null, group = "", loaded = false, floating = false;
 let bar, list, view, log, box, outs, needs, work, manage, docked, chatSize, wantCard = "", side = "chat";   // side: what a narrow window shows
 let terminalsLoaded = false;
-let talk = null, newModels = {};   // the open chat with its events; the models picked for the next new chat
+let talk = null, newModels = {}, newFocus = { group: "", path: "" };   // the open chat with its events; the models and the folder picked for the next new chat
 let down, startCommand = load("command") || "stationcrew", places = { folders: [], nearby: [], projects: [] };
 
 // A window of its own shows its tabs, or a chat. In one with tabs, the chat is only shown when an agent asks something.
@@ -68,6 +68,11 @@ const placeOf = (chat = openChat()) => chat ? { chat: chat.id, root: chat.projec
 function foldersOf(chat) {
   const all = several(chat.group)?.folders || [];
   return !chat.project ? [] : all.length && same(all[0].path, chat.project) ? all : [{ path: chat.project, name: leaf(chat.project), exists: true }];
+}
+// The folder of its project that a chat works in. Nothing means all of them.
+function focusNow() {
+  const chat = openChat(), path = chat ? chat.focus : newFocus.group === groupNow() && newFocus.path;
+  return path && foldersOf(chatHere()).find((item) => same(item.path, path))?.path || "";
 }
 
 /* ---------- notices: one line under the top bar ---------- */
@@ -197,7 +202,7 @@ async function openTool(kind, seek = "") {
   // The browser may be in another window, which then has to look for the page.
   const other = kind === "web" && work.where("web");
   if (other) tell("seek", { id: other, who: seek });
-  work.bring(kind);
+  if (seek) work.showBrowser(); else work.bring(kind);
   dropGone(chatHere());
 }
 function toggleTool(kind) {
@@ -232,6 +237,8 @@ async function openPressed(text, near, before) {
   let got = null;
   try {
     if (near && !isFull(path)) got = await read(near + path).catch(() => null);
+    // Agents write paths from the folder they work in.
+    if (!got && chat.focus && !isFull(path)) got = await read(join(chat.focus, path)).catch(() => null);
     got ||= await read(path);
     await before;
     if (got.kind === "choose") {
@@ -269,7 +276,7 @@ function toChat() {
 }
 let chosen = null;   // the project picked on another device
 const TOOL_KEYS = { file: () => keys("E", true), term: () => keys("J") };
-const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(foldersOf(chatHere())).includes(tab.slice(5)) || !terminalsLoaded) : ["crew", "flow", "web"].includes(tab) || tab.startsWith("file:") || (tab.startsWith("run:") && !!openChat() && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
+const tabExists = (tab) => tab.startsWith("term:") ? (terminalsOf(foldersOf(chatHere())).includes(tab.slice(5)) || !terminalsLoaded) : ["crew", "flow", "web"].includes(tab) || tab.startsWith("web:") || tab.startsWith("file:") || (tab.startsWith("run:") && !!openChat() && (tab === "run:master" || talk.members.some((member) => "run:" + member.alias === tab) || talk.events.some((e) => "run:" + e.who === tab)));
 
 /* ---------- menus ---------- */
 let sideBefore = "chat";   // where a narrow window goes back to
@@ -356,6 +363,7 @@ function palette() {
     { icon: "panel-left", label: t("pal.list"), keys: keys("B"), run: () => foldList(!listShown()) },
     ...(chat ? Object.entries(TOOLS).map(([kind, [name, label]]) => ({ icon: name, label: t(label), keys: TOOL_KEYS[kind]?.() || "", run: () => openTool(kind) })) : []),
     ...(chat ? [{ icon: "plus", label: t("term.new"), run: async () => { if (talkReady() && await manage.close()) { side = "work"; work.addTerminal(); } } }] : []),
+    ...(chat && !AWAY ? [{ icon: "plus", label: t("web.add"), run: async () => { if (talkReady() && await manage.close()) { side = "work"; work.addPage(); } } }] : []),
     ...(chat && workShown() && !manage.area() && work.showing("file") ? [{ icon: "save", label: t("key.save"), keys: keys("S"), run: () => work.saveFile() }] : []),
     ...(chat && work.has() && wide.matches && !manage.area() ? [{ icon: "maximize-2", label: t("pal.wide"), run: () => work.toggleWide() }] : []),
     ...chats.map((item) => ({ icon: item.archived ? "box" : "message-square", label: item.title, hint: item.project ? nameOf(item.group, item.project) : "", run: go(item.id) })),
@@ -449,12 +457,12 @@ const editFolders = (here = project(), id = groupNow(), button = bar.project) =>
   toast(saved.removed ? t("folders.forgotten", { project: before }) : t("folders.saved", { project: saved.name }));
 });
 // Moves an existing chat to another folder. Its agents start over there and read the chat first.
-async function moveChat(chat, path, id = "") {
-  const from = chat.project, old = several(chat.group) ? chat.group : "";
+async function moveChat(chat, path, id = "", focus = "") {
+  const from = chat.project, old = several(chat.group) ? chat.group : "", was = chat.focus;
   if (!path || (path === from && id === old)) return;
-  const moved = await run(async () => { await api(`chats/${chat.id}/folder`, { path, group: id }); await tick(true); });
+  const moved = await run(async () => { await api(`chats/${chat.id}/folder`, { path, group: id }); if (focus) await api(`chats/${chat.id}/focus`, { path: focus }); await tick(true); });
   if (!moved) return;
-  toast(t("project.moved", { chat: chat.title, project: nameOf(id, path) }), from ? () => moveChat({ ...chat, project: path, group: id }, from, old) : undefined);
+  toast(t("project.moved", { chat: chat.title, project: nameOf(id, path) }), from ? () => moveChat({ ...chat, project: path, group: id, focus }, from, old, was) : undefined);
   if (openId() === chat.id) dropGone(openChat());
 }
 const moveMenu = (chat, button, at) => run(async () => {
@@ -515,8 +523,9 @@ async function send(text, files, spoken, tagged, start = {}) {
       if (waits) return;
       if (chat.id === openId()) show();
     } else {
-      const from = foldersOf(chatHere())[0]?.path || "", { got, waits } = await deliver(NEW, "chats", { message: text, files, project: folder, group: groupNow(), models: newModels, ...start }, more), made = got?.chat;
+      const from = foldersOf(chatHere())[0]?.path || "", { got, waits } = await deliver(NEW, "chats", { message: text, files, project: folder, group: groupNow(), focus: focusNow(), models: newModels, ...start }, more), made = got?.chat;
       newModels = {};
+      newFocus = { group: "", path: "" };
       if (waits) return;
       heardFrom(made.id, spoken);
       await tick(true);
@@ -642,6 +651,13 @@ const setModel = (who, choice) => {
   });
 };
 
+const getFocus = () => { const chat = chatHere(); return { folders: foldersOf(chat), path: focusNow(), busy: busy(chat) }; };
+function setFocus(path) {
+  const chat = openChat();
+  if (!chat) { newFocus = { group: groupNow(), path }; draw(); return; }
+  run(async () => { await api(`chats/${chat.id}/focus`, { path }); await tick(true); });
+}
+
 /* ---------- drawing ---------- */
 function build() {
   const fold = iconButton("panel-left", `${t("top.list")} (${keys("B")})`, () => foldList(!listShown()), { "aria-controls": "chats" });
@@ -662,7 +678,7 @@ function build() {
     $("top").append(chatButton, el("span", { class: "grow" }), back, el("button", { type: "button", class: "tb small", title: t("win.backNote"), onclick: leave }, icon("minimize-2"), t("win.back")));
   } else $("top").append(...[logo("symbol")].filter(Boolean), fold, projectButton, el("span", { class: "mute slashed", "aria-hidden": "true" }, "/"), chatButton, el("span", { class: "grow" }), needs.button, door, ownWindows, search, settings, tools);
   list = chatList($("chats"), { onNew: newChat, manageButtons, onMenu: chatMenu, onFolders: editFolders, onProject: newProject, onNewIn: (item) => run(() => useFolder(item.folders[0].path, item.id)) });
-  const start = startView({ onChoose: pickFolder, onProject: newProject, onPick: (button) => menuOpen() ? closeMenu() : projectMenu(button), onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov") }), name = el("h1", { class: "sr" });
+  const start = startView({ onChoose: pickFolder, onProject: newProject, onPick: (button) => menuOpen() ? closeMenu() : projectMenu(button), onSeed: (text) => box.seed(text), onProviders: () => openManage("conn", "prov"), getFocus, setFocus }), name = el("h1", { class: "sr" });
   view = { start, name };
   down = downScreen({ onTry: () => tick(true) });
   log = conversation({ onAnswer: answerHere, onOpenRun: openRun, onAct: act, onGive: giveMenu, onSwap: swap, onHand: handPage, onShow: showPage, onFlow: toFlow, onFlows: () => openManage("team", "flows"), onWorker: windowId ? (id) => toMain(`#/worker/${encodeURIComponent(id)}`) : showWorker, onEditWorker: windowId || AWAY ? null : (id) => openManage("team", "workers", { edit: id }), showChat, place: () => placeOf() });
@@ -678,7 +694,7 @@ function build() {
   // The work side keeps at least 500 pixels.
   chatSize = grip({ label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
   toastFocus(() => { if (forTabs && side === "work") work.areas()[0]?.enter(); else box.focus(true); });
-  box = composer({ onSend: send, onStop: () => stop(openChat()), onFlows: () => openManage("team", "flows"), getModel, setModel, getTeam, place: () => placeOf() });
+  box = composer({ onSend: send, onStop: () => stop(openChat()), onFlows: () => openManage("team", "flows"), getModel, setModel, getTeam, getFocus, setFocus, place: () => placeOf() });
   outs = outbox();
   chatPart.append(start.node, name, log.node, docked.node, outs.node, box.node);
   body.append(chatPart, chatSize.node, work.node, manage.node);
@@ -730,9 +746,11 @@ function draw() {
 /* ---------- saying what happened ---------- */
 let known = null;   // chat -> how far it was when last looked at
 const asked = (agent, text, options = []) => [`${t("ask.title", { agent })}:`, text, ...(options.length ? [t("ask.options"), ...options.map((option, i) => `${i + 1}: ${option}`)] : [])].join("\n\n");
+// The open chat is read after the list, so it can already show more than the list has counted.
+const howFar = (chat) => talk?.chat.id === chat.id ? talk.chat.count : chat.count;
 function announce() {
   const before = known;
-  known = new Map(chats.map((chat) => [chat.id, { count: chat.count, updated: chat.updated, silent: silent(chat).map((agent) => agent.who), signs: signs(chat).map((sign) => sign.provider), pages: pagesOf(chat) }]));
+  known = new Map(chats.map((chat) => [chat.id, { count: howFar(chat), updated: chat.updated, silent: silent(chat).map((agent) => agent.who), signs: signs(chat).map((sign) => sign.provider), pages: pagesOf(chat) }]));
   if (!before) return;
   const quiet = windowId && !document.hasFocus();   // the main window says it already
   for (const chat of chats) {
@@ -744,7 +762,7 @@ function announce() {
     for (const agent of silent(chat)) if (!old.silent?.includes(agent.who)) tellNow(t("say.silent", { agent: agentName(agent.who), chat: chat.title }));
     for (const sign of signs(chat)) if (!old.signs?.includes(sign.provider)) tellNow(`${signText(sign)}: ${chat.title}`);
     for (const who of pagesOf(chat)) if (!old.pages?.includes(who)) tellNow(`${pageText(who)} ${chat.title}`);
-    if (chat.count <= old.count) continue;
+    if (howFar(chat) <= old.count) continue;
     // The list has every open question, and only the latest message.
     const asks = here ? [] : questions(chat).filter((question) => question.asked > old.count);
     for (const question of asks) tellNow(t("say.ask", { agent: agentName(question.who), chat: chat.title, question: plain(question.text) }), asked(agentName(question.who), question.text, question.options));
@@ -808,6 +826,7 @@ async function check() {
   try {
     const data = await api("chats");
     await loadViews();
+    if (!loaded) box.follow();   // a draft from another browser
     chats = data.chats;
     ({ folder, group, projects } = data);
     const before = failed;
@@ -865,11 +884,12 @@ if (/^#chat\//.test(location.hash)) history.replaceState(null, "", location.hash
 const wanted = /^#\/worker\//.test(location.hash) && location.hash;
 if (wanted) history.replaceState(null, "", "#/new");
 build();
+box.open(openId() || NEW);   // before the chats are here, so that what the user writes until then is kept
 watchViews((id) => { if (id) work.reload(id); else box.follow(); });
 watchWindows(() => { if (windowId && !windowOf()) keepWindow(); else if (loaded) { work.reload(openId() || NEW); drawNotice(); } }, () => { flushDocs().then(shut); });
 hearStorage("theme", () => applyTheme(load("theme")));
 hear("changed", () => tick());
-if (windowId) hear("seek", ({ id, who }) => { if (id === windowId) { lookFor(who); draw(); } });
+if (windowId) hear("seek", ({ id, who }) => { if (id === windowId) { lookFor(who); work.showBrowser(); } });
 else hear("go", ({ hash }) => { location.hash = hash; tell("went"); window.focus(); });
 colorWindow();
 drawList();

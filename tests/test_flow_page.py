@@ -215,6 +215,21 @@ class FlowPageTests(DevicePageTests):
         self.assertEqual(await self.js("document.querySelectorAll('.flowing select option').length"), 1)
         self.assertNotIn("FLOW:", await self.js("document.querySelector('.log').innerText"))
 
+    async def test_what_is_written_before_the_chats_are_here(self) -> None:
+        agents.change_flows(flow_book.save, flow_book.check(MAIL, {"researcher"}))
+        come, real = threading.Event(), agents.list_chats
+        self.addCleanup(come.set)
+        with mock.patch.object(agents, "list_chats", side_effect=lambda: come.wait(20) and real()):
+            await self.again("!document.querySelector('.cr')")
+            await self.js(f"{self.FLOW}.click()")
+            await self.menu("Answer mail")  # It needs no project, and which one it is isn't known yet.
+            await self.js("document.querySelector('.comp textarea').focus()")
+            await self.type("Early words")
+            come.set()
+            await self.until("document.querySelectorAll('.cr').length")
+            await self.until("document.querySelector('.start h1')?.innerText.includes('my shop')")
+        self.assertEqual(await self.js("[document.querySelector('.comp textarea').value, document.querySelector('.starts').checkVisibility()]"), ["Early words", True])
+
     async def test_who_does_the_steps_of_a_removed_agent(self) -> None:
         agents.remove_preset("researcher", True)
         await self.again("document.querySelector('.comp textarea') && document.querySelectorAll('.cr').length")

@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -149,6 +149,7 @@ class MemoryBody(BaseModel):
 class NewChatBody(SendBody):
     project: str | None = None
     group: str = ""
+    focus: str = Field("", max_length=1000)  # The folder of that project to work in. Nothing means all of them.
     models: dict[str, str | dict[str, str]] = {}
 
 
@@ -171,10 +172,21 @@ class NameBody(BaseModel):
     who: str = Field(min_length=1, max_length=80)
 
 
+OWN_TAB = r"^[\w-]{1,40}$"  # The page makes up these names.
+
+
+class OwnTabBody(BaseModel):
+    tab: str = Field(pattern=OWN_TAB)
+
+
 class FolderBody(BaseModel):
     path: str = Field(min_length=1, max_length=1000)
     pinned: bool = True
     group: str = ""
+
+
+class FocusBody(BaseModel):
+    path: str = Field("", max_length=1000)
 
 
 class PartBody(BaseModel):
@@ -678,7 +690,7 @@ async def post_chat(body: NewChatBody, request: Request) -> dict:
         if body.project not in {item["path"] for item in (await asyncio.to_thread(agents.list_folders))["folders"]}:
             raise HTTPException(403, "This folder isn't one of your projects.")
     given = tagged(body.files, request)
-    chat = chats.get_chat(await asyncio.to_thread(once.once, body.key, lambda: agents.send_chat(None, body.message, body.project, body.models, body.group, files=given, flow=body.flow, instead=body.instead, make=body.make)["id"]))
+    chat = chats.get_chat(await asyncio.to_thread(once.once, body.key, lambda: agents.send_chat(None, body.message, body.project, body.models, body.group, files=given, flow=body.flow, instead=body.instead, make=body.make, focus=body.focus)["id"]))
     shared = getattr(app.state, "browser", None)
     # Pages the user opened before the first message belong to the chat now, and its agents can go on in them.
     # They were opened on this computer, so a chat that another device starts doesn't get them.
@@ -730,6 +742,11 @@ def post_folder_pick() -> dict:
 @app.post("/api/chats/{chat_id}/folder")
 def post_chat_folder(chat_id: str, body: FolderBody) -> dict:
     return {"chat": agents.move_chat(chat_id, body.path, body.group)}
+
+
+@app.post("/api/chats/{chat_id}/focus")
+def post_chat_focus(chat_id: str, body: FocusBody) -> dict:
+    return {"chat": agents.focus_chat(chat_id, body.path)}
 
 
 @app.post("/api/chats/{chat_id}/model")
@@ -1320,9 +1337,9 @@ def post_memory(body: MemoryBody) -> dict:
 
 
 @app.get("/api/skills")
-def get_skills(runtime: str | None = None, project: str = "") -> dict:
+def get_skills(runtime: str | None = None, project: str = "", group: str = "") -> dict:
     known = project and any(item["path"] == project for item in agents.list_folders()["folders"])
-    return {"skills": agents.list_skills(runtime, project if known else None)}
+    return {"skills": agents.list_skills(runtime, project, agents.other_folders({"project": project, "group": group})) if known else agents.list_skills(runtime)}
 
 
 @app.post("/api/agents")
@@ -1454,9 +1471,15 @@ async def post_pages_back(chat_id: str, body: NameBody) -> dict:
     return {"ok": True}
 
 
+@app.post("/api/chats/{chat_id}/pages/close")
+async def post_own_tab_closed(chat_id: str, body: OwnTabBody) -> dict:
+    await app.state.browser.close_own(chat_id, body.tab)
+    return {"ok": True}
+
+
 @app.websocket("/api/chats/{chat_id}/browser")
-async def live_browser(socket: WebSocket, chat_id: str) -> None:
-    """The Browser panel: pictures of the page one way, the user's mouse and keyboard the other."""
+async def live_browser(socket: WebSocket, chat_id: str, tab: Annotated[str, Query(pattern=OWN_TAB)] = "") -> None:
+    """The Browser panel: pictures of the page one way, the user's mouse and keyboard the other. tab: for one the user opened beside it."""
     if not security.socket_allowed(socket):
         await socket.close(1008)
         return
@@ -1468,8 +1491,9 @@ async def live_browser(socket: WebSocket, chat_id: str) -> None:
         return
     await socket.accept()
     shared: browser.Browser = app.state.browser
-    viewer = browser.Viewer(chat_id)
+    viewer = browser.Viewer(chat_id, tab)
     shared.viewers.add(viewer)
+    shared.arrive(viewer)
     viewer.wake.set()
 
     async def show() -> None:
