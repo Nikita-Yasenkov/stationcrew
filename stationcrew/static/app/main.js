@@ -824,6 +824,7 @@ async function check() {
   try {
     const data = await api("chats");
     await loadViews();
+    if (!loaded) box.follow();   // a draft from another browser
     chats = data.chats;
     ({ folder, group, projects } = data);
     const before = failed;
@@ -881,6 +882,7 @@ if (/^#chat\//.test(location.hash)) history.replaceState(null, "", location.hash
 const wanted = /^#\/worker\//.test(location.hash) && location.hash;
 if (wanted) history.replaceState(null, "", "#/new");
 build();
+box.open(openId() || NEW);   // before the chats are here, so that what the user writes until then is kept
 watchViews((id) => { if (id) work.reload(id); else box.follow(); });
 watchWindows(() => { if (windowId && !windowOf()) keepWindow(); else if (loaded) { work.reload(openId() || NEW); drawNotice(); } }, () => { flushDocs().then(shut); });
 hearStorage("theme", () => applyTheme(load("theme")));
