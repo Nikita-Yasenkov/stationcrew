@@ -1,10 +1,8 @@
-// Where panes are on the canvas, and following the pointer while something is dragged there.
-// A pane that was put somewhere has a box: {x, y, w, h, z}, in pixels from the canvas's top left corner. z says which one is in front.
-// Either every pane has a box, or none has: then they fill the work side by themselves.
+// Following the pointer while something is dragged, and where panes are when the user lets them float on a canvas. Otherwise they are side by side: see tiles.js.
+// A floating pane has a box: {x, y, w, h, z}, in pixels from the canvas's top left corner. z says which one is in front.
 export const GAP = 8, LEAST = { w: 280, h: 160 };
 const SNAP = 8, EDGE = 28;
 
-export const isFree = (panes) => panes.some((pane) => pane.box);
 export const front = (panes) => Math.max(0, ...panes.map((pane) => pane.box?.z || 0));
 const between = (value, least, most) => Math.max(least, Math.min(value, most));
 const shared = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
@@ -43,13 +41,6 @@ export function freeSpot(boxes, view) {
     }
   }
   return best || { box: { x: view.x + GAP, y: view.y + GAP, ...size }, covers: 1 };
-}
-// What is left of a pane that filled its place, once a card is put on top of it: the largest side that is still useful.
-export function makeRoom(box, card) {
-  if (!shared(box, card)) return box;
-  const right = box.x + box.w, low = box.y + box.h, over = card.x + card.w + GAP, under = card.y + card.h + GAP;
-  const sides = [{ ...box, w: card.x - GAP - box.x }, { ...box, x: over, w: right - over }, { ...box, h: card.y - GAP - box.y }, { ...box, y: under, h: low - under }];
-  return sides.filter((side) => side.w >= LEAST.w && side.h >= LEAST.h).sort((a, b) => b.w * b.h - a.w * a.h)[0] || box;
 }
 
 /* ---------- edges that meet ---------- */

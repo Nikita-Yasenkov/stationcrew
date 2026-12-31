@@ -847,7 +847,8 @@ class WordPageTests(PdfPageTests):
         self.assertEqual(await self.js(top), line)
         # Moved to another pane, the frame starts again and has to be filled again.
         await self.js("document.querySelector('.tooling [aria-label=Crew]').click()")
-        await self.js("document.querySelector('.work [aria-label=\"Move tab to a lower pane\"]').click()")
+        await self.js("document.querySelector('.pane .acts > :last-child').click()")
+        await self.menu("Move tab to a lower pane")
         await self.js("[...document.querySelectorAll('.work [role=tab]')].find(e => e.innerText.includes('a.docx')).click()")
         await self.until(f"{self.TEXT}?.includes('Line 399') && {top} === {json.dumps(line)}", 15)
         # A half-written file doesn't take the good one away.

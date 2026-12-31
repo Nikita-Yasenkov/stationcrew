@@ -692,7 +692,7 @@ function build() {
   }, tools: { project, group: groupNow, themes, keyRows, toFlow, showChat, onSkills: () => box.skills() } });
   const body = $("body"), chatPart = el("section", { class: "chat", "aria-label": t("top.back") });
   // The work side keeps at least 500 pixels.
-  chatSize = grip({ vertical: true, label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
+  chatSize = grip({ label: t("pane.chatWidth"), key: "chatWidth", normal: 440, limits: () => [400, Math.max(400, body.clientWidth - 505)], apply: (size) => root.style.setProperty("--chat", size + "px") });
   toastFocus(() => { if (forTabs && side === "work") work.areas()[0]?.enter(); else box.focus(true); });
   box = composer({ onSend: send, onStop: () => stop(openChat()), onFlows: () => openManage("team", "flows"), getModel, setModel, getTeam, getFocus, setFocus, place: () => placeOf() });
   outs = outbox();

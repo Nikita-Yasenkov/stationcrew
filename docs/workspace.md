@@ -99,13 +99,16 @@ Projects are saved on this computer only, as `projects` in `~/.stationcrew/agent
 
 ## Arranging the panes
 
-What you open fills the space beside the chat. Drag a tab and that space becomes a canvas, where every pane stays where you put it.
+What you open fills the space beside the chat. Drag tabs to split it into panes, side by side and with no space between them: 1 × 2, 2 × 2, 3 × 2 or any other way.
 
-- Let go of a tab anywhere on the canvas to give it a pane there, on the tabs of another pane to add it to them, or outside the window to open it in its own window. Esc gives up.
-- Drag a pane by the dots or the empty part of its tab bar, and resize it at any edge or corner. Edges that come close to another pane line up with it.
-- Past the right or lower edge the canvas gets larger. Scroll, or drag its background, to look around.
-- With the keyboard, focus the dots: the arrow keys move the pane, and with Shift they resize it. **Move tab to its own pane** in the pane's **More** menu does the rest.
-- **Tidy up** in the same menu makes the panes fill the space again. **Full width, chat below** gives the canvas the whole window.
+- Drag a tab to a side of a pane to put it there, to the middle of a pane or onto its tabs to add it to them, or to the edge of the whole space to give it that entire side. An outline shows where it will be. Let go outside the window to open it in its own window. Esc gives up.
+- Drag a whole pane by the dots or the empty part of its tab bar. In the middle of another pane, the two swap places.
+- Drag the line between panes to resize them. With Shift, only that part of the line moves.
+- **Arrange panes** at the top right has ready-made arrangements, such as **2 × 2** and **3 × 2**. They spread your open tabs over the panes.
+- With the keyboard, focus the dots: the arrow keys move the pane, and with Shift they resize it. **Move tab to a pane on the right** and **Move tab to a lower pane** are in the pane's **More** menu.
+- **Full width, chat below** gives the panes the whole window.
+
+If you would rather place panes freely, choose **Let panes float** under **Arrange panes**. They then overlap on a canvas, which gets larger when you move one past its right or lower edge. **Stop floating** in the **More** menu puts them side by side again.
 
 Each chat keeps its own arrangement. Windows narrower than 600 pixels, such as on a phone, show the panes below each other instead.
 
