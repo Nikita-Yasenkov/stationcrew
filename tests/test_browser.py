@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -538,6 +539,25 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Tab: 1\n", after)
         self.assertEqual(len(self.browser.spaces[("1", "tester")].pages), 1)
 
+    async def test_a_press_that_closes_its_window_worked_even_if_chrome_does_not_say_so(self) -> None:
+        async def unanswered(raw: str) -> None:
+            data = json.loads(raw)
+            if data["params"].get("type") in {"mouseReleased", "keyDown"}:
+                data["id"] += 1_000_000  # The answer finds nobody who waits for it.
+            await send(json.dumps(data))
+
+        for by_key in (False, True):
+            page = await self.use("open", url=f"{self.site}/pop")
+            window = await self.read_until("Yes, it is me", await self.use("click", ref=self.ref(page, "Sign in")))
+            if by_key:
+                await self.use("press", key="Tab")
+            send = self.browser.cdp.ws.send
+            began = time.monotonic()
+            with mock.patch.object(self.browser.cdp.ws, "send", unanswered):
+                after = await (self.use("press", key="Enter") if by_key else self.use("click", ref=self.ref(window, "Yes, it is me")))
+            self.assertLess(time.monotonic() - began, 10)  # Without the answer, it waited 15 seconds and said that it failed.
+            await self.read_until("Signed in as Sam", after)
+
     async def test_a_page_that_floods_windows_is_stopped(self) -> None:
         page = await self.use("open", url=f"{self.site}/flood")
         said = await self.use("click", ref=self.ref(page, "Go"))
@@ -708,7 +728,10 @@ class RealPageTests(unittest.IsolatedAsyncioTestCase):
         leaked = {name for name in chrome_temp_leftovers(system_temp) - before if any(f"{pid}_" in name for pid in pids)}
         self.assertEqual(leaked, set())
         await self.browser.stop()
-        self.assertEqual(browsers_using(profile), [])
+        end = time.monotonic() + 60
+        while (left := browsers_using(profile)) and time.monotonic() < end:  # On a busy computer, one that was told to end can need many seconds.
+            await asyncio.sleep(0.2)
+        self.assertEqual(left, [])
         self.assertFalse((profile / "tmp").exists())
         shutil.rmtree(profile)
 

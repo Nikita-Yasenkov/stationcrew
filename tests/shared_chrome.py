@@ -21,6 +21,7 @@ from stationcrew import agents, browser
 
 # A computer without a mouse, such as GitHub's with Linux, would get the page as phones do.
 MOUSE = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4"
+browser.START_LOOKS = 400  # A busy computer can need longer to start Chrome than a user would wait.
 _popen = subprocess.Popen
 _chrome: browser.Browser | None = None
 

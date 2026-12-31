@@ -68,6 +68,7 @@ class FlowPageTests(DevicePageTests):
         await self.until(f"!window.old && {self.FLOW} && {ready}")
 
     async def pick(self) -> None:
+        await self.until("document.querySelectorAll('.cr').length")  # This flow needs a project. Until the chats are here, the page knows none, and it can't be picked.
         await self.js(f"{self.FLOW}.click()")
         await self.menu("Build a feature")
         await self.until("document.querySelector('.starts').checkVisibility()")
@@ -114,8 +115,8 @@ class FlowPageTests(DevicePageTests):
         chat = await self.start("invoices <b>as pdf</b>")
         self.assertEqual(chats.read_events(chat)[0]["flow"], "Build a feature")
         self.assertIn("Build a feature", await self.js("document.querySelector('.log .me').innerText"))
-        self.assertFalse(await self.js("document.querySelector('.starts').checkVisibility()"))
-        self.assertIsNone(await self.js("JSON.parse(localStorage['stationcrew.draftFlows']).new || null"))
+        # The box is emptied last, once the new chat is open.
+        await self.until("!document.querySelector('.starts').checkVisibility() && !JSON.parse(localStorage['stationcrew.draftFlows']).new")
         # The whole way is there from the start, and only one flow at a time.
         await self.until(f"{self.STEPS}.join() === 'Refine run,Research todo,Write the spec todo,Split into tickets todo,Code todo,Review todo,Test todo,Sum up todo'")
         self.assertTrue(await self.js(f"{self.FLOW}.disabled"))
@@ -225,6 +226,7 @@ class FlowPageTests(DevicePageTests):
         await self.until("document.querySelector('.starts .wrong')?.innerText.includes('Choose who does the steps of Researcher')")
         self.assertEqual(await self.js("document.activeElement.id"), "swap-researcher")
         self.assertEqual(self.team.turns, [])
+        await self.until("document.querySelector('.starts select option[value=planner]')")  # the agents are loaded on their own
         await self.js("(() => { const pick = document.querySelector('.starts select'); pick.value = 'planner'; pick.dispatchEvent(new Event('change')); })()")
         await self.js("document.querySelector('.go').click()")
         await self.until("document.querySelector('.flow .step')")
@@ -357,7 +359,7 @@ class FlowPageTests(DevicePageTests):
             step("Topics", "researcher", list="topic"), step("Outline", "planner"), {"each": "topic", "steps": [step("Write", "planner"), step("Check facts", "researcher", back="Write")]}, step("Read it all", "researcher", back="Outline", rounds=0),
         ]}
         agents.change_flows(flow_book.save, flow_book.check(data, {"researcher", "planner"}))
-        await self.again(f"document.querySelector('.comp textarea') && !{self.FLOW}.disabled")
+        await self.again(f"document.querySelector('.comp textarea') && !{self.FLOW}.disabled && document.querySelectorAll('.cr').length")
         await self.js(f"{self.FLOW}.click()")
         await self.menu("Newsletter")
         await self.until("document.querySelector('.comp textarea').placeholder === 'What is it about?'")
