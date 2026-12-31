@@ -44,6 +44,7 @@ TYPING_SECONDS = 3.0  # An agent doesn't touch a page this shortly after the use
 TEXT_LIMIT = 16_000
 PAGE_SCRIPT = (Path(__file__).resolve().parent / "browser_page.js").read_text(encoding="utf-8")
 UPLOADS, UPLOAD_BYTES = 5, 50 * 1024 * 1024  # At most this many files in one call, each at most this big.
+START_LOOKS = 100  # How often to look whether Chrome has started, every 0.15 seconds.
 CHOOSER_SECONDS = 5.0  # How long a click has to open the file picker.
 USER = "You"  # No agent can have this name: theirs are lowercase. The tabs the user opened. The first agent to need one continues in them.
 
@@ -257,7 +258,7 @@ class Cdp:
     def __init__(self, ws: Any, on_event: Any) -> None:
         self.ws, self.on_event = ws, on_event
         self.ids = itertools.count(1)
-        self.waiting: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.waiting: dict[int, tuple[asyncio.Future[dict[str, Any]], str | None]] = {}  # With the tab that was asked.
         self.open = True
         self.reader = asyncio.create_task(self._read())
 
@@ -266,7 +267,7 @@ class Cdp:
             async for raw in self.ws:
                 data = json.loads(raw)
                 if "id" in data:
-                    future = self.waiting.pop(data["id"], None)
+                    future, _ = self.waiting.pop(data["id"], (None, None))
                     if future and not future.done():
                         future.set_result(data)
                 else:
@@ -274,7 +275,7 @@ class Cdp:
         except Exception:  # noqa: BLE001 - whatever ended the connection, callers must not hang
             pass
         self.open = False
-        for future in self.waiting.values():
+        for future, _ in self.waiting.values():
             if not future.done():
                 future.set_result({"error": {"message": "The browser closed."}})
         self.on_event(None, "closed", {})
@@ -283,7 +284,8 @@ class Cdp:
         if not self.open:
             raise BrowserError("The browser closed. Open the page again.")
         number = next(self.ids)
-        future = self.waiting[number] = asyncio.get_running_loop().create_future()
+        future = asyncio.get_running_loop().create_future()
+        self.waiting[number] = future, session
         message = {"id": number, "method": method, "params": params or {}}
         if session:
             message["sessionId"] = session
@@ -299,6 +301,12 @@ class Cdp:
         if "error" in data:
             raise BrowserError(data["error"].get("message") or method)
         return data["result"]
+
+    def closed(self, session: str) -> None:
+        """This tab is gone. Chrome doesn't always answer what it was asked last, so nobody waits for that."""
+        for future, asked in self.waiting.values():
+            if asked == session and not future.done():
+                future.set_result({"error": {"message": "That tab was closed."}})
 
 
 class Page:
@@ -490,7 +498,7 @@ class Browser:
             **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}),
         )
         self.job.add(self.proc.pid)
-        for _ in range(100):
+        for _ in range(START_LOOKS):
             cdp = await self._attach(port_file)
             if cdp:
                 return cdp
@@ -622,6 +630,8 @@ class Browser:
         if not page.open:
             return
         space.pages.remove(page)
+        if self.cdp:
+            self.cdp.closed(page.session)
         page.free.set()
         page.wanted = False
         opener = page.opener if page.opener and page.opener.open else None
@@ -887,11 +897,19 @@ class Browser:
     async def mouse(self, page: Page, kind: str, x: float, y: float, **more: Any) -> None:
         await self.cdp.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **more}, page.session)
 
+    async def _may_close(self, page: Page, action: Any) -> None:
+        """A press or a key can close its own window. Then it worked, whatever Chrome says about it."""
+        try:
+            await action
+        except BrowserError:
+            if page.open or not (self.cdp and self.cdp.open):
+                raise
+
     async def click(self, page: Page, x: float, y: float, count: int = 1, button: str = "left", modifiers: int = 0) -> None:
         async def press_and_release(number: int) -> None:
-            await self.mouse(page, "mousePressed", x, y, button=button, buttons=BUTTONS[button], clickCount=number, modifiers=modifiers)
+            await self._may_close(page, self.mouse(page, "mousePressed", x, y, button=button, buttons=BUTTONS[button], clickCount=number, modifiers=modifiers))
             if page.open:
-                await self.mouse(page, "mouseReleased", x, y, button=button, buttons=0, clickCount=number, modifiers=modifiers)
+                await self._may_close(page, self.mouse(page, "mouseReleased", x, y, button=button, buttons=0, clickCount=number, modifiers=modifiers))
 
         await self.mouse(page, "mouseMoved", x, y, modifiers=modifiers)
         for number in range(1, count + 1):
@@ -962,9 +980,9 @@ class Browser:
         down = {**event, "type": "keyDown" if text else "rawKeyDown", **({"text": text} if text else {})}
         if shortcut and key.lower() in EDITING:
             down["commands"] = [EDITING[key.lower()]]
-        await self.cdp.send("Input.dispatchKeyEvent", down, page.session)
-        if page.open:  # Enter can close a window.
-            await self.cdp.send("Input.dispatchKeyEvent", {**event, "type": "keyUp"}, page.session)
+        await self._may_close(page, self.cdp.send("Input.dispatchKeyEvent", down, page.session))
+        if page.open:
+            await self._may_close(page, self.cdp.send("Input.dispatchKeyEvent", {**event, "type": "keyUp"}, page.session))
 
     async def upload(self, page: Page, ref: str, files: list[str]) -> str:
         """Put files into a file input, or into the one a button opens. Returns what was used, for the user to follow."""
