@@ -2354,8 +2354,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelector('.toast .tb').click()")
         await self.until(f"{self.TABS}.join() === 'one.txt*,Terminal,Terminal 2*'")
         self.assertEqual([item["alive"] for item in shared.listed()], [True, True])
-        # When the shell ends, it can be started again.
-        await self.until(inside)
+        # When the shell ends, it can be started again. It takes no keys before it is connected and shows its old text again.
+        await self.until(f"{inside} && {text}?.trim()", 20)
         await self.type("exit 3")
         await self.browser.press(self.tab, "Enter")
         await self.until("[...document.querySelectorAll('.foot')].some(e => e.offsetParent && e.innerText.includes('The shell ended (code 3)'))", 15)
@@ -2921,6 +2921,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.press("docs", "dialog")
         await self.until("document.querySelector('.manage .doc').innerText.includes('Project: docs')")
         self.assertFalse((shop / ".claude/skills/tidy").exists())
+        await self.until("document.querySelector('.toasts').innerText.includes('Moved tidy to docs')")  # until then, the last Undo is the one from before
         await self.js("[...document.querySelectorAll('.toast button')].filter(e => e.innerText.trim() === 'Undo').at(-1).click()")
         await self.until("document.querySelector('.manage .doc').innerText.includes('Project: shop')")
         self.assertTrue((shop / ".claude/skills/tidy/SKILL.md").is_file())
@@ -2944,7 +2945,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.home / "user/.agents/skills/starter/SKILL.md").is_file() and (mine / "starter/SKILL.md").is_file())
 
     async def test_commands(self) -> None:
-        saved = lambda: {item["name"]: item for item in json.loads(paths.CONFIG_PATH.read_text(encoding="utf-8")).get("commands", [])}  # noqa: E731
+        saved = lambda: {item["name"]: item for item in agents.load_config().get("commands", [])}  # noqa: E731
         await self.manage("Team", "Commands")
         await self.until(f"{self.LINES}.includes('HANDOFF')")
         count = len(await self.js(self.LINES))

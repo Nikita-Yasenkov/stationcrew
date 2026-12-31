@@ -172,11 +172,12 @@ class DictationTests(PageTests):
         await self.until(f"{chosen} === 0")
         self.assertEqual(self.sent, [])
         # Thrown away: nothing is chosen any more.
+        before = voice._worker.ear
         await self.browser.press(self.tab, "Escape")
         await self.until(f"{chosen} === -1 && document.querySelector('.card .hearing').hidden")
         await self.browser.press(self.tab, "Control+Shift+Space")   # the microphone has the focus, so it is this one
         await self.until(f"!document.querySelector('.card .hearing').hidden")
-        await self.wait_for(lambda: voice._worker.ear)
+        await self.wait_for(lambda: voice._worker.ear not in (None, before))  # the server may still have the one that was thrown away
         say("The third one, please")
         await self.until(f"{chosen} === 2")
         say("Yes, send it.")

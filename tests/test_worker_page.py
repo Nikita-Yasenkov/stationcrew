@@ -649,7 +649,7 @@ class WorkerPageTests(FlowPageTests):
         await self.until(f"{panel}?.innerText.includes('three shifts in a row failed')")
         await self.press("Show the worker", ".needs")
         await self.until("document.querySelector('.manage h1').innerText === 'Mail'")
-        self.assertIn("Switched off, because three shifts in a row failed.", await self.js(SHOWN))
+        await self.until(f"{SHOWN}.includes('Switched off, because three shifts in a row failed.')")  # its name comes from the list, so it's there first
         await self.press("Back")
         await self.until(f"{HEADS}.join() === 'Needs you 1'")
         before = await self.js(f"Number({bell}.innerText)")

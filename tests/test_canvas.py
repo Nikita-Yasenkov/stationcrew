@@ -387,6 +387,9 @@ class CanvasTests(PaneTests):
 
     async def test_joining_ordering_and_what_is_in_front(self) -> None:
         await self.float("one.txt", "guide.md", "export.ts")
+        # They don't all fit here, and the newest comes into view one frame later. So wait for that, and then show the first.
+        await self.painted()
+        await self.js("document.querySelector('.pane [role=tablist]').scrollLeft = 0")
         # Another order among its own tabs.
         await self.drag(await self.spot(self.tab_of("export.ts")), await self.spot(self.tab_of("one.txt"), 0.1))
         self.assertEqual((await self.js(self.PANES), await self.js(self.FORM)), ([["export.ts*", "one.txt", "guide.md"]], "free"))
