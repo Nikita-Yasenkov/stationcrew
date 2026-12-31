@@ -51,7 +51,7 @@ class WindowTests(PageTests):
     async def pick(self, label: str, page: browser.Page | None = None) -> None:
         """An item in the menu of the pane on top."""
         page = page or self.tab
-        await self.press_on("document.querySelector('.pane .acts > [aria-haspopup=menu]')", page)
+        await self.press_on("document.querySelector('.pane .acts > :last-child')", page)
         item = f"[...document.querySelectorAll('[role=menu] button')].find(e => e.innerText.trim() === {json.dumps(label)})"
         await self.see(page, item)
         await self.press_on(item, page)
@@ -142,12 +142,12 @@ class WindowTests(PageTests):
         await self.type("echo he''llo")
         await self.browser.press(self.tab, "Enter")
         await self.until(f"{self.SCREEN}.includes('hello')", 20)
-        await self.press_on("document.querySelector('.pane.two .acts > [aria-haspopup=menu]')")
+        await self.press_on("document.querySelector('.pane ~ .pane .acts > :last-child')")
         await self.until("document.querySelector('[role=menu]')")
         await self.press_on("[...document.querySelectorAll('[role=menu] button')].find(e => e.innerText.trim() === 'Open in its own window')")
         page = await self.other()
         await self.see(page, f"{self.SCREEN}?.includes('hello')", 20)
-        await self.until(f"{self.TABS}.length === 1 && !document.querySelector('.pane.two')")
+        await self.until(f"{self.TABS}.length === 1 && !document.querySelector('.pane ~ .pane')")
         # One window at a time has it, and the shell is the same one.
         terminal = next(iter(server.app.state.terminals.all.values()))
         await self.wait_for(lambda: len(terminal.viewers) == 1)
@@ -323,7 +323,8 @@ class WindowTests(PageTests):
         await self.wait_for(lambda: not self.others())
         await self.until(f"{self.TABS}.length === 3")
         self.assertEqual(await self.js(self.TABS), ["one.txt", "guide.md", "Terminal"])
-        self.assertEqual(await self.js("[...document.querySelectorAll('.pane')].filter(e => e.offsetParent).length"), 2)
+        # The files above, the terminal below, and no space between them.
+        self.assertEqual(await self.js("(all => [...document.querySelectorAll('.pane')].map(e => [e.offsetLeft, e.offsetWidth === all.clientWidth, Math.round(e.offsetTop * 100 / all.clientHeight), Math.round(e.offsetHeight * 100 / all.clientHeight)]))(document.querySelector('.work'))"), [[0, True, 0, 65], [0, True, 65, 35]])
 
     async def test_closing_a_terminal_in_its_window(self) -> None:
         await self.begin()

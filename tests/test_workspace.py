@@ -217,7 +217,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         server.app.state.browser.user_agent = self.browser.user_agent
         self.address = f"http://127.0.0.1:{port}/"
         await self.browser.navigate(self.tab, f"{self.address}?token={security.token()}")
-        await self.until("document.querySelectorAll('.cr').length === 4")
+        await self.opened()
         await self.painted()  # Until then the rows of the list have no text.
 
     @property
@@ -315,6 +315,14 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
                 return
             await asyncio.sleep(0.05)
         self.fail(f"never true: {code}\n{await self.js('document.body.innerText')}")
+
+    async def opened(self, seconds: float = 30) -> None:
+        """Wait for the first look at the page. It loads many files, and four browsers at once on a slow computer have needed more than 8 seconds."""
+        try:
+            await self.until("document.querySelectorAll('.cr').length === 4", seconds)
+        except AssertionError:
+            files = await self.js("performance.getEntriesByType('resource').map(e => `${e.name.split('/').pop()} ${e.responseStatus} ${Math.round(e.startTime)}-${Math.round(e.responseEnd)} ms`).slice(-12).join(', ')")
+            self.fail(f"The page did not open in {seconds} seconds: {await self.js('document.readyState')}. Its last files: {files}")
 
     async def wait_for(self, done: Any, seconds: float = 8) -> None:
         end = time.monotonic() + seconds
@@ -1390,7 +1398,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.activeElement.innerText === 'Tester'")
         await self.browser.press(self.tab, "ArrowLeft")
         await self.until("document.activeElement.innerText === 'Implementer'")
-        await self.js("document.querySelector('[aria-label=\"Move tab to a lower pane\"]').click()")
+        await self.js("document.querySelector('.pane .acts > :last-child').click()")
+        await self.menu("Move tab to a lower pane")
         self.assertEqual(await self.js(tabs), [["Crew", "Tester*"], ["Implementer*"]])
         # The sizes change with the arrow keys, within limits.
         width = "document.querySelector('.chat').offsetWidth"
@@ -1398,9 +1407,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelector('.grip.v').focus()")
         await self.browser.press(self.tab, "ArrowRight")
         self.assertEqual(await self.js(f"[{width}, document.activeElement.getAttribute('aria-valuenow')]"), [460, "460"])
-        await self.js("document.querySelector('.grip.h').focus()")
+        await self.js("document.querySelector('.seam').focus()")
         await self.browser.press(self.tab, "ArrowUp")
-        self.assertEqual(await self.js("document.querySelector('.pane.two').offsetHeight"), 290)
+        self.assertEqual(await self.js("[document.querySelector('.pane ~ .pane').offsetHeight, document.querySelector('.work').offsetHeight]"), [397, 754])
         await self.type("")
         await self.js("document.querySelector('textarea').focus()")
         await self.type("Not sent")
@@ -1409,7 +1418,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         # A browser that knows nothing gets all of it from the server, without the tab of an agent that is gone.
         saved = views.load()["1"]
-        self.assertEqual({key: saved["layout"][key] for key in ("wide", "panes")}, {"wide": False, "panes": [{"tabs": ["crew", "run:tester"], "on": 1}, {"tabs": ["run:implementer"], "on": 0}]})
+        self.assertEqual((saved["layout"]["wide"], [(pane["tabs"], pane["on"]) for pane in saved["layout"]["panes"]]), (False, [(["crew", "run:tester"], 1), (["run:implementer"], 0)]))
         saved["layout"]["panes"][0]["tabs"].append("run:gone")
         views.save("1", **saved)
         await self.browser.navigate(self.tab, "about:blank")
@@ -1419,7 +1428,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.js(tabs), [["Crew", "Tester*"], ["Implementer*"]])
         self.assertEqual(await self.js("document.querySelector('textarea').value"), "Not sent")
         # Closing a pane can be undone. Closing the last tab gives the chat the full width again.
-        await self.js("[...document.querySelectorAll('.pane.two .acts button')].at(-1).click()")
+        await self.js("document.querySelector('.pane ~ .pane .acts > :last-child').click()")
         await self.menu("Close pane")
         await self.until("document.querySelector('.toast')")
         self.assertEqual(await self.js(tabs), [["Crew", "Tester*"]])
@@ -2073,6 +2082,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.type("same")
         await self.until("[...document.querySelectorAll('.pal li')].filter(e => /(web|api).src.same.ts/.test(e.innerText)).length === 2")
         await self.browser.press(self.tab, "Escape")
+        await self.until("!document.querySelector('.pal')")  # Only then it gives the focus back, which would take it from the text.
         # Text typed here is there in the other project as well, and saving it there is enough.
         await self.write_here("My ")
         await self.eventually(lambda: self.kept() == ["My go\n"], "the server has the unsaved text")
@@ -2316,7 +2326,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         # It opens in the lower pane, in the project's folder, ready to type.
         await self.until(f"{text}?.includes('my shop')" if sys.platform == "win32" else f"{text}?.trim()", 20)
         self.assertEqual(await self.js(self.TABS), ["one.txt*", "Terminal*"])
-        self.assertTrue(await self.js(inside + " && !!document.activeElement.closest('.pane.two')"))
+        self.assertTrue(await self.js(inside + " && !!document.activeElement.closest('.pane ~ .pane')"))
         await self.type("echo he''llo; echo $((40+2))" if sys.platform != "win32" else "echo he''llo; echo $(40+2)")
         await self.browser.press(self.tab, "Enter")
         await self.until(f"{text}.includes('hello') && /^42/m.test({text})")

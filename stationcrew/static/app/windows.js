@@ -4,6 +4,7 @@ import { load, save } from "./util.js";
 import { tell, hear, hearStorage } from "./link.js";
 import { layoutOf, setLayout, tellLayout } from "./views.js";
 import { join } from "./paths.js";
+import { LOW, grid, tiled, put, leaveOut, placeNow, comeBack } from "./tiles.js";
 
 export const windowId = location.hash.match(/^#\/window\/([\w-]+)$/)?.[1] || "";   // "" in the main window
 // id -> {chat, root, kind, layout, home, at}. kind: "tabs", or "chat" for a chat. home: where each tab was. at: where the window is on the screen.
@@ -51,12 +52,12 @@ export function newWindow(item) {
 
 /* ---------- putting back ---------- */
 function without(layout, tab) {
-  const panes = layout.panes.map((pane) => { const now = pane.tabs[pane.on], tabs = pane.tabs.filter((item) => item !== tab); return { ...pane, tabs, on: Math.max(0, Math.min(tabs.includes(now) ? tabs.indexOf(now) : pane.on, tabs.length - 1)) }; }).filter((pane) => pane.tabs.length);
+  const panes = leaveOut(layout.panes.map((pane) => { const now = pane.tabs[pane.on], tabs = pane.tabs.filter((item) => item !== tab); return { ...pane, tabs, on: Math.max(0, Math.min(tabs.includes(now) ? tabs.indexOf(now) : pane.on, tabs.length - 1)) }; }), (pane) => !pane.tabs.length);
   return { ...layout, panes, wide: layout.wide && panes.length > 0 };
 }
 export const placeIn = (layout, tab) => {
-  const pane = layout.panes.findIndex((item) => item.tabs.includes(tab));
-  return pane < 0 ? null : { pane, at: layout.panes[pane].tabs.indexOf(tab), alone: layout.panes[pane].tabs.length === 1, of: layout.panes.length, wide: layout.wide, box: layout.panes[pane].box };
+  const pane = layout.panes.findIndex((item) => item.tabs.includes(tab)), its = layout.panes[pane], alone = its?.tabs.length === 1;
+  return pane < 0 ? null : { pane, at: its.tabs.indexOf(tab), alone, wide: layout.wide, box: its.box, was: alone && layout.panes.length > 1 ? placeNow(layout.panes, its) : undefined };
 };
 // A window opened something the main window had: it moves over.
 export function takeOver(chat, tab) {
@@ -70,7 +71,7 @@ export function putBack(id) {
   const item = all[id];
   if (!item) return;
   edit((list) => { delete list[id]; });
-  const before = layoutOf(item.chat), panes = structuredClone(before.panes), empty = !panes.length;
+  const before = layoutOf(item.chat), panes = structuredClone(before.free ? before.panes : tiled(before.panes)), empty = !panes.length;
   // The project's main folder changed meanwhile: a full path still names the same file.
   const name = (tab) => !empty && before.root !== undefined && before.root !== item.root && /^file:./.test(tab) ? `file:${join(item.root, tab.slice(5))}` : tab;
   let wide = before.wide;
@@ -78,11 +79,12 @@ export function putBack(id) {
   for (const old of tabsOf(item)) {
     const tab = name(old), home = item.home?.[old] || {}, term = tab.startsWith("term:");
     if (panes.some((pane) => pane.tabs.includes(tab))) continue;
-    const made = { tabs: [], on: 0 }, placed = panes.some((other) => other.box);
-    if (home.box && (placed || !panes.length)) made.box = home.box;   // a pane on the canvas gets its place back
-    if (!panes.length) { panes.push(made); wide = !!home.wide; }
-    else if (placed) { if (home.alone && made.box) panes.push(made); }
-    else if (panes.length === 1 && (home.alone ? home.of > 1 : home.pane === undefined && term && !panes[0].tabs.some((other) => other.startsWith("term:")))) panes.splice(home.pane === 0 ? 0 : 1, 0, made);
+    const made = { tabs: [], on: 0 }, isTerm = (other) => other.startsWith("term:");
+    if (before.free && home.box) made.box = home.box;   // a floating pane gets its place back
+    if (!panes.length) { if (!before.free) [made.tile] = grid(1, 1); panes.push(made); wide = !!home.wide; }
+    else if (before.free) { if (home.alone && made.box) panes.push(made); }
+    else if (home.was) { comeBack(panes, made, home.was); panes.splice(home.pane, 0, made); }
+    else if (panes.length === 1 && home.pane === undefined && term && !panes[0].tabs.some(isTerm)) { made.tile = {}; put([panes[0].tile], made.tile, panes[0].tile, "below", LOW); panes.push(made); }
     const pane = panes.includes(made) ? made : panes[Math.min(home.pane ?? (term ? 1 : 0), panes.length - 1)], now = pane.tabs[pane.on];
     pane.tabs.splice(home.at ?? pane.tabs.length, 0, tab);
     pane.on = shown.includes(old) ? pane.tabs.indexOf(tab) : Math.max(0, pane.tabs.indexOf(now));

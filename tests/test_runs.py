@@ -101,8 +101,12 @@ class RunTests(unittest.TestCase):
         self.assertEqual(send(self.chat, {"layout": {"panes": [{"tabs": []}] * 51}}), 422)
         self.assertEqual(send(self.chat, {"layout": {"panes": [{"tabs": ["crew"], "box": {"x": -1, "y": 0, "w": 300, "h": 200}}]}}), 422)
         self.assertEqual(client.get("/api/views").json()["views"], {self.chat: {"layout": layout, "draft": "Half"}, "new": {"draft": "Other"}})
-        # Panes that stand on the canvas keep their places.
-        placed = {"wide": False, "panes": [{"tabs": [name], "on": 0, "box": {"x": 8 + 300 * i, "y": 8, "w": 290, "h": 200, "z": i + 1}} for i, name in enumerate(("crew", "flow", "web"))]}
+        self.assertEqual(send(self.chat, {"layout": {"panes": [{"tabs": ["crew"], "tile": {"x": 0, "y": 0, "w": 12001, "h": 12000}}]}}), 422)
+        # Panes keep their places, side by side or floating.
+        beside = {"wide": False, "panes": [{"tabs": [name], "on": 0, "tile": {"x": 6000 * i, "y": 0, "w": 6000, "h": 12000}} for i, name in enumerate(("crew", "flow"))]}
+        self.assertEqual(send(self.chat, {"layout": beside}), 200)
+        self.assertEqual(views.load()[self.chat]["layout"], beside)
+        placed = {"wide": False, "free": True, "panes": [{"tabs": [name], "on": 0, "box": {"x": 8 + 300 * i, "y": 8, "w": 290, "h": 200, "z": i + 1}} for i, name in enumerate(("crew", "flow", "web"))]}
         self.assertEqual(send(self.chat, {"layout": placed}), 200)
         self.assertEqual(views.load()[self.chat]["layout"], placed)
         agents.delete_chat(self.chat)

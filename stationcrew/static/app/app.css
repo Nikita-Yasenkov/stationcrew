@@ -351,13 +351,9 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .work { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .grip { flex: none; position: relative; background: var(--line); touch-action: none; }
 .grip::after { content: ""; position: absolute; z-index: 5; inset: 0 -4px; }   /* only sideways, or the page could scroll */
-.grip.h::after { inset: -4px 0; }
 .grip:hover, .grip:focus-visible { background: var(--run); outline: 0; }
 .grip.v { width: 5px; cursor: col-resize; }
-.grip.h { height: 5px; cursor: row-resize; }
 .pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.pane.two { flex: none; height: var(--lower); order: 2; }
-.grip.h { order: 1; }   /* in the page it is before both panes */
 .tabs { flex: none; position: relative; height: 38px; display: flex; align-items: center; background: var(--chrome); border-bottom: 1px solid var(--line); }
 .tabl { flex: 0 1 auto; height: 100%; display: flex; overflow-x: auto; scrollbar-width: none; }
 .tw { flex: none; height: 100%; display: flex; align-items: center; border-right: 1px solid var(--line); color: var(--mute); }
@@ -410,13 +406,20 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .did.bad { color: var(--bad); }
 .did.end { font-family: inherit; }
 
-/* The canvas: panes stand where the user puts them. Without places they fill the work side, one, two or more. */
+/* Panes are side by side with only a line between them. On a phone they are below each other, and they can float on a canvas instead. */
 .work[data-form] { position: relative; isolation: isolate; }
-.work[data-form=tiled] { display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); gap: 5px; background: var(--line); }
-.work[data-form=tiled] > .pane { background: var(--bg); }
-.work[data-form=tiled] > .pane:last-child { grid-column: span var(--rest); }   /* no empty place at the end */
+.work[data-form=tiled] > .pane { position: absolute; overflow: hidden; background: var(--bg); }
+.work[data-form=tiled] > .pane.next { border-left: 1px solid var(--line); }
+.work[data-form=tiled] > .pane.low { border-top: 1px solid var(--line); }
+.seam { position: absolute; z-index: 6; height: 9px; margin-top: -4px; cursor: row-resize; touch-action: none; }   /* wider than the line, to be easy to hold */
+.seam.x { width: 9px; height: auto; margin: 0 0 0 -4px; cursor: col-resize; }
+.seam::after { content: ""; position: absolute; inset: 3px 0; }
+.seam.x::after { inset: 0 3px; }
+.seam:is(:hover, :focus-visible)::after { background: var(--run); }
+.seam:focus-visible { outline: 0; }
+.work.busy .seam:not(:active) { pointer-events: none; }
 .work[data-form=column] { overflow: auto; }
-.work[data-form=column] > .pane { flex: 0 0 70%; }
+.work[data-form=column] > .pane { flex: 0 0 var(--part); }
 .work[data-form=free] { display: block; overflow: auto; overscroll-behavior: contain; cursor: grab; background: var(--chrome) radial-gradient(circle, var(--line) 1px, transparent 1.5px) local 0 0 / 24px 24px; }
 .work[data-form=free].held { cursor: grabbing; }
 .work[data-form=free] > .pane { position: absolute; border: 1px solid var(--edge); border-radius: 10px; background: var(--bg); box-shadow: 0 1px 4px var(--shade); cursor: default; }
@@ -430,7 +433,8 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
   .mover { display: inline-flex; width: 22px; height: 28px; margin-left: 4px; touch-action: none; }
   .mover, .tabs, .acts { cursor: grab; }
   .busy :is(.mover, .tabs, .acts) { cursor: grabbing; }
-  .tabl { cursor: default; }
+  .tabl, .solo :is(.tabs, .acts) { cursor: default; }
+  .solo .mover { display: none; }
 }
 .work[data-form=free] .size { display: block; position: absolute; z-index: 6; touch-action: none; }
 .size[data-side=n], .size[data-side=s] { left: 8px; right: 8px; height: 8px; cursor: ns-resize; }
@@ -443,7 +447,7 @@ kbd { font: 12px var(--mono); border: 1px solid var(--edge); border-radius: 4px;
 .size[data-side=w], .size[data-side=nw], .size[data-side=sw] { left: -5px; }
 .size[data-side=e], .size[data-side=ne], .size[data-side=se] { right: -5px; }
 .room { position: absolute; width: 1px; height: 1px; pointer-events: none; }
-.landing { position: absolute; z-index: 100000; border: 2px dashed var(--run); border-radius: 10px; background: color-mix(in srgb, var(--mark) 70%, transparent); pointer-events: none; }
+.landing { position: absolute; z-index: 100000; border: 2px solid var(--run); background: color-mix(in srgb, var(--mark) 70%, transparent); pointer-events: none; }
 .slot { position: absolute; z-index: 1; top: 4px; bottom: 4px; width: 3px; border-radius: 2px; background: var(--run); pointer-events: none; }
 
 /* the chat below full-width work */

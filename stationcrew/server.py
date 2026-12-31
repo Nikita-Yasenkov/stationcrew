@@ -198,7 +198,7 @@ class CommandItem(BaseModel):
 
 
 class BoxBody(BaseModel):
-    """Where a pane is on the canvas, in pixels. The highest z is in front."""
+    """Where a floating pane is on the canvas, in pixels. The highest z is in front."""
 
     x: int = Field(ge=0)
     y: int = Field(ge=0)
@@ -207,10 +207,20 @@ class BoxBody(BaseModel):
     z: int = Field(0, ge=0)
 
 
+class TileBody(BaseModel):
+    """Where a pane is beside the others, in parts of the work side. All of it is 12000 wide and 12000 high."""
+
+    x: int = Field(ge=0, lt=12000)
+    y: int = Field(ge=0, lt=12000)
+    w: int = Field(gt=0, le=12000)
+    h: int = Field(gt=0, le=12000)
+
+
 class PaneBody(BaseModel):
     tabs: list[Annotated[str, Field(min_length=1, max_length=2000)]]
     on: int = Field(0, ge=0)
-    box: BoxBody | None = None  # Without one, the panes fill the work side.
+    tile: TileBody | None = None
+    box: BoxBody | None = None  # Only when the panes float.
 
 
 PANES = 50  # Far more than anyone can use at once.
@@ -218,6 +228,7 @@ PANES = 50  # Far more than anyone can use at once.
 
 class LayoutBody(BaseModel):
     wide: bool = False
+    free: bool | None = None  # The panes float on a canvas. Otherwise they are side by side and fill the work side.
     panes: list[PaneBody] = Field([], max_length=PANES)
     root: str | None = None  # The folder that the paths in the tabs start from.
     others: dict[str, Annotated[list[PaneBody], Field(max_length=PANES)]] | None = None  # In a new chat: the panes of the projects it was in before, by folder.
