@@ -121,10 +121,10 @@ class PageBrowser(browser.Browser):
                 self.cdp, self.user_agent = cdp, _chrome.user_agent
             return self.cdp
 
-    async def new_page(self, space: browser.Space) -> browser.Page:
+    async def new_page(self, space: browser.Space, own: str = "") -> browser.Page:
         cdp = await self._connect()
         target = (await cdp.send("Target.createTarget", {"url": "about:blank", "newWindow": True, "browserContextId": self.context}))["targetId"]
-        return await self._add_page(space, target)
+        return await self._add_page(space, target, own=own)
 
     async def stop(self) -> None:
         cdp, self.cdp = self.cdp, None

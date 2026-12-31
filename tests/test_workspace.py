@@ -245,11 +245,12 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             chats.update_chat(number, count=len(rows), read=len(rows), last_kind=events[-1][0], last_text=events[-1][2])
 
-    def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "", files: list[str] | None = None, again: bool = False, flow: str = "", instead: dict[str, str] | None = None, make: str = "") -> dict[str, Any]:
+    def send(self, number: str | None, message: str, project: str | None = None, models: dict[str, Any] | None = None, group: str = "", files: list[str] | None = None, again: bool = False, flow: str = "", instead: dict[str, str] | None = None, make: str = "", focus: str = "") -> dict[str, Any]:
         if self.send_error:
             raise agents.AgentError(self.send_error)
         sent = (number, message)
         self.started_with = {"project": project, "models": models}
+        self.started_in = focus
         self.tagged.append([*(files or []), *(["again"] if again else [])])
         number = number or chats.create_chat(message, project)["id"]
         folders = agents.chat_folders(chats.get_chat(number)) if files else []
@@ -267,10 +268,10 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             "default": names[0] if names else "", "efforts": ["low", "high"] if names else [], "available": self.available and runtime != "cursor",
         }
 
-    def skills(self, runtime: str | None = None, project: str | None = None) -> list[dict[str, str]]:
-        """Those that every chat has, and the ones that are really in the project's folder."""
-        here = Path(project, ".claude", "skills") if project else None
-        names = ["review", "release", "test", *(sorted(path.name for path in here.iterdir()) if here and here.is_dir() else [])]
+    def skills(self, runtime: str | None = None, project: str | None = None, further: list[str] | None = None) -> list[dict[str, str]]:
+        """Those that every chat has, and the ones that are really in the project's folders."""
+        places = [Path(path, ".claude", "skills") for path in (project, *(further or [])) if path]
+        names = ["review", "release", "test", *(name for here in places if here.is_dir() for name in sorted(path.name for path in here.iterdir()))]
         return [{"name": name, "description": f"About {name}"} for name in names]
 
     def cli(self, runtime: str, args: list[str], *_: Any, **__: Any) -> str:
@@ -2091,6 +2092,95 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("[...document.querySelectorAll('[aria-label=\"Show files\"]')].find(e => e.offsetParent).click()")
         await self.until("[...document.querySelectorAll('[role=treeitem].bad')].some(e => e.offsetParent && e.title.startsWith('Missing'))")
 
+    async def test_the_folder_a_chat_works_in(self) -> None:
+        web, api = await self.shops()
+        (web / ".claude" / "skills" / "paint").mkdir(parents=True)
+        (api / ".claude" / "skills" / "deploy").mkdir(parents=True)
+        line = "[...document.querySelectorAll('.focus:not([hidden]) button')].map(e => e.innerText.trim() + (e.ariaPressed === 'true' ? '*' : ''))"
+        note, chip = "document.querySelector('.focus .row + p').innerText", "[...document.querySelectorAll('.where-to')].find(e => e.offsetParent)"
+        # A single folder leaves nothing to choose.
+        self.set_default(str(api))
+        await self.reload()
+        await self.js("location.hash = '#/new'")
+        await self.until("document.querySelector('.start h1')?.innerText.includes('in api?')")
+        self.assertEqual((await self.js(line), await self.js(f"!!{chip}")), ([], False))
+        self.set_default(str(web), "p1")
+        await self.until(f"{line}.join() === 'All folders*,web,api' && {chip}?.innerText.trim() === 'All folders'")
+        self.assertEqual(await self.js(note), "Agents start in web and can change files in all of these folders.")
+        # Its name is whole at any width, and no button runs into the next. A narrow box gives the folder a line of its own.
+        whole = f"[...document.querySelectorAll('.comp .chip')].every(e => e.scrollWidth <= e.clientWidth) && {chip}.querySelector('.el').scrollWidth <= {chip}.querySelector('.el').clientWidth"
+        for width, folder in ((390, True), (1440, False)):
+            await self.size(width)
+            await self.until(f"document.documentElement.scrollWidth <= innerWidth && {whole}")
+            self.assertEqual(await self.js(self.LINES_OF_BUTTONS), [["All folders"], ["Send"]] if folder else [["All folders", "Send"]])
+        # Both ways to choose show the same, and the keyboard stays on what was pressed.
+        await self.js("(e => { e.focus(); e.click(); })([...document.querySelectorAll('.focus button')].find(e => e.innerText.trim() === 'api'))")
+        await self.until(f"{line}.join() === 'All folders,web,api*' && {chip}.innerText.trim() === 'api'")
+        self.assertEqual(await self.js(note), "Agents start in api. They change files in the other folders only if you ask.")
+        self.assertEqual(await self.js("[document.activeElement.innerText.trim(), document.activeElement.isConnected]"), ["api", True])
+        await self.js(f"{chip}.click()")
+        await self.until("document.querySelector('[role=menu] [aria-checked=true]')?.innerText.trim() === 'api'")
+        await self.menu("web")
+        await self.until(f"{line}.join() === 'All folders,web*,api'")
+        await self.js(f"{chip}.click()")
+        await self.menu("api")
+        # The list at / has the skills of every folder.
+        await self.js("document.querySelector('textarea').focus()")
+        await self.type("/")
+        await self.until(f"{self.OPTIONS}.join().includes('/deploy') && {self.OPTIONS}.join().includes('/paint')")
+        await self.browser.press(self.tab, "Escape")
+        await self.js("document.querySelector('textarea').select()")
+        await self.type("Add a price")
+        await self.browser.press(self.tab, "Enter")
+        await self.wait_for(lambda: self.sent)
+        self.assertEqual((self.sent[-1], self.started_with["project"], self.started_in), ((None, "Add a price"), str(web), str(api)))
+        # The choice was for that chat only.
+        await self.until("location.hash.startsWith('#/chat/')")
+        await self.js("location.hash = '#/new'")
+        await self.until(f"{line}.join() === 'All folders*,web,api'")
+
+    # Of each line of buttons in the message box: the one for the folder and the one that sends, if they are there.
+    LINES_OF_BUTTONS = """(() => { const lines = new Map(); for (const e of document.querySelectorAll('.comp .tools button')) { if (!e.offsetParent) continue;
+        const box = e.getBoundingClientRect(), at = box.top + box.height / 2, line = [...lines.keys()].find(y => Math.abs(y - at) < 15) ?? at, name = e.matches('.where-to') ? e.innerText.trim() : e.matches('.go') ? 'Send' : '';
+        lines.set(line, [...(lines.get(line) || []), ...(name ? [name] : [])]); } return [...lines].sort((a, b) => a[0] - b[0]).map(e => e[1]); })()"""
+
+    async def test_changing_the_folder_of_a_chat(self) -> None:
+        web, api = await self.shops()
+        chip = "[...document.querySelectorAll('.where-to')].find(e => e.offsetParent)"
+        self.write("1", [("user", "you", "Go"), ("reply", "master", "See `README.md`.")])
+        self.working["1"] = {"who": "master", "since": datetime.now(timezone.utc).isoformat(), "note": "", "queued": False, "all": [{"who": "master"}]}
+        await self.reload()
+        await self.open("1")
+        # Not while the team works, and the menu says why.
+        await self.until(f"{chip}?.innerText.trim() === 'All folders'")
+        await self.until("document.querySelector('.comp [aria-label^=\"Stop\"]:not([hidden])')")
+        await self.js(f"{chip}.click()")
+        await self.until("document.querySelector('[role=menu]')?.innerText.includes('Stop the team or wait before changing this')")
+        self.assertTrue(await self.js("[...document.querySelectorAll('[role=menu] button')].every(e => e.disabled)"))
+        await self.js(f"{chip}.click()")
+        await self.until("!document.querySelector('[role=menu]')")
+        self.working.clear()
+        await self.until("document.querySelector('.comp [aria-label^=\"Stop\"][hidden]')")
+        await self.js(f"{chip}.click()")
+        await self.menu("api")
+        await self.until(f"{chip}.innerText.trim() === 'api' && document.querySelector('.log').innerText.includes('Now working in api')")
+        self.assertEqual(chats.get_chat("1")["focus"], str(api))
+        self.assertEqual(await self.js(f"{chip}.getAttribute('aria-label')"), "Folder to work in: api")
+        # Both folders have this file. The agents mean the one where they work, so nothing is asked.
+        await self.js("document.querySelector('.log a[data-path]').click()")
+        await self.until(f"{self.FILE}?.innerText.includes('About api')")
+        # Beside the file, the chat is as narrow as on a phone.
+        await self.until(f"JSON.stringify({self.LINES_OF_BUTTONS}) === '[[\"api\"],[\"Send\"]]'")
+        # Moving the chat away and back keeps its folder.
+        await self.js("[...document.querySelectorAll('.cr')].find(e => e.innerText.includes('CSV export')).querySelector('.cm').click()")
+        await self.menu("Move to another project")
+        await self.until("document.querySelector('[role=menu]')?.innerText.includes('Other folders')")
+        await self.menu("web")
+        await self.until(f"!{chip} && [...document.querySelectorAll('.toast')].some(e => e.innerText.includes('CSV export now works in web'))")
+        self.assertEqual(chats.get_chat("1")["focus"], "")
+        await self.js("[...document.querySelectorAll('.toast')].find(e => e.innerText.includes('now works in web')).querySelector('.tb').click()")
+        await self.until(f"{chip}?.innerText.trim() === 'api'")
+
     async def test_tabs_keep_their_files_when_the_main_folder_changes(self) -> None:
         web, api = await self.shops()
         views.save("1", layout={"wide": False, "root": str(web), "panes": [{"tabs": ["file:README.md", f"file:{api / 'README.md'}"], "on": 0}]})
@@ -2570,6 +2660,12 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.type(f"127.0.0.1:{site.server_address[1]}/")
         await self.browser.press(self.tab, "Enter")
         await self.until("document.querySelector('canvas')?.getAttribute('aria-label') === 'Page: Orders'", 30)
+        # So is one in a tab beside it.
+        await self.js("[...document.querySelectorAll('.own [aria-label=\"New browser tab\"]')].find(e => e.offsetParent).click()")
+        await self.type(f"127.0.0.1:{site.server_address[1]}/")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.TABS}.join() === 'one.txt,Crew,Browser,Orders*'", 30)
+        await self.js("[...document.querySelectorAll('.work:not(.manage) [role=tab]')][2].click()")
         # With the full width, only the message box is left of the chat.
         await self.js("document.querySelector('[aria-label=\"Full width, chat below\"]').click()")
         await self.until("document.documentElement.dataset.docked === 'true'")
@@ -2578,9 +2674,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.querySelector('.start h1').offsetParent")
         # Another project never shows this one's files, and they are back with it.
         tabs = await self.js(self.TABS)
-        self.assertEqual(tabs, ["one.txt", "Crew", "Browser*"])
+        self.assertEqual(tabs, ["one.txt", "Crew", "Browser*", "Orders"])
         self.set_default(str(other))
-        await self.until(f"{self.TABS}.join() === 'Crew,Browser*'")
+        await self.until(f"{self.TABS}.join() === 'Crew,Browser*,Orders'")
         await self.js(tool.format("Files"))
         await self.row("one.txt")
         await self.until(f"{self.TEXT}.includes('Another one')")
@@ -2603,6 +2699,10 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.js("kept === document.querySelector('.web')"))
         self.assertEqual({key for key, space in shared.spaces.items() if space.pages}, {(number, "You")})
         await self.until("document.querySelector('canvas').offsetParent && document.querySelector('canvas').getAttribute('aria-label') === 'Page: Orders'")
+        await self.js("[...document.querySelectorAll('.work:not(.manage) [role=tab]')][3].click()")
+        await self.until("[...document.querySelectorAll('canvas')].find(e => e.offsetParent)?.getAttribute('aria-label') === 'Page: Orders'")
+        tabs = await self.js(self.TABS)
+        self.assertEqual((len(shared.spaces[(number, "You")].pages), tabs), (2, ["one.txt", "Crew", "Browser", "Orders*"]))
         # The next new chat starts empty.
         await self.js("location.hash = '#/new'")
         await self.until("document.querySelector('.start h1').offsetParent && !document.querySelector('.work').offsetParent")
@@ -2633,7 +2733,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until(f"{self.TABS}.join() === 'Terminal*' && document.querySelector('.screen')?.offsetParent")
         self.assertEqual(len(server.app.state.terminals.listed()), 1)
 
-    async def test_tabs_and_taking_over(self) -> None:
+    def colored(self) -> str:
+        """A site with a red page, a green page and others. Its address."""
         class Site(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 self.send_response(200)
@@ -2648,7 +2749,83 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         threading.Thread(target=site.serve_forever, daemon=True).start()
         self.addCleanup(site.server_close)
         self.addCleanup(site.shutdown)
-        address, shared = f"127.0.0.1:{site.server_address[1]}", server.app.state.browser
+        return f"127.0.0.1:{site.server_address[1]}"
+
+    ADDRESS = "[...document.querySelectorAll('.addr input')].find(e => e.offsetParent)"
+
+    async def paint(self, red: bool) -> None:
+        """Wait until the browser tab on screen shows the red page, or the green one."""
+        await self.until(f"(c => !!c?.width && (p => {'p[0] > 240 && p[1] < 235' if red else 'p[1] > 240 && p[0] < 235'})(c.getContext('2d').getImageData(900, 600, 1, 1).data))([...document.querySelectorAll('canvas')].find(e => e.offsetParent))", 20)
+
+    async def test_the_plus_opens_a_browser_tab(self) -> None:
+        address, shared = self.colored(), server.app.state.browser
+        plus = "[...document.querySelectorAll('.own [aria-label=\"New browser tab\"]')].find(e => e.offsetParent).click()"
+        shut = "[...document.querySelectorAll('.tw')].find(e => e.offsetParent && e.innerText.trim() === {!r}).querySelector('.tx').click()"
+        pages = lambda: sorted(page.title for space in shared.spaces.values() for page in space.pages)  # noqa: E731
+        go = "[...document.querySelectorAll('.work:not(.manage) [role=tab]')].find(e => e.innerText.trim() === {!r}).click()"
+        await self.size(1440)
+        await self.open("1")
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        await self.until(f"{self.TABS}.join() === 'Browser*'")
+        # As in a terminal: a tab of its own beside it, ready to type in.
+        await self.js(plus)
+        await self.until(f"{self.TABS}.join() === 'Browser,New tab*' && document.activeElement === {self.ADDRESS}")
+        await self.type(f"{address}/one")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.TABS}.join() === 'Browser,one*'", 20)
+        await self.paint(red=True)
+        await self.js(plus)
+        await self.until(f"{self.TABS}.join() === 'Browser,one,New tab*' && {self.ADDRESS}.value === '' && document.activeElement === {self.ADDRESS}")
+        await self.type(f"{address}/two")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{self.TABS}.join() === 'Browser,one,two*'", 20)
+        await self.paint(red=False)
+        self.assertFalse(await self.js("[...document.querySelectorAll('.webtabs, [aria-label=\"Close tab\"]')].some(e => e.offsetParent)"))
+        # Each has its own page, and the first one is still empty.
+        await self.js(go.format("one"))
+        await self.paint(red=True)
+        await self.js(go.format("Browser"))
+        await self.until("document.querySelector('.web')?.innerText.includes('Enter a web address, or ask an agent')")
+        # Closing one closes its page. Undo opens it again.
+        await self.js(shut.format("two"))
+        await self.until(f"{self.TABS}.join() === 'Browser*,one' && document.querySelector('.toast')?.innerText.includes('Closed two')")
+        await self.wait_for(lambda: pages() == ["one"])
+        await self.js("document.querySelector('.toast button').click()")
+        await self.until(f"{self.TABS}.join() === 'Browser,one,two*'")
+        await self.paint(red=False)
+        # They keep their names when the page is loaded again, and come back with the Browser button.
+        await self.reload()
+        await self.until(f"{self.TABS}.join() === 'Browser,one,two*'")
+        await self.paint(red=False)
+        self.assertEqual(pages(), ["one", "two"])
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        await self.until("!document.querySelector('.work').offsetParent")
+        await asyncio.sleep(0.6)  # the arrangement is saved
+        await self.reload()
+        await self.until("document.querySelector('.log')?.childElementCount")
+        await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
+        await self.until(f"{self.TABS}.join() === 'Browser*,one,two'")
+        # A page that was closed because nobody used it opens again with its tab.
+        loop = next(iter(shared.viewers)).wake._loop
+        asyncio.run_coroutine_threadsafe(shared.close_page(next(page for space in shared.spaces.values() for page in space.pages if page.title == "one")), loop).result(5)
+        self.assertEqual(pages(), ["two"])
+        await self.js(go.format("one"))
+        await self.paint(red=True)
+        self.assertEqual(await self.js(self.TABS), ["Browser", "one*", "two"])
+        # A mistake leaves the new tab empty. It closes without a question or a message.
+        await self.js(plus)
+        await self.until(f"{self.TABS}.join() === 'Browser,one,two,New tab*' && document.activeElement === {self.ADDRESS}")
+        await self.type("file:///C:/secret.txt")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"document.querySelector('.toast')?.innerText.includes('Only web addresses') && document.activeElement === {self.ADDRESS} && {self.ADDRESS}.value.startsWith('file:')")
+        await self.js(shut.format("New tab"))
+        await self.until(f"{self.TABS}.join() === 'Browser,one,two*'")
+        self.assertFalse(await self.js("!!document.querySelector('.toast')?.innerText.includes('Closed')"))
+        await self.size(390)
+        await self.until("document.documentElement.scrollWidth <= innerWidth")
+
+    async def test_tabs_and_taking_over(self) -> None:
+        address, shared = self.colored(), server.app.state.browser
         self.working["1"] = {"who": "tester", "since": datetime.now(timezone.utc).isoformat(), "note": "", "queued": False, "all": [{"who": "tester"}]}
         await self.size(1440)
         await self.open("1")
@@ -2710,20 +2887,17 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js("document.querySelector('.tooling [aria-label=Browser]').click()")
         await self.until(f"document.querySelector('canvas')?.offsetParent && {foot}.includes('Tester is using this page') && document.activeElement.role === 'tab'")
         # A tab of the user's own beside it. The agent goes on in its tab.
-        await self.js("document.querySelector('[aria-label=\"New tab\"]').click()")
-        await self.until("document.activeElement === document.querySelector('.addr input') && document.activeElement.value === ''")
-        self.assertEqual(await self.js(tabs), "1 one!|New tab*")
-        await self.browser.press(self.tab, "Escape")
-        await self.until(f"!document.querySelector('.webtabs').offsetParent && {foot}.includes('Tester is using')")
-        await self.js("document.querySelector('[aria-label=\"New tab\"]').click()")
+        await self.js("document.querySelector('[aria-label=\"New browser tab\"]').click()")
+        await self.until(f"{self.TABS}.join() === 'Browser,New tab*' && document.activeElement === {self.ADDRESS} && document.activeElement.value === ''")
         await self.type(f"{address}/two")
         await self.browser.press(self.tab, "Enter")
-        await self.until(f"{tabs} === '1 one!|2 two*' && {foot}.includes('You are using this page')", 20)
+        second = "[...document.querySelectorAll('.note.foot')].find(e => e.offsetParent)?.innerText"
+        await self.until(f"{self.TABS}.join() === 'Browser,two*' && {second}?.includes('You are using this page') && {second}.includes('Hand to Tester')", 20)
         self.assertIn("Tab: 1", await agent("snapshot"))
-        self.assertEqual(await self.js(tabs), "1 one!|2 two*")
+        await self.paint(red=False)
         # Looking at another tab than the one the agent waits for: the card brings that one back.
-        await self.js("document.querySelector('.webtabs .fc').click()")
-        await self.until(f"{tabs} === '1 one!*|2 two'")
+        await self.js("[...document.querySelectorAll('.work:not(.manage) [role=tab]')][0].click()")
+        await self.until(f"{self.TABS}.join() === 'Browser*,two' && {foot}.includes('Tester is using') && !document.querySelector('.webtabs').offsetParent")
         waits = asyncio.create_task(agent("switch", tab=2))
         await self.until(card)
         await self.js(f"[...{card}.querySelectorAll('button')].find(e => e.innerText === 'Show the page').click()")
@@ -2736,9 +2910,11 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.js("document.querySelector('.webtabs .fc').getAttribute('aria-label')"), "Tab 1: one!. Tester works in this tab")
         # Each tab shows its own picture.
         await self.js("document.querySelector('.webtabs .fc').click()")
-        await self.until(f"{tabs} === '1 one!*|2 two' && (p => p[0] > 240 && p[1] < 235)(document.querySelector('canvas').getContext('2d').getImageData(900, 600, 1, 1).data)")
+        await self.until("!document.querySelector('.webtabs').offsetParent")
+        await self.paint(red=True)
         await agent("switch", tab=2)   # the pane follows the agent again
-        await self.until(f"{tabs} === '1 one!|2 two*' && (p => p[1] > 240 && p[0] < 235)(document.querySelector('canvas').getContext('2d').getImageData(900, 600, 1, 1).data)")
+        await self.until(f"{tabs} === '1 one!|2 two*'")
+        await self.paint(red=False)
         await self.js("document.querySelector('[aria-label=\"Close tab\"]').click()")
         await self.until(f"!document.querySelector('.webtabs').offsetParent && document.querySelector('canvas').getAttribute('aria-label') === 'Page: one!'")
         # When the agent is done, the page is the user's without any taking over.

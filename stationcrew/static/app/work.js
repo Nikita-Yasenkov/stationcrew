@@ -8,7 +8,7 @@ import { crewView } from "./crew.js";
 import { flowView } from "./flow.js";
 import { runView } from "./run-view.js";
 import { filesView, fileView } from "./files.js";
-import { webView } from "./web.js";
+import { webView, newPage, pageName, pagesOf, movePages, closePage, keepPage } from "./web.js";
 import { terminalView, terminalName, terminalRoot, terminalsOf, loadTerminals, newTerminal, closeTerminal, keepTerminal } from "./terminal.js";
 import { toast } from "./toast.js";
 import { ask, choose } from "./dialog.js";
@@ -18,14 +18,14 @@ import { say } from "./say.js";
 import { isFree, front, visible, pointOn, usual, landAt, freeSpot, makeRoom, moveTo, resizeBy, reveal, outside, follow, GAP } from "./canvas.js";
 
 const kindOf = (tab) => tab.split(":")[0], restOf = (tab) => tab.slice(kindOf(tab).length + 1);
-// A tab is its kind and what it shows: "crew", "flow", "web", "run:tester", "file:src/export.ts", "file:/work/api/main.go" for a file outside the main folder, or "file:" for the folder tree.
+// A tab is its kind and what it shows: "crew", "flow", "web", "web:m1k2" for a browser tab the user opened, "run:tester", "file:src/export.ts", "file:/work/api/main.go" for a file outside the main folder, or "file:" for the folder tree.
 function infoOf(tab) {
   const rest = restOf(tab), chat = t("app.thisChat");
   if (kindOf(tab) === "run") return { icon: "scroll-text", label: agentName(rest), scope: chat };
   if (kindOf(tab) === "file") return { icon: rest ? "file-code" : "files", label: rest ? leaf(rest) : t("top.files"), scope: t("app.project") };
   if (kindOf(tab) === "term") return { icon: "terminal", label: terminalName(rest), scope: t("app.project") };
   if (kindOf(tab) === "flow") return { icon: "split", label: t("top.flow"), scope: chat };
-  return kindOf(tab) === "web" ? { icon: "globe", label: t("top.browser"), scope: chat } : { icon: "activity", label: t("top.crew"), scope: chat };
+  return kindOf(tab) === "web" ? { icon: "globe", label: rest ? pageName(rest) : t("top.browser"), scope: chat } : { icon: "activity", label: t("top.crew"), scope: chat };
 }
 const FIRST = { crew: "crew", flow: "flow", web: "web", file: "file:" };   // what a tool button opens
 const KINDS = ["file", "web", "term", "crew", "flow"];
@@ -317,6 +317,9 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     if (windowId && kindOf(tab) === "term" && !movesOut()) {
       try { const { name } = await closeTerminal(restOf(tab)); tell("terminal", { chat, tab, name }); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); return; }
     }
+    if (windowId && isPage(tab) && !movesOut()) {
+      try { const { name, was } = await closePage(chat, restOf(tab)); if (was) tell("page", { chat, tab, name, was }); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); return; }
+    }
     const next = edit(), pane = next.panes[i], j = pane.tabs.indexOf(tab);
     if (j < 0) return;
     takeOut(pane, j);
@@ -327,6 +330,12 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
       try {
         const { name, undo } = await closeTerminal(restOf(tab));
         toast(t("toast.term", { name: where ? `${name} ${where}` : name }), async () => { try { await undo(); if (id === chat) showTerminal(tab); } catch (error) { toast(error.message); } });
+      } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
+    }
+    if (isPage(tab) && !(windowId && last)) {
+      try {
+        const { name, was } = await closePage(chat, restOf(tab));
+        if (was) toast(t("toast.term", { name }), () => bringBack(chat, tab, was));
       } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
     }
   }
@@ -342,6 +351,15 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     }
     try { const made = await newTerminal(root, "", group()); if (id === chat) showTerminal(`term:${made}`); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); }
   }
+  // A browser tab of the user's own, beside the one they are in.
+  const isPage = (tab) => kindOf(tab) === "web" && !!restOf(tab);
+  function addPage(beside = "") {
+    const tab = `web:${newPage()}`, at = placeOf(beside);
+    if (at) { const next = edit(), pane = next.panes[at[0]]; pane.on = pane.tabs.push(tab) - 1; change(next, { pane: at[0] }); } else open(tab);
+    viewOf(tab).focus();
+  }
+  // Without the chat on screen it waits there, like the others the user opened.
+  function bringBack(chat, tab, was) { keepPage(restOf(tab), was); if (id === chat) open(tab); }
   // A new terminal in a folder of the project.
   async function terminalAt(root, path) {
     const chat = id;
@@ -362,6 +380,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   // The same in another window. There nobody is in the tree here.
   hear("moved", ({ from, to }) => moved(from, to));
   hear("terminal", ({ chat, tab, name }) => { if (!windowId) toast(t("toast.term", { name }), async () => { try { await keepTerminal(restOf(tab)); if (id === chat) showTerminal(tab); } catch (error) { toast(error.message); } }); });
+  hear("page", ({ chat, tab, name, was }) => { if (!windowId) toast(t("toast.term", { name }), () => bringBack(chat, tab, was)); });
   hear("gone", ({ full }) => { if (keepOnly((tab) => under(tab, full) === null)) onChange(); });
 
   /* a window of its own */
@@ -422,7 +441,11 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   }
   function bring(kind) {
     if (kind === "term") { bringTerminals(); return; }
-    const key = `${id} ${kind}`, old = away.get(key), here = layout.panes.flatMap((pane) => pane.tabs).filter((tab) => kindOf(tab) === kind);
+    const key = `${id} ${kind}`, here = layout.panes.flatMap((pane) => pane.tabs).filter((tab) => kindOf(tab) === kind);
+    // The browser tabs the user opened come back too, until they close them.
+    const pages = kind === "web" ? pagesOf(id).map((page) => `web:${page}`).filter((tab) => !placeOf(tab) && !holder(id, tab) && !(windowId && homeOf(savedLayout(id), tab))) : [];
+    const old = away.get(key) || (pages.length && { root: project, tabs: holder(id, FIRST[kind]) ? [] : [FIRST[kind]], on: FIRST[kind] });
+    if (old) old.tabs.push(...pages.filter((tab) => !old.tabs.includes(tab)));
     if (here.length || !old) { open(here.at(-1) || FIRST[kind]); return; }
     away.delete(key);
     if (movable(old.root)) Object.assign(old, { tabs: old.tabs.map((tab) => moveTab(tab, old.root)), on: old.on && moveTab(old.on, old.root) });
@@ -515,7 +538,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
   /* drawing */
   function viewOf(tab) {
     const kind = kindOf(tab), rest = restOf(tab);
-    if (!views.has(tab)) views.set(tab, kind === "run" ? runView(rest) : kind === "web" ? webView() : kind === "term" ? terminalView(rest, { onNew: addTerminal, onGone: loadTerminals }) : kind === "file" ? (rest ? fileView(rest, { ...explore, onOpen: onFile }) : filesView({ ...explore, onOpen: onFile })) : kind === "flow" ? flowView({ onOpen: (who, back) => { open(`run:${who}`); viewOf(`run:${who}`).show(back || 1); } }) : crewView({ onOpen: (who) => open(`run:${who}`), onStop, onAct, onGive, onQuestion }));
+    if (!views.has(tab)) views.set(tab, kind === "run" ? runView(rest) : kind === "web" ? webView(rest, { onNew: () => addPage(tab), onName: () => { for (const pane of shown) pane.name(tab); } }) : kind === "term" ? terminalView(rest, { onNew: addTerminal, onGone: loadTerminals }) : kind === "file" ? (rest ? fileView(rest, { ...explore, onOpen: onFile }) : filesView({ ...explore, onOpen: onFile })) : kind === "flow" ? flowView({ onOpen: (who, back) => { open(`run:${who}`); viewOf(`run:${who}`).show(back || 1); } }) : crewView({ onOpen: (who) => open(`run:${who}`), onStop, onAct, onGive, onQuestion }));
     return views.get(tab);
   }
   function drop(tab) { views.get(tab)?.end?.(); views.delete(tab); }
@@ -544,7 +567,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
       ...SIDES.map((sides) => el("div", { class: "size", "data-side": sides, "aria-hidden": "true", onpointerdown: (e) => { if (!e.button) { e.preventDefault(); sizePane(self, e, sides); } } })));
     const select = (tab) => { const i = self.index, next = edit(); next.panes[i].on = next.panes[i].tabs.indexOf(tab); change(next, { pane: i }); };
     function makeTab(tab) {
-      const info = infoOf(tab), marks = el("span", { class: "marks" }), where = el("span", { class: "where" }), button = el("button", { type: "button", class: "tab", role: "tab", id: `tab-${++tabCount}`, title: `${info.label} · ${info.scope}`, onclick: () => select(tab) }, icon(info.icon), info.label, where, marks);
+      const info = infoOf(tab), marks = el("span", { class: "marks" }), where = el("span", { class: "where" }), words = el("span", { class: isPage(tab) ? "words" : null }, info.label), button = el("button", { type: "button", class: "tab", role: "tab", id: `tab-${++tabCount}`, title: `${info.label} · ${info.scope}`, onclick: () => select(tab) }, icon(info.icon), words, where, marks);
       // Delete does the same from the keyboard, so Tab goes straight to the content.
       const shut = iconButton("x", `${t("pane.close")} ${info.label}`, () => close(self.index, tab), { class: "ib tx", tabindex: -1 });
       const whole = Object.assign(el("span", { class: "tw", role: "presentation", oncontextmenu: (e) => {
@@ -556,6 +579,11 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
         setText(where, name);
         setAttr(button, "title", `${info.label} · ${name ? terminalRoot(restOf(tab)) : info.scope}`);
         for (const key of ["aria-label", "title"]) setAttr(shut, key, `${t("pane.close")} ${info.label}${name && ` ${name}`}`);
+      }, namePage() {
+        const { label, scope } = infoOf(tab);
+        if (words.textContent !== label) { words.textContent = label; if (button.getAttribute("aria-selected") === "true") whole.scrollIntoView({ block: "nearest", inline: "nearest" }); }
+        setAttr(button, "title", `${label} · ${scope}`);
+        for (const name of ["aria-label", "title"]) setAttr(shut, name, `${t("pane.close")} ${label}`);
       }, nameFile() {
         const { folder, inner, full } = placeIn(folders, restOf(tab)), apartBy = labels.get(restOf(tab)) || "";
         setText(where, apartBy);
@@ -581,6 +609,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
         return { at, left: Math.max(0, Math.min((after < 0 ? all.at(-1).right : all[at].left) - start - 1, list.getBoundingClientRect().right - start - 2)) };
       },
       mark(left) { slot.hidden = left === null; if (left !== null) slot.style.left = `${left}px`; },
+      name(tab) { tabs.get(tab)?.namePage(); },
       focus: () => list.querySelector("[aria-selected=true]")?.focus(),
       // Coming from another area goes straight into a terminal.
       enter() { const pane = layout.panes[self.index], view = viewOf(pane.tabs[pane.on]); if (kindOf(pane.tabs[pane.on]) === "term") view.focus(); else this.focus(); },
@@ -592,7 +621,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
         arrange(list, state.tabs.map((tab, j) => {
           if (!tabs.has(tab)) tabs.set(tab, makeTab(tab));
           const part = tabs.get(tab), on = j === state.on;
-          if (isFile(tab)) part.nameFile(); else if (kindOf(tab) === "term") part.nameTerminal();
+          if (isFile(tab)) part.nameFile(); else if (kindOf(tab) === "term") part.nameTerminal(); else if (isPage(tab)) part.namePage();
           part.classList.toggle("on", on);
           if (part.button.getAttribute("aria-selected") !== String(on)) { setAttr(part.button, "aria-selected", on); if (on) requestAnimationFrame(() => part.scrollIntoView({ block: "nearest", inline: "nearest" })); }
           setAttr(part.button, "tabindex", on ? 0 : -1);
@@ -648,6 +677,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     // The new chat was sent and has an id now. It keeps what was open, and the next new chat starts empty.
     adopt(next, root) {
       const from = layoutOf(NEW), mine = (from.root ?? root) === root, others = { ...from.others };
+      if (mine) movePages(NEW, next);
       const panes = mine ? from.panes : others[root] || [];
       if (!mine) delete others[root];
       setLayout(next, { wide: mine && from.wide, panes, root });
@@ -666,7 +696,9 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     nameOf: (tab) => infoOf(tab).label,
     // The user asked for a page an agent waits at, and the browser may be in another window.
     where: (tab) => holder(id, tab),
-    addTerminal,
+    addTerminal, addPage,
+    // The tab that shows what the agents do.
+    showBrowser() { open("web"); },
     wide: () => layout.wide,
     showing: (kind) => layout.panes.some((pane) => kindOf(pane.tabs[pane.on]) === kind),
     areas: () => shown.filter((pane) => pane.node.offsetParent),

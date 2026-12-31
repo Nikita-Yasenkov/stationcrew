@@ -25,7 +25,7 @@ export const dropWindow = (id) => { edit((list) => { delete list[id]; }); change
 export const tabsOf = (item) => item.layout.panes.flatMap((pane) => pane.tabs);
 
 // One window at a time types in a terminal, drives the browser, or edits a file. The rest can be looked at in several.
-const single = (tab) => /^(?:web$|term:|file:.)/.test(tab);
+const single = (tab) => /^(?:web$|web:|term:|file:.)/.test(tab);
 export const holder = (chat, tab) => single(tab) ? windows().find((item) => item.id !== windowId && item.chat === chat && tabsOf(item).includes(tab))?.id || "" : "";
 
 /* ---------- opening ---------- */

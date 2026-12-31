@@ -237,6 +237,27 @@ class SkillTests(unittest.TestCase):
             self.assertNotIn("mine", names(str(self.docs)))
             self.assertNotIn("mine", names(None))
 
+    def test_agents_know_the_skills_in_every_folder_of_a_project(self) -> None:
+        for path in ("work/shop/.claude/skills/deploy", "work/docs/.claude/skills/deploy", "work/docs/.claude/skills/publish", "work/docs/.cursor/skills/draw"):
+            self.make(path)
+        found = {item["name"]: item for item in agents.list_skills("claude", str(self.shop), [str(self.docs)])}
+        self.assertNotIn("draw", found)  # only for another provider
+        # Of two with the same name, the one where the agent starts counts.
+        self.assertEqual((found["deploy"]["path"], found["deploy"].get("folder")), (str(self.shop / ".claude/skills/deploy"), None))
+        self.assertEqual(found["publish"]["folder"], str(self.docs))
+        cfg = {"projects": [{"id": "p", "name": "Both", "folders": [{"path": str(self.shop), "note": ""}, {"path": str(self.docs), "note": ""}]}]}
+        agents.save_config({**agents.load_config(), **cfg})
+        agent = {"name": "dev-c1", "alias": "dev", "role": "developer", "runtime": "claude", "cwd": self.shop, "chat": "1", "project": str(self.shop)}
+        chat = {"id": "1", "project": str(self.shop), "group": "p"}
+        with mock.patch.object(agents.chats, "get_chat", return_value=chat), mock.patch.object(agents, "variables_text", return_value=""), mock.patch.object(agents, "active_loops", return_value=[]):
+            prompt = agents.role_prompt(agent, "x")
+            self.assertRegex(prompt, r"Available skills: [^.]*deploy")
+            self.assertIn(f"Skills in other folders of this project: publish: {self.docs / '.claude' / 'skills' / 'publish' / 'SKILL.md'}.", prompt)
+            chat["focus"] = str(self.docs)
+            prompt = agents.role_prompt({**agent, "cwd": self.docs}, "x")
+            self.assertRegex(prompt, r"Available skills: [^.]*publish")
+            self.assertNotIn("Skills in other folders", prompt)
+
     def test_an_agent_starts_after_its_skill_was_moved(self) -> None:
         cwd = self.home / "app/workspace/dev"
         link, real = self.link("app/workspace/dev/.claude/skills/mine", self.home / ".claude/skills/mine"), self.make("work/docs/.claude/skills/mine")

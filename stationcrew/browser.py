@@ -306,8 +306,9 @@ class Page:
 
     docs = itertools.count(1)
 
-    def __init__(self, space: Space, target: str, session: str, opener: Page | None = None) -> None:
+    def __init__(self, space: Space, target: str, session: str, opener: Page | None = None, own: str = "") -> None:
         self.space, self.target, self.session = space, target, session
+        self.own = own  # The tab of the workspace it belongs to, if the user opened one for it.
         self.opener = opener  # The tab that opened this one, such as for a sign-in.
         self.number = next(space.numbers)  # What the agent and the user call it.
         self.url, self.title, self.loading = "about:blank", "", False
@@ -367,10 +368,10 @@ class Space:
 
 
 class Viewer:
-    """One open Browser panel."""
+    """One open Browser panel. own: the tab the user opened for pages of their own. The one without follows the agents."""
 
-    def __init__(self, chat: str) -> None:
-        self.chat, self.picked = chat, ""
+    def __init__(self, chat: str, own: str = "") -> None:
+        self.chat, self.own, self.picked = chat, own, ""
         self.page: Page | None = None  # The tab the user picked. None follows the agent.
         self.wake = asyncio.Event()
 
@@ -570,7 +571,9 @@ class Browser:
     async def close_idle(self) -> None:
         for space in list(self.spaces.values()):
             for page in list(space.pages):
-                if time.monotonic() - page.used > IDLE_SECONDS and not page.held and not self._watched(page) and not space.lock.locked():
+                if self._watched(page):
+                    page.used = time.monotonic()  # Reading it is using it.
+                elif time.monotonic() - page.used > IDLE_SECONDS and not page.held and not space.lock.locked():
                     await self.close_page(page, f"was closed, because nobody used it for {IDLE_SECONDS // 60} minutes")
 
     def _later(self, work: Any) -> None:
@@ -601,10 +604,10 @@ class Browser:
                     viewer.picked = who
         return found
 
-    async def new_page(self, space: Space) -> Page:
+    async def new_page(self, space: Space, own: str = "") -> Page:
         cdp = await self._connect()
         target = (await cdp.send("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
-        return await self._add_page(space, target)
+        return await self._add_page(space, target, own=own)
 
     async def close_page(self, page: Page, why: str = "") -> None:
         self._gone(page, why)
@@ -684,11 +687,11 @@ class Browser:
         except BrowserError:
             pass
 
-    async def _add_page(self, space: Space, target: str, opener: Page | None = None) -> Page:
+    async def _add_page(self, space: Space, target: str, opener: Page | None = None, own: str = "") -> Page:
         cdp = self.cdp
         assert cdp
         session = (await cdp.send("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
-        page = Page(space, target, session, opener)
+        page = Page(space, target, session, opener, opener.own if opener else own)
         if opener and opener.held:
             page.free.clear()
         space.pages.append(page)
@@ -1009,6 +1012,8 @@ class Browser:
     def shown(self, viewer: Viewer) -> Space | None:
         """The agent the user picked, or else the one that used the browser last."""
         mine = [space for space in self.spaces.values() if space.chat == viewer.chat and space.pages]
+        if viewer.own and (found := next((space for space in mine if any(page.own == viewer.own for page in space.pages)), None)):
+            return found
         return next((space for space in mine if space.who == viewer.picked), None) or max(mine, key=lambda space: (any(page.wanted for page in space.pages), space.used), default=None)
 
     def seen(self, viewer: Viewer) -> Page | None:
@@ -1016,7 +1021,18 @@ class Browser:
         space = self.shown(viewer)
         if not space:
             return None
-        return viewer.page if viewer.page and viewer.page.space is space else space.current
+        if viewer.page and viewer.page.space is space:
+            return viewer.page
+        if viewer.own or space.who == USER:  # Nobody to follow. Each panel has its own pages.
+            pages = [page for page in space.pages if page.own == viewer.own]
+            return space.current if space.current in pages else max(pages, key=lambda page: page.used, default=None)
+        return space.current
+
+    def arrive(self, viewer: Viewer) -> None:
+        """The user came to this panel. An agent that starts later goes on in the page they looked at last."""
+        page = self.seen(viewer)
+        if page and page.space.who == USER:
+            page.space.current, page.used = page, time.monotonic()
 
     def _watched(self, page: Page) -> bool:
         return any(self.seen(viewer) is page for viewer in self.viewers)
@@ -1032,13 +1048,16 @@ class Browser:
 
     def state(self, viewer: Viewer) -> dict[str, Any]:
         space, page = self.shown(viewer), self.seen(viewer)
+        at = space.current if space and space.who != USER else None
+        pages = [item for item in space.pages if item.own == viewer.own or (not viewer.own and item in (page, at))] if space else []
         return {
             "tabs": [{"who": item.who, "doing": item.doing, "busy": item.lock.locked()} for item in self.spaces.values() if item.chat == viewer.chat and item.pages],
             "who": space.who if space else "",
             "pages": [
                 {"id": item.target, "n": item.number, "title": item.title, "url": "" if item.url == "about:blank" else item.url, "held": item.held, "current": item is space.current}
-                for item in (space.pages if space else [])
+                for item in pages
             ],
+            "at": {"id": at.target, "n": at.number, "held": at.held} if at else None,  # Where the agent is, also when that tab is in another panel.
             "page": page.target if page else "",
             "url": page.url if page and page.url != "about:blank" else "",
             "title": page.title if page else "",
@@ -1076,18 +1095,19 @@ class Browser:
     def look_at(self, viewer: Viewer, page: Page) -> None:
         """Put this tab on screen. The agent stays in its own one."""
         space = page.space
+        page.used = time.monotonic()
         if space.who == USER:
             space.current = page
         if space.who != USER or viewer.picked:  # Else it goes on following whoever works.
             viewer.picked = space.who
-        viewer.page = None if page is space.current and not page.held else page
+        viewer.page = None if page is space.current and not page.held and not viewer.own else page
         self.changed(viewer.chat)
 
     async def open_for_user(self, viewer: Viewer, address: str, page: Page | None, take: bool) -> None:
         web_address(address)  # A mistake doesn't leave an empty tab behind.
         if not page:
             space = self.shown(viewer) or await self.space(viewer.chat, USER)
-            page = await self.new_page(space)
+            page = await self.new_page(space, viewer.own)
             space.current = space.current or page
             if take:
                 self.take(page)
@@ -1096,6 +1116,15 @@ class Browser:
             self.look_at(viewer, page)
         page.used = page.user_input = time.monotonic()
         await self.navigate(page, address)
+
+    async def close_for_user(self, page: Page) -> None:
+        self._interrupt(page, f"The user closed tab {page.number} while you used it.")
+        await self.close_page(page, "was closed by the user")
+
+    async def close_own(self, chat: str, own: str) -> None:
+        """The user closed a tab of their own, with every page in it."""
+        for page in [page for space in self.spaces.values() if space.chat == chat for page in space.pages if page.own == own]:
+            await self.close_for_user(page)
 
     async def user_action(self, viewer: Viewer, data: dict[str, Any]) -> None:
         """Something the user did in the panel. "page" is the tab they saw when they did it."""
@@ -1115,7 +1144,7 @@ class Browser:
             self.changed(viewer.chat)
             return
         if do == "open":
-            return await self.open_for_user(viewer, str(data.get("url") or ""), None if data.get("fresh") else page, bool(data.get("take")))
+            return await self.open_for_user(viewer, str(data.get("url") or ""), page, bool(data.get("take")))
         if not page:
             return
         page.used = time.monotonic()
@@ -1126,8 +1155,7 @@ class Browser:
             self.hand(page)
             self.look_at(viewer, page)
         elif do == "close":
-            self._interrupt(page, f"The user closed tab {page.number} while you used it.")
-            await self.close_page(page, "was closed by the user")
+            await self.close_for_user(page)
         elif do == "dialog":
             await self.answer_dialog(page, bool(data.get("accept")), str(data.get("text") or ""))
         elif do in {"back", "forward"}:
@@ -1340,7 +1368,8 @@ async def find_drag(browser: Browser, page: Page, args: dict[str, Any]) -> tuple
 
 def tab_for(space: Space, name: str, args: dict[str, Any]) -> Page | None:
     """The tab a tool acts on. None if it doesn't touch any."""
-    if name == "tabs" or (name == "open" and (args.get("new_tab") or not space.current)):
+    # An address never replaces what the user has in a tab of their own.
+    if name == "tabs" or (name == "open" and (args.get("new_tab") or not space.current or space.current.own)):
         return None
     if name in {"switch", "close"} and "tab" in args:
         found = next((page for page in space.pages if page.number == args["tab"]), None)

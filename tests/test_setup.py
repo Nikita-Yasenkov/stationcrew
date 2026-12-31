@@ -43,7 +43,7 @@ class SetupTests(unittest.TestCase):
             (agents, "LOOP_PATH", state / "loop.json"),
             (team, "TIMELINE_PATH", state / "timeline.jsonl"),
             (agents, "which_runtime", self.which),
-            (agents, "list_skills", lambda runtime=None, project=None: []),
+            (agents, "list_skills", lambda runtime=None, project=None, further=None: []),
             (agents, "start_all", lambda: self.started.append("agents")),
             (security, "token", lambda: "token"),
             (upgrade, "copy_old_data", lambda: False),
