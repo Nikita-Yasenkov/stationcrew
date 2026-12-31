@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import threading
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 for folder in (ROOT, ROOT / "tests"):
@@ -13,7 +17,7 @@ for folder in (ROOT, ROOT / "tests"):
         sys.path.insert(0, str(folder))
 
 import test_dictation  # noqa: E402
-from stationcrew import chats  # noqa: E402
+from stationcrew import agents, chats  # noqa: E402
 
 VOICES = """(() => {
   const voices = [['Anna', 'de-DE', true], ['Cloud', 'en-US', false], ['Mary', 'en-US', true], ['Tom', 'en_GB', true]].map(([name, lang, localService]) => ({ name, lang, localService }));
@@ -68,6 +72,59 @@ class AloudTests(test_dictation.DictationTests):
         self.assertEqual(await self.said(), ["Mary: In the chat Docs:", "Mary: Done.", "Mary: It works now."])
         await self.page("finish()")
         await self.until(f"{self.BAR}.hidden")
+
+    async def test_an_old_answer_that_the_list_of_chats_had_not_counted(self) -> None:
+        """The page asks for the list first and for the open chat second, so it can show an answer that the list doesn't have."""
+        late, come, real = ["Not read."], threading.Event(), agents.list_chats
+        self.addCleanup(come.set)
+
+        def look() -> list[dict[str, Any]]:
+            if self.sent and not late:
+                come.wait(20)  # As on a slow computer, the next look comes only after the spoken message.
+            found = real()
+            if self.sent and late:
+                self.answer("3", late.pop())
+            return found
+
+        await self.way("spoken")
+        await self.open("3")
+        with mock.patch.object(agents, "list_chats", side_effect=look):
+            await self.js(f"{self.BOX}.focus()")
+            await self.type("Typed")
+            await self.browser.press(self.tab, "Enter")
+            await self.until("document.querySelector('.log').innerText.includes('Not read.')")
+            await self.tap(self.MIC)
+            await self.until(f"{self.BOX}.value.includes('hertz')")
+            await self.browser.press(self.tab, "Enter")
+            await self.until(f"!({self.ON})")
+            await self.browser.press(self.tab, "Enter")
+            await self.wait_for(lambda: len(self.sent) == 2)
+            await asyncio.sleep(0.3)  # The page has to hear that it was sent.
+            come.set()
+            await self.until("document.querySelector('.log').innerText.includes('hertz')")
+            self.answer("3", "Read this.")
+            await self.until(f"!{self.BAR}.hidden && document.querySelector('.log').innerText.includes('Read this.')")
+        self.assertEqual(await self.said(), ["Mary: Read this."])
+
+    async def test_nothing_is_read_twice(self) -> None:
+        looks, real = [], agents.list_chats
+
+        def look() -> list[dict[str, Any]]:
+            if not looks:
+                self.answer("3", "One.")
+            found = real()
+            if not looks:
+                self.answer("3", "Two.")
+            looks.append(1)
+            return found
+
+        await self.way("always")
+        await self.open("3")
+        with mock.patch.object(agents, "list_chats", side_effect=look):
+            await self.until("document.querySelector('.log').innerText.includes('Two.')")
+            now = len(looks)
+            await self.wait_for(lambda: len(looks) > now + 2)
+        self.assertEqual(await self.said(), ["Mary: One.", "Mary: Two."])
 
     async def test_always_until_a_key_is_pressed(self) -> None:
         await self.way("always")

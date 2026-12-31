@@ -746,9 +746,11 @@ function draw() {
 /* ---------- saying what happened ---------- */
 let known = null;   // chat -> how far it was when last looked at
 const asked = (agent, text, options = []) => [`${t("ask.title", { agent })}:`, text, ...(options.length ? [t("ask.options"), ...options.map((option, i) => `${i + 1}: ${option}`)] : [])].join("\n\n");
+// The open chat is read after the list, so it can already show more than the list has counted.
+const howFar = (chat) => talk?.chat.id === chat.id ? talk.chat.count : chat.count;
 function announce() {
   const before = known;
-  known = new Map(chats.map((chat) => [chat.id, { count: chat.count, updated: chat.updated, silent: silent(chat).map((agent) => agent.who), signs: signs(chat).map((sign) => sign.provider), pages: pagesOf(chat) }]));
+  known = new Map(chats.map((chat) => [chat.id, { count: howFar(chat), updated: chat.updated, silent: silent(chat).map((agent) => agent.who), signs: signs(chat).map((sign) => sign.provider), pages: pagesOf(chat) }]));
   if (!before) return;
   const quiet = windowId && !document.hasFocus();   // the main window says it already
   for (const chat of chats) {
@@ -760,7 +762,7 @@ function announce() {
     for (const agent of silent(chat)) if (!old.silent?.includes(agent.who)) tellNow(t("say.silent", { agent: agentName(agent.who), chat: chat.title }));
     for (const sign of signs(chat)) if (!old.signs?.includes(sign.provider)) tellNow(`${signText(sign)}: ${chat.title}`);
     for (const who of pagesOf(chat)) if (!old.pages?.includes(who)) tellNow(`${pageText(who)} ${chat.title}`);
-    if (chat.count <= old.count) continue;
+    if (howFar(chat) <= old.count) continue;
     // The list has every open question, and only the latest message.
     const asks = here ? [] : questions(chat).filter((question) => question.asked > old.count);
     for (const question of asks) tellNow(t("say.ask", { agent: agentName(question.who), chat: chat.title, question: plain(question.text) }), asked(agentName(question.who), question.text, question.options));
