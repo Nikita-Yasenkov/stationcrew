@@ -1,6 +1,6 @@
 ---
 name: cartoon-reel
-description: Makes a finished vertical cartoon reel (MP4, 1080 x 1920) for TikTok, Instagram Reels or YouTube Shorts about a silly recurring character, with AI-drawn pictures, a dry narrator and captions, without CapCut or another video editor. Uses Nano Banana for the pictures, ElevenLabs for the voice and FFmpeg for the cut, and asks the user for a missing API key. Use this whenever someone asks for a funny reel, TikTok, short, meme video, AI cartoon, "PS2 style" or "GTA style" story, an absurd story about a guy who does stupid things, a new episode about a character made earlier, or in Russian for a рилс, мультик, прикол or "историю про Лёху / Толика", even if they don't say how it should be made. Works in any language ElevenLabs speaks. Also finds ElevenLabs voices like the narrator in a clip ("what voice is this?"). Not for characters who talk with moving lips, such as talking-fruit dramas (those need a video model such as Kling), not for demos of an app (use app-demo), and not for videos of real people.
+description: Makes a finished vertical cartoon reel (MP4, 1080 x 1920) for TikTok, Instagram Reels or YouTube Shorts about a silly recurring character, with AI-drawn pictures, a dry narrator and captions, without CapCut. Uses Nano Banana or a local model (NVIDIA card) for the pictures, ElevenLabs for the voice and FFmpeg for the cut, and asks for missing API keys. Use this whenever someone asks for a funny reel, TikTok, short, meme video, AI cartoon, "PS2 style" or "GTA style" story, an absurd story about a guy who does stupid things, a new episode about a character made earlier, or in Russian for a рилс, мультик, прикол or "историю про Лёху / Толика", even if they don't say how it should be made. Works in any language ElevenLabs speaks. Also finds ElevenLabs voices like the narrator in a clip ("what voice is this?"). Not for characters who talk with moving lips, such as talking-fruit dramas (those need a video model such as Kling), not for demos of an app (use app-demo), and not for videos of real people.
 ---
 
 # Cartoon reel
@@ -9,7 +9,7 @@ You write a short absurd story, have its characters and scenes drawn, have a nar
 
 `reel.mjs` below means `node "<this skill's folder>/scripts/reel.mjs"`. Run it without arguments for a list of commands. Allow `draw` and `build` 10 minutes each. If a command is cut off, run it again: whatever is finished is kept and not paid for twice.
 
-**This costs the user money:** about $0.04 a picture and $0.08 for 1,000 characters of speech (prices of 2026-12-30), so usually $0.50 to $1 for a reel. Nothing is paid for before the user has agreed to the script and the cost (step 2).
+**This costs the user money:** about $0.04 a picture and $0.08 for 1,000 characters of speech (prices of 2026-12-30), so usually $0.50 to $1 for a reel. Nothing is paid for before the user has agreed to the script and the cost (step 2). With pictures drawn on the user's own computer, only the speech costs money, about $0.05 a reel.
 
 ## Keys
 
@@ -30,6 +30,31 @@ Run `reel.mjs check` first. It is free, never shows a key, and tells you what is
 - Never print, copy or write down a value, and never put one on a command line.
 
 If `check` reports Node.js or FFmpeg instead, tell the user what to install and why. Don't install programs without their yes.
+
+## Drawing on the user's computer
+
+Nano Banana draws the pictures unless the user wants them drawn locally, for free or without Google. Then `"draws": "local"` in `reel.json` uses FLUX.3 image klein on their own graphics card. The pictures cost nothing and never leave the computer, and `GEMINI_API_KEY` isn't needed. The voice still comes from ElevenLabs.
+
+It needs Windows or Linux and an NVIDIA card with 24 GB of memory. Say what else is different: a picture takes about 15 to 40 seconds, the light is darker, and more pictures need a second try.
+
+1. Run `reel.mjs check local` instead of `reel.mjs check`. If it says NO CARD FOR IT, tell the user and offer Nano Banana.
+2. If it says NOT SET UP, ask the user before you download anything. They need to know, in one question:
+   - It downloads about 16 GB: the model from Hugging Face (`unsloth/flux-3-image-klein-FP8`) and the programs that run it.
+   - They have to accept the model's licence, the [FLUX Kommunity License](https://huggingface.co/unsloth/flux-3-image-klein-FP8/blob/main/LICENSE.md). Making money with the pictures is allowed only below US$5 million of revenue a year, somebody has to look through the pictures for anything unlawful before they are posted, and they must be labelled as AI-made where the law asks for it.
+
+   After their yes, run `reel.mjs download`.
+3. Drawing a whole reel takes 5 to 15 minutes, so run `draw` in the background if you can. If it is cut off, run it again.
+
+This model takes every word literally, so write for it like this:
+
+- **`look` is only the style, the light and the colours of one single picture.** "Every picture has the same light" or "in outdoor shots" makes it draw several pictures in one, as in a comic. `draw` notices most of these and draws them again, but only a better `look` cures it.
+- **The place, weather and season belong in every `show`,** not in `look`, or bathrooms are drawn in the street. Start indoor scenes with "indoors".
+- **No people in `look`.** Write "low-poly 3D graphics", not "low-poly 3D people with painted faces", or heads and little figures appear where nobody should be. Faces belong in `cast`.
+- **Describe the hair and clothes of everybody in `show` who isn't in `with`,** and say "a different man". Otherwise passers-by look like the main character.
+
+If it says THE CARD IS BUSY, another program is using the card. Don't stop that program; wait, or ask the user.
+
+Don't mix the two in one reel, because their light and colours differ. A character that Google drew earlier can be kept with `{ "file": … }`.
 
 ## 1. Write the story
 
@@ -87,6 +112,7 @@ The work folder holds pictures that were paid for, so don't use a temporary one.
 | Field | Meaning |
 |---|---|
 | `look` | The style, sent with every picture. Say "cutscene": "PS2 style" alone tends to give a game screen with menus. Any other style works too, such as felt puppets or a children's book |
+| `draws` | `google` if left out, or `local`: see "Drawing on the user's computer" |
 | `cast` | Everyone and everything that must look the same in several shots, up to 4 people and a few things. Describe clothes, hair and colours exactly. `{ "file": "tolik.jpg" }` takes an existing picture |
 | `voice` | `id`; `speed` 0.7 to 1.2; `stability` 0 to 1, where higher is flatter (0.7 if left out); `take`: 2 speaks it all again |
 | `shots[].say` | What the narrator says. The captions come from it. Things in `[brackets]`, such as `[sighs]`, steer the voice and aren't shown |
@@ -108,7 +134,7 @@ The work folder holds pictures that were paid for, so don't use a temporary one.
 2. `reel.mjs draw <work>`, then look at the overview. Check for: a different face or clothes, extra fingers or people, someone shown twice, letters in the picture, the important thing hidden behind the captions (a bit below the middle), and two shots that look alike.
 3. Redo only the bad ones: change `show`, or raise `take` if the description was right. If the service refuses a scene, describe it more harmlessly instead of trying to get around it.
 
-A reel may use 40 pictures and 10,000 characters. If a command stops at that limit, ask the user before you raise it with `"limit": { "pictures": 60 }`.
+A reel may use 40 paid pictures and 10,000 characters. If a command stops at that limit, ask the user before you raise it with `"limit": { "pictures": 60 }`.
 
 ## 5. Build and check
 

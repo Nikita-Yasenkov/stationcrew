@@ -1,7 +1,19 @@
-// Stands in for Google and ElevenLabs, so that the cartoon-reel skill can be tested without keys, money or a network.
-// Loaded before the script with node --import. Every request is noted in REEL_LOG.
-import { spawnSync } from "node:child_process";
+// Stands in for Google and ElevenLabs, so that the cartoon-reel skill can be tested without keys, money or a network, and
+// for nvidia-smi and uv, so that no graphics card is needed. Loaded before the script with node --import. Every request
+// is noted in REEL_LOG.
+import childProcess from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const { spawn, spawnSync } = childProcess; // kept from before they are replaced
+// REEL_CARDS is what nvidia-smi prints. Without it, there is no such program.
+childProcess.spawnSync = (program, ...rest) => {
+  if (program !== "nvidia-smi") return spawnSync(program, ...rest);
+  return process.env.REEL_CARDS ? { status: 0, stdout: process.env.REEL_CARDS } : { error: new Error("ENOENT"), status: null };
+};
+childProcess.spawn = (program, args, options) => (program === "uv" ? spawn(process.execPath, [fileURLToPath(new URL("reel_uv.mjs", import.meta.url)), ...args], options) : spawn(program, args, options));
+syncBuiltinESMExports();
 
 const make = (args) => spawnSync("ffmpeg", ["-v", "error", ...args, "pipe:1"], { maxBuffer: 1 << 26 }).stdout;
 const reply = (data, status = 200) => new Response(JSON.stringify(data), { status });

@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-// Makes a vertical cartoon reel from <work>/reel.json: Google's Nano Banana draws the pictures, ElevenLabs speaks the
-// narration, and FFmpeg does what a video editor would do. Whatever was paid for is kept and never bought twice.
-import { spawnSync } from "node:child_process";
+// Makes a vertical cartoon reel from <work>/reel.json: Google's Nano Banana or a model on this computer draws the
+// pictures, ElevenLabs speaks the narration, and FFmpeg does what a video editor would do. Whatever was paid for is kept
+// and never bought twice.
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -17,6 +19,16 @@ const PICTURE_PRICE = 0.04, SPEECH_PRICE = 0.08;
 const KEYS = {
   google: { names: ["GEMINI_API_KEY", "GOOGLE_API_KEY"], what: "Google draws the pictures with it. Get one at https://aistudio.google.com/apikey. It needs billing turned on: this model has no free tier." },
   eleven: { names: ["ELEVENLABS_API_KEY"], what: "ElevenLabs speaks the narration with it. Get one at https://elevenlabs.io/app/settings/api-keys. API use is part of the paid plans." },
+};
+
+// The model for drawing on this computer: FLUX.3 image klein, packed small enough for a 24 GB card.
+const LOCAL = {
+  name: "flux-3-image-klein-FP8", repo: "unsloth/flux-3-image-klein-FP8", revision: "affde3246472311c236dbde7257652561ee59858",
+  size: 12.4, programs: 4, // GB to download
+  memory: 20_000, // MB that must be free on the card; it used up to 19 GiB on an RTX 3090
+  files: ["LICENSE.md", "NOTICE.md", "transformer/config.json", "vae/config.json", "vae/diffusion_pytorch_model.safetensors",
+    ...["chat_template.json", "config.json", "merges.txt", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json", "video_preprocessor_config.json", "vocab.json"].map((name) => `text_encoder/${name}`),
+    "flux-3-image-klein-text_encoder-FP8.safetensors", "flux-3-image-klein-FP8.safetensors"],
 };
 
 class Problem extends Error {}
@@ -66,6 +78,7 @@ function load(work) {
     if (shot.pause !== undefined && !(shot.pause >= 0 && shot.pause <= 5)) wrong.push(`${where}: \`pause\` can be 0 to 5 seconds.`);
   }
   if (voice.speed !== undefined && !(voice.speed >= 0.7 && voice.speed <= 1.2)) wrong.push("`voice.speed` can be 0.7 to 1.2.");
+  if (reel.draws !== undefined && !["google", "local"].includes(reel.draws)) wrong.push("`draws` can be google or local.");
   if (reel.pixels !== undefined && ![1, 2, 3, 4].includes(reel.pixels)) wrong.push("`pixels` can be 1 (sharp) to 4 (coarse).");
   if (reel.music && (!isText(reel.music.file) || missing(reel.music.file))) wrong.push("`music.file` doesn't exist.");
   if (wrong.length) throw new Problem(["reel.json needs a change:", ...wrong.map((line) => "- " + line)].join("\n"));
@@ -130,24 +143,93 @@ async function draw(prompt, references, ratio) {
   return Buffer.from(image.data, "base64");
 }
 
+// ---------- drawing on this computer ----------
+
+const modelCache = () => process.env.HF_HUB_CACHE || path.join(process.env.HF_HOME || path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "huggingface"), "hub");
+const modelHome = () => path.join(modelCache(), `models--${LOCAL.repo.replace("/", "--")}`, "snapshots", LOCAL.revision);
+const hasModel = () => LOCAL.files.every((name) => fs.existsSync(path.join(modelHome(), name)));
+const SET_UP = `NOT SET UP: drawing on this computer needs a download first, of about ${Math.round(LOCAL.size + LOCAL.programs)} GB. Ask the user as SKILL.md says, under "Drawing on the user's computer", then run \`reel.mjs download\`.`;
+
+/** The NVIDIA card with the most free memory. Throws if none can draw, or, unless it may be busy, if none has room at the moment. */
+function card(mayBeBusy = false) {
+  const asked = spawnSync("nvidia-smi", ["--query-gpu=uuid,name,memory.total,memory.free", "--format=csv,noheader,nounits"], { encoding: "utf8", windowsHide: true });
+  const cards = asked.error || asked.status ? [] : asked.stdout.trim().split("\n").map((line) => line.split(",").map((part) => part.trim())).map(([id, name, total, free]) => ({ id, name, total: +total, free: +free }));
+  const gb = (mb) => Math.round(mb / 1024), best = cards.filter((one) => one.total >= LOCAL.memory).sort((a, b) => b.free - a.free)[0];
+  if (!best) throw new Problem(`NO CARD FOR IT: drawing on this computer needs Windows or Linux and an NVIDIA graphics card with 24 GB of memory. ${cards.length ? `This one has ${cards.map((one) => `${one.name} with ${gb(one.total)} GB`).join(", ")}.` : "nvidia-smi found none here."} Nano Banana works everywhere: leave \`draws\` out of reel.json.`);
+  if (best.free < LOCAL.memory && !mayBeBusy) throw new Problem(`THE CARD IS BUSY: ${best.name} has ${gb(best.free)} GB free and ${Math.ceil(LOCAL.memory / 1024)} GB are needed. Another program is using it, such as a game or another model. Don't stop it yourself: try again later, or ask the user.`);
+  return best;
+}
+
+/** Gives draw_local.py a task and passes on what it reports. Its input stays open, so that it ends when this program does. */
+function python(task, heard, { online = false, card: id } = {}) {
+  const env = { ...process.env, HF_HUB_DISABLE_TELEMETRY: "1", HF_HUB_DISABLE_IMPLICIT_TOKEN: "1", HF_HUB_DISABLE_PROGRESS_BARS: "1", ...(!online && { HF_HUB_OFFLINE: "1" }), ...(id && { CUDA_VISIBLE_DEVICES: id }) };
+  for (const name of Object.values(KEYS).flatMap((one) => one.names)) delete env[name];
+  return new Promise((done, fail) => {
+    const child = spawn("uv", ["run", "--quiet", ...(online ? [] : ["--offline"]), "--script", path.join(here, "draw_local.py")], { env, windowsHide: true });
+    let errors = "", started = false, problem = "";
+    child.on("error", () => fail(new Problem("MISSING PROGRAM: uv, which runs the drawing program. The user can install it from https://docs.astral.sh/uv/getting-started/installation/.")));
+    child.stderr.setEncoding("utf8").on("data", (text) => (errors = (errors + text).slice(-4000)));
+    readline.createInterface({ input: child.stdout }).on("line", (line) => {
+      if (!line.startsWith("{")) return;
+      const what = JSON.parse(line);
+      started = true;
+      if (what.problem) problem = what.problem;
+      else heard(what);
+    });
+    child.on("close", (code) => {
+      if (problem) fail(new Problem(problem));
+      else if (!code) done();
+      else if (/OutOfMemoryError/.test(errors)) fail(new Problem("THE CARD IS FULL: another program took its memory while this was drawing. Try again when it is free."));
+      else if (!online && !started && !/Traceback/.test(errors)) fail(new Problem(SET_UP)); // uv has none of the programs yet
+      else fail(new Problem(`The drawing program stopped: ${errors.trim().slice(-1200) || `code ${code}`}`));
+    });
+    child.stdin.on("error", () => {}); // It ended before it read the task; `close` says why.
+    child.stdin.write(JSON.stringify(task) + "\n");
+  });
+}
+
+async function drawHere(queue) {
+  const { id } = card();
+  if (!hasModel()) throw new Problem(SET_UP);
+  say(`Drawing ${queue.length} on this computer (${queue.map((job) => job.what).join(", ")}), free of charge. A picture takes about 15 to 40 seconds on an RTX 3090.`);
+  const jobs = queue.map(({ prompt, references, ratio, file }) => ({
+    prompt, references: references.map((one) => path.resolve(one)), file: path.resolve(file), seed: parseInt(hash(path.basename(file)).slice(0, 8), 16),
+    ...(ratio === "1:1" ? { scene: false, width: 1024, height: 1024 } : { scene: true, width: 768, height: 1360 }),
+  }));
+  await python({ do: "draw", home: modelHome(), jobs }, ({ drawn, seconds, tries, panels }) => say(`  ${queue[drawn].what}: ${seconds} s${panels ? ". STILL IN PANELS after 3 tries: see what SKILL.md says about `look`" : tries > 1 ? `, try ${tries}, because it came out in panels before` : ""}`), { card: id });
+}
+
+async function download() {
+  card(true);
+  say(`Downloading the programs and ${LOCAL.name}, about ${Math.round(LOCAL.size + LOCAL.programs)} GB. If this is cut off, run it again: files that are complete are kept.`);
+  await python({ do: "download", cache: modelCache(), repo: LOCAL.repo, revision: LOCAL.revision, files: LOCAL.files, size: LOCAL.size }, ({ got }) => /safetensors$/.test(got) && say(`  ${got}`), { online: true });
+  say(`Ready. The model is in ${modelHome()}.`);
+}
+
 // ---------- pictures ----------
 
+const drawnBy = (reel) => (reel.draws === "local" ? LOCAL.name : DRAWS);
 const PLAIN = "No text, letters, numbers, logos, subtitles, health bars or menus anywhere.";
 
 function castJob(work, reel, name) {
   const who = reel.cast[name];
   if (who.file) return { what: name, file: path.resolve(work, who.file) };
   const prompt = `${reel.look}\n\nA character sheet of one subject: ${who}\nThe same subject twice side by side, whole and uncropped: from the front and from the side at an angle. Plain light grey background. ${PLAIN}`;
-  return { what: name, prompt, references: [], ratio: "1:1", file: path.join(work, "cast", `${name.replace(/[^\p{L}\p{N}-]/gu, "_")}-${hash(DRAWS, prompt)}.jpg`) };
+  return { what: name, prompt, references: [], ratio: "1:1", file: path.join(work, "cast", `${name.replace(/[^\p{L}\p{N}-]/gu, "_")}-${hash(drawnBy(reel), prompt)}.jpg`) };
 }
 function shotJob(work, reel, at) {
   const shot = reel.shots[at], what = `shot ${at + 1}`;
   if (shot.picture) return { what, file: path.resolve(work, shot.picture) };
   const names = shot.with || [], references = names.map((name) => castJob(work, reel, name).file);
   const who = names.length ? `The pictures show, in this order: ${names.map((name, n) => `${n + 1}. ${name}`).join(", ")}. Keep each of them exactly the same: face, hair, clothes, colours, shape. Show each once, in the scene, not as a sheet.\n` : "";
-  const prompt = `${reel.look}\n\n${who}The scene: ${shot.show}\nA vertical picture for a phone. Keep faces and whatever matters in the upper two thirds. ${PLAIN}`;
+  // The local model takes words literally. Without "one single picture" it often draws the scene several times, one above
+  // the other, and with "in the upper two thirds" everything gets small.
+  const same = names.length ? ` ${names.map((name, n) => `${name} is the one from image ${n + 1}`).join(", ")}: the same face, hair, clothes, colours and shape. Each is there once.` : "";
+  const prompt = reel.draws === "local"
+    ? `${reel.look}\n\nOne single picture of one moment, filling the whole vertical frame: ${shot.show.trim().replace(/\.$/, "")}.${same} ${PLAIN}`
+    : `${reel.look}\n\n${who}The scene: ${shot.show}\nA vertical picture for a phone. Keep faces and whatever matters in the upper two thirds. ${PLAIN}`;
   const ready = references.every((file) => fs.existsSync(file));
-  return { what, prompt, references, ratio: "9:16", file: ready ? path.join(work, "pictures", hash(DRAWS, prompt, references.map(hashFile), shot.take || 1) + ".jpg") : "" };
+  return { what, prompt, references, ratio: "9:16", file: ready ? path.join(work, "pictures", hash(drawnBy(reel), prompt, references.map(hashFile), shot.take || 1) + ".jpg") : "" };
 }
 const isMissing = (job) => !job.file || !fs.existsSync(job.file);
 const jobsOf = (work, reel) => ({ cast: Object.keys(reel.cast).map((name) => castJob(work, reel, name)), shots: reel.shots.map((_, at) => shotJob(work, reel, at)) });
@@ -166,6 +248,8 @@ async function drawAll(work, reel, onlyCast) {
     // Two shots can be the same picture, which is drawn once.
     const queue = [...new Map(jobs.filter(isMissing).map((job) => [job.file, job])).values()];
     if (!queue.length) return;
+    if (reel.draws === "local") return drawHere(queue).catch((error) => { if (!(error instanceof Problem)) throw error; failed.push(error.message); });
+    need("google");
     allow(work, reel, "pictures", queue.length);
     say(`Drawing ${queue.length} (${queue.map((job) => job.what).join(", ")}), about ${money(queue.length * PICTURE_PRICE)}.`);
     await Promise.all([0, 1, 2].map(async () => {
@@ -353,7 +437,7 @@ async function build(work, out) {
 
 // ---------- commands ----------
 
-async function check() {
+async function check(local) {
   let good = true;
   const tell = (fine, text) => { good &&= fine; say(`${fine ? "ok" : "NO"}  ${text}`); };
   tell(+process.versions.node.split(".")[0] >= 20, `Node.js 20 or newer (this is ${process.versions.node})`);
@@ -361,11 +445,18 @@ async function check() {
   tell(!filters.error && !probe.error, "FFmpeg with ffprobe (https://ffmpeg.org/download.html)");
   if (!filters.error) tell(/ subtitles /.test(filters.stdout), / subtitles /.test(filters.stdout) ? "FFmpeg can draw captions" : "This FFmpeg can't draw captions, because it was built without libass. Install a full build. On macOS: `brew install ffmpeg-full`, then put `$(brew --prefix ffmpeg-full)/bin` first in PATH for these commands");
   // Both questions are free of charge. They find a wrong key before anything is made.
-  for (const [which, url] of [["google", `https://generativelanguage.googleapis.com/v1beta/models/${DRAWS}`], ["eleven", "https://api.elevenlabs.io/v2/voices?page_size=1"]]) {
+  for (const [which, url] of [!local && ["google", `https://generativelanguage.googleapis.com/v1beta/models/${DRAWS}`], ["eleven", "https://api.elevenlabs.io/v2/voices?page_size=1"]].filter(Boolean)) {
     const name = KEYS[which].names.find((one) => (process.env[one] || "").trim());
     if (!name) { tell(false, `MISSING KEY: ${KEYS[which].names[0]}. ${KEYS[which].what}`); continue; }
     try { await call(which, url); tell(true, `${name} is accepted`); } catch (error) { if (!(error instanceof Problem)) throw error; tell(false, error.message); }
   }
+  if (local) try {
+    const { id, name } = card();
+    if (!hasModel()) throw new Problem(SET_UP);
+    let ready = false;
+    await python({ do: "check" }, (what) => (ready = what.ready), { card: id });
+    tell(ready, ready ? `${name} can draw the pictures` : `PyTorch can't use ${name}. Its driver may be too old: https://www.nvidia.com/drivers`);
+  } catch (error) { if (!(error instanceof Problem)) throw error; tell(false, error.message); }
   if (!good) process.exitCode = 1;
 }
 
@@ -422,11 +513,15 @@ async function match(clip, language, from = 0, to = +from + 30) {
 function cost(work) {
   const reel = load(work), { cast, shots } = jobsOf(work, reel), speech = speechJob(work, reel);
   const count = new Set([...cast, ...shots].filter(isMissing).map((job) => job.file || job.what)).size, signs = speech.missing ? speech.body.text.length : 0;
-  say(`Still to pay for: ${count} pictures (${cast.filter(isMissing).length} of them for the cast) and ${signs} characters of speech, about ${money(count * PICTURE_PRICE + (signs / 1000) * SPEECH_PRICE)}. Every picture drawn again adds about ${money(PICTURE_PRICE)}.`,
+  const pictures = `${count} pictures (${cast.filter(isMissing).length} of them for the cast)`, words = `${signs} characters of speech, about`;
+  say(reel.draws === "local" ? `Still to pay for: ${words} ${money((signs / 1000) * SPEECH_PRICE)}. This computer draws the pictures free of charge, ${pictures} are missing.`
+    : `Still to pay for: ${pictures} and ${words} ${money(count * PICTURE_PRICE + (signs / 1000) * SPEECH_PRICE)}. Every picture drawn again adds about ${money(PICTURE_PRICE)}.`,
     `The narration will take about ${Math.round(reel.shots.map((shot) => shot.say).join(" ").length / 14)} seconds.`);
 }
 
 const HELP = `reel.mjs check                  is everything here, and are the keys accepted? (free)
+reel.mjs check local            the same for drawing on this computer, without Google
+reel.mjs download               gets the model for that, about 16 GB; only with the user's yes
 reel.mjs voices [language]      voices to choose from, such as: voices ru (free)
 reel.mjs match <clip> <language> [from] [to]
                                 voices like the narrator in a video or sound file, such as: match clip.mp4 ru 4 20
@@ -439,11 +534,12 @@ reel.mjs build <work> <out.mp4> speaks the narration and makes the film`;
 const [command, first, second, ...rest] = process.argv.slice(2);
 try {
   const work = first && path.resolve(first);
-  if (command === "check") await check();
+  if (command === "check" && (!first || first === "local")) await check(first);
+  else if (command === "download") await download();
   else if (command === "voices") await voices(first);
   else if (command === "match" && first && /^[a-z]{2,3}$/.test(second || "")) await match(first, second, ...rest);
   else if (command === "cost" && first) cost(work);
-  else if (command === "draw" && first && (!second || second === "cast")) { need("google"); await drawAll(work, load(work), second === "cast"); }
+  else if (command === "draw" && first && (!second || second === "cast")) await drawAll(work, load(work), second === "cast");
   else if (command === "build" && first && /\.mp4$/i.test(second || "")) await build(work, second);
   else { say(HELP); if (command) process.exitCode = 2; }
 } catch (error) {
