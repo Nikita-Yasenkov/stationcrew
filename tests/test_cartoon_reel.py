@@ -1,4 +1,4 @@
-"""The cartoon-reel skill: it says which key is missing, never shows one, pays for nothing twice, finds a voice, and makes a film."""
+"""The cartoon-reel skill: it says what is missing, never shows a key, pays for nothing twice, finds a voice, draws on this computer, and makes a film."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "stationcrew" / "bundled" / "cartoon-reel" / "scripts" / "reel.mjs"
 FAKES = ROOT / "tests" / "fakes" / "reel_services.mjs"
+CARD = "GPU-small, NVIDIA GeForce GTX 1050, 4096, 4000\nGPU-big, NVIDIA GeForce RTX 3090, 24576, {}\n"
 KEYS = {"GEMINI_API_KEY": "fake-google-key", "ELEVENLABS_API_KEY": "fake-eleven-key"}
 REEL = {
     "language": "ru",
@@ -44,14 +45,15 @@ class ReelTests(unittest.TestCase):
         self.work.mkdir()
         self.log = Path(tmp.name) / "sent.jsonl"
         self.log.touch()
+        self.models = Path(tmp.name) / "models"  # never the real folder, where the model may be
         self.write(REEL)
 
     def write(self, reel: dict) -> None:
         (self.work / "reel.json").write_text(json.dumps(reel, ensure_ascii=False), encoding="utf-8")
 
-    def run_it(self, *args: str, keys: dict[str, str] = KEYS) -> tuple[int, str]:
+    def run_it(self, *args: str, keys: dict[str, str] = KEYS, **more: str) -> tuple[int, str]:
         env = {name: value for name, value in os.environ.items() if name.upper() not in {"GEMINI_API_KEY", "GOOGLE_API_KEY", "ELEVENLABS_API_KEY"}}
-        done = subprocess.run(["node", "--import", FAKES.as_uri(), str(SCRIPT), *args], capture_output=True, text=True, encoding="utf-8", env={**env, **keys, "REEL_LOG": str(self.log)})
+        done = subprocess.run(["node", "--import", FAKES.as_uri(), str(SCRIPT), *args], capture_output=True, text=True, encoding="utf-8", env={**env, **keys, "REEL_LOG": str(self.log), "HF_HUB_CACHE": str(self.models), **more})
         self.assertNotIn("    at ", done.stderr, done.stderr)
         for key in keys.values():
             self.assertNotIn(key, done.stdout + done.stderr)
@@ -121,6 +123,47 @@ class ReelTests(unittest.TestCase):
         self.assertIn("That piece is silent", self.run_it("match", self.clip("-f", "lavfi", "-i", "anullsrc=d=12"), "ru")[1])
         self.assertIn("This file has no sound", self.run_it("match", self.clip(), "ru")[1])
         self.assertEqual(self.sent(), [])
+
+    def test_drawing_on_this_computer_says_what_is_missing(self) -> None:
+        self.write({**REEL, "draws": "local"})
+        for why, more in (("nvidia-smi found none here", {}), ("GTX 1050 with 4 GB", {"REEL_CARDS": CARD.splitlines()[0]}), ("THE CARD IS BUSY: NVIDIA GeForce RTX 3090 has 5 GB free", {"REEL_CARDS": CARD.format(5000)}), ("NOT SET UP", {"REEL_CARDS": CARD.format(23000)})):
+            for args in (("draw", str(self.work)), ("check", "local")):
+                code, out = self.run_it(*args, **more)
+                self.assertEqual((code, why in out), (1, True), out)
+        self.assertEqual([item for item in self.sent() if "uv" in item or "input" in item], [])
+        # The model is there, but uv has none of the programs, for example because its cache was cleared.
+        self.assertEqual(self.run_it("download", REEL_CARDS=CARD.format(5000))[0], 0)  # a busy card doesn't matter for this
+        code, out = self.run_it("draw", str(self.work), REEL_CARDS=CARD.format(23000), REEL_UV="empty")
+        self.assertEqual((code, "NOT SET UP" in out), (1, True), out)
+
+    @unittest.skipUnless(works("ffmpeg"), "needs FFmpeg")
+    def test_draws_on_this_computer_without_google_and_for_free(self) -> None:
+        self.write({**REEL, "draws": "local", "limit": {"pictures": 0}})
+        work, here = str(self.work), {"keys": {"ELEVENLABS_API_KEY": "fake-eleven-key"}, "REEL_CARDS": CARD.format(23000)}
+        self.assertEqual(self.run_it("download", **here)[0], 0)
+        code, out = self.run_it("check", "local", **here)
+        self.assertEqual((code, "RTX 3090 can draw" in out, "GEMINI" in out), (0, True, False), out)
+        self.assertRegex(self.run_it("cost", work, **here)[1], r"characters of speech, about \$0\.01\. This computer draws the pictures free of charge, 4 pictures")
+        # The memory runs out after the first of the two characters. It is kept, and the next run draws the rest.
+        code, out = self.run_it("draw", work, REEL_UV="full", **here)
+        self.assertEqual((code, "THE CARD IS FULL" in out), (1, True), out)
+        code, out = self.run_it("draw", work, **here)
+        self.assertEqual((code, "In reading order: shot 1, shot 2." in out), (0, True), out)
+        tasks = [item for item in self.sent() if "uv" in item]
+        self.assertEqual([(task["do"], len(task.get("jobs", []))) for task in tasks], [("download", 0), ("check", 0), ("draw", 2), ("draw", 1), ("draw", 2)])
+        self.assertEqual(["--offline" in task["uv"] for task in tasks], [False, True, True, True, True])  # only `download` may use the network
+        self.assertEqual(({name for task in tasks for name in task["secrets"]}, {task["card"] for task in tasks[1:]}), (set(), {"GPU-big"}))
+        shots = tasks[-1]["jobs"]
+        self.assertEqual([(len(job["references"]), job["width"], job["height"]) for job in shots], [(2, 768, 1360), (1, 768, 1360)])
+        self.assertNotEqual(shots[0]["seed"], shots[1]["seed"])
+        self.assertFalse((self.work / "spent.json").exists())
+        self.assertFalse([item for item in self.sent() if "google" in item.get("url", "")])
+        # Everything is drawn, so a free card isn't needed any more.
+        self.assertEqual(self.run_it("draw", work, keys={})[0], 0)
+        # Another take that stays in panels is kept, and named.
+        self.write({**REEL, "draws": "local", "shots": [{**REEL["shots"][0], "take": 2}, REEL["shots"][1]]})
+        code, out = self.run_it("draw", work, REEL_UV="panels", **here)
+        self.assertEqual((code, out.count("STILL IN PANELS"), "shot 1: 1 s. STILL" in out), (0, 1, True), out)
 
     @unittest.skipUnless(can_draw_captions(), "needs FFmpeg with libass")
     def test_makes_a_film_and_pays_for_nothing_twice(self) -> None:
