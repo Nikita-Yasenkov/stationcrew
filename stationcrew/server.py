@@ -1339,7 +1339,7 @@ def post_memory(body: MemoryBody) -> dict:
 @app.get("/api/skills")
 def get_skills(runtime: str | None = None, project: str = "", group: str = "") -> dict:
     known = project and any(item["path"] == project for item in agents.list_folders()["folders"])
-    return {"skills": agents.list_skills(runtime, project, agents.other_folders({"project": project, "group": group})) if known else agents.list_skills(runtime)}
+    return {"skills": skills.offered(runtime, project, agents.other_folders({"project": project, "group": group})) if known else skills.offered(runtime)}
 
 
 @app.post("/api/agents")

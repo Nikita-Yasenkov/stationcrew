@@ -9,6 +9,8 @@ import os
 import re
 import tempfile
 import threading
+import tomllib
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -82,16 +84,6 @@ def _projects() -> list[tuple[str, str]]:
     return list(zip(paths, agents.folder_names(paths)))
 
 
-def _folders(root: Path) -> list[Path]:
-    """Every folder with a skill. rglob passes over symbolic links, so linked skills are looked up on their own."""
-    found = {path.parent for path in root.rglob("SKILL.md") if ".trash" not in path.parts}
-    try:
-        found |= {path for path in root.iterdir() if path.is_symlink() and (path / "SKILL.md").is_file()}
-    except OSError:
-        pass
-    return sorted(found)
-
-
 def _key(skill_md: Path) -> str:
     return hashlib.sha1(os.path.normcase(str(skill_md)).encode()).hexdigest()[:12]
 
@@ -102,7 +94,7 @@ def _scan() -> dict[str, dict[str, Any]]:
     for root in _roots():
         if not root["path"].is_dir():
             continue
-        for folder in _folders(root["path"]):
+        for folder in agents.skill_folders(root["path"]):
             skill_md = folder / "SKILL.md"
             try:
                 real = skill_md.resolve(strict=True)
@@ -141,6 +133,94 @@ def _public(item: dict[str, Any]) -> dict[str, Any]:
 
 def catalog() -> list[dict[str, Any]]:
     return [_public(item) for item in sorted(_scan().values(), key=lambda item: item["name"].lower())]
+
+
+# --- the list at / ------------------------------------------------------------
+#
+# Agents are told only about the skills in agents.list_skills. What follows, a provider tells them by itself.
+
+
+def _read(path: Path) -> dict[str, Any]:
+    """A provider's settings file, or nothing if it isn't there or is broken."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        data = tomllib.loads(text) if path.suffix == ".toml" else json.loads(text)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _newest(folders: Iterable[Path]) -> list[tuple[str, Path]]:
+    """Of each plugin in a cache (its name, the version that came last). Earlier ones can stay there for a while."""
+    last: dict[Path, Path] = {}
+    for path in sorted((path for path in folders if path.is_dir()), key=lambda path: path.stat().st_mtime):
+        last[path.parent] = path
+    return sorted((folder.name, path) for folder, path in last.items())
+
+
+def _claude_plugins(project: str | None) -> list[tuple[str, Path]]:
+    """Those switched on: (name, folder). A project's own settings count more than the user's."""
+    base, on = Path.home() / ".claude", {}
+    for path in (base / "settings.json", *(Path(project) / ".claude" / name for name in ("settings.json", "settings.local.json") if project)):
+        on.update(_read(path).get("enabledPlugins") or {})
+    installed = _read(base / "plugins" / "installed_plugins.json").get("plugins") or {}
+    found = [(key.split("@")[0], Path(item["installPath"])) for key, installs in installed.items() if on.get(key) for item in installs]
+    # Those of the user's claude.ai account are on unless switched off.
+    return found + [(path.name, path) for path in sorted((base / "plugins" / "synced").glob("*/*")) if path.is_dir() and on.get(f"{path.name}@synced", True)]
+
+
+def _plugin_skills(name: str, plugin: Path, tool: str) -> list[tuple[str, Path]]:
+    """What a plugin offers: (the name it gives itself, file). Its skills are in skills/ and the folders it names, one level down."""
+    about = _read(plugin / tool / "plugin.json")
+    named = about.get("skills") or []
+    more = [plugin / str(path) for path in ([named] if isinstance(named, str) else named)]
+    found = [path for folder in (plugin / "skills", *more) for path in (folder / "SKILL.md", *sorted(folder.glob("*/SKILL.md")))]
+    if not more and not (plugin / "skills").is_dir():
+        found = [plugin / "SKILL.md"]  # the plugin is one skill
+    if tool == ".claude-plugin":
+        found += sorted((plugin / "commands").glob("*.md"))
+    return [(about.get("name") or name, path) for path in found if path.is_file()]
+
+
+def _brought(runtime: str | None, project: str | None) -> list[tuple[str, Path]]:
+    """The skills a provider knows besides those in agents.list_skills: (plugin or nothing, file)."""
+    home = Path.home()
+    if runtime == "claude":
+        return [item for plugin in _claude_plugins(project) for item in _plugin_skills(*plugin, ".claude-plugin")]
+    if runtime == "codex":
+        plugins = _read(home / ".codex" / "config.toml").get("plugins") or {}
+        on = [key.partition("@") for key, item in plugins.items() if isinstance(item, dict) and item.get("enabled", True)]
+        cached = _newest(path for name, _, market in on for path in (home / ".codex" / "plugins" / "cache" / market / name).glob("*"))
+        own = [("", path / "SKILL.md") for path in agents.skill_folders(home / ".codex" / "skills")]
+        return own + [item for plugin in cached for item in _plugin_skills(*plugin, ".codex-plugin")]
+    if runtime == "cursor":
+        # Cursor also reads what is there for Claude Code, and doesn't put a plugin's name before its skills.
+        plugins = home / ".cursor" / "plugins"
+        own = [item for plugin in [*_newest(plugins.glob("cache/*/*/*")), *((path.name, path) for path in sorted(plugins.glob("local/*")))] for item in _plugin_skills(*plugin, ".cursor-plugin")]
+        theirs = [item for plugin in _claude_plugins(project) for item in _plugin_skills(*plugin, ".claude-plugin") if item[1].name == "SKILL.md"]
+        folders = [path for base in (home, *([Path(project)] if project else [])) for path in agents.skill_folders(base / ".claude" / "skills")]
+        return [("", path / "SKILL.md") for path in folders] + [("", path) for _, path in own + theirs]
+    return []
+
+
+def offered(runtime: str | None = None, project: str | None = None, further: list[str] | None = None) -> list[dict[str, str]]:
+    """Every skill the provider can use: first those of the user and the project, then those it brings along."""
+    found = agents.list_skills(runtime, project, further)
+    names, same = {item["name"] for item in found}, {(item["name"], item["description"]) for item in found}
+    more = []
+    for plugin, path in _brought(runtime, project):
+        try:
+            info = agents.parse_skill(path)
+        except OSError:
+            continue
+        own = info["name"] if path.name == "SKILL.md" else path.stem
+        name = f"{plugin}:{own}" if plugin else own
+        # claude.ai can send a skill twice, by itself and as a plugin.
+        if name in names or (own, info["description"]) in same:
+            continue
+        names.add(name)
+        more.append({**info, "name": name})
+    return found + sorted(more, key=lambda item: item["name"].lower())
 
 
 def _find(skill_id: str) -> dict[str, Any]:

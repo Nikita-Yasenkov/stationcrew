@@ -1367,6 +1367,16 @@ def parse_skill(skill_md: Path) -> dict[str, str]:
     }
 
 
+def skill_folders(root: Path) -> list[Path]:
+    """Every folder with a skill. rglob passes over symbolic links, so linked skills are looked up on their own."""
+    found = {path.parent for path in root.rglob("SKILL.md") if ".trash" not in path.parts}
+    try:
+        found |= {path for path in root.iterdir() if path.is_symlink() and (path / "SKILL.md").is_file()}
+    except OSError:
+        pass
+    return sorted(found)
+
+
 def list_skills(runtime: str | None = None, project: str | None = None, further: list[str] | None = None) -> list[dict[str, str]]:
     """The user's own skills, and those in the project's folder. Those only in one of its further folders also say which: "folder"."""
     found: dict[str, dict[str, str]] = {}
@@ -1376,10 +1386,8 @@ def list_skills(runtime: str | None = None, project: str | None = None, further:
             continue
         if not root.exists():
             continue
-        for skill_md in root.rglob("SKILL.md"):
-            if ".trash" in skill_md.parts:
-                continue
-            skill = parse_skill(skill_md)
+        for path in skill_folders(root):
+            skill = parse_skill(path / "SKILL.md")
             skill["source"] = str(root)
             skill["runtimes"] = ",".join(sorted(runtimes))
             if folder:
