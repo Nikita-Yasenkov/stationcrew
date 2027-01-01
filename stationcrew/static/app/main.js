@@ -221,14 +221,15 @@ async function dropGone(chat) {
 }
 // Opens a path as an agent wrote it, such as src/export.ts:12 or only export.ts. near is the folder of the page it was in.
 let openedBefore = Promise.resolve();
-async function openPath(text, near = "") {
+// web: for a web page from a message, "pane" opens it in the Browser pane and "own" in a tab of the user's own browser.
+async function openPath(text, near = "", web = "") {
   // Two links pressed quickly are answered in any order. They still open in the order they were pressed.
   const before = openedBefore;
   let done;
   openedBefore = new Promise((resolve) => { done = resolve; });
-  try { await openPressed(text, near, before); } finally { before.then(done); }   // also after a file that isn’t there
+  try { await openPressed(text, near, before, web); } finally { before.then(done); }   // also after a file that isn’t there
 }
-async function openPressed(text, near, before) {
+async function openPressed(text, near, before, web) {
   if (AWAY) { toast(t("away.only")); return; }
   const chat = chatHere(), [, path, line] = text.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/s);
   if (!talkReady()) return;
@@ -252,6 +253,12 @@ async function openPressed(text, near, before) {
   if (!isHere(chat)) return;
   const place = got.inside ? got.path : got.full;
   if (got.kind === "dir" && !placeIn(foldersOf(chat), place).folder) { toast(t("file.outside")); return; }
+  if (web && got.kind !== "dir" && isWebPage(got.name)) {
+    let url;
+    try { ({ url } = await api(`files/page?${new URLSearchParams({ root: got.root, path: got.path })}`)); } catch (error) { toast(error instanceof TypeError ? t("down.title") : error.message); return; }
+    if (web === "pane" && paneWorks()) await openWeb(url); else ownTab(url, web === "pane");
+    return;
+  }
   if (!await manage.close()) return;
   side = "work";
   if (got.kind === "dir") work.openFolder(place); else work.openFile(place, Number(line || 0));
@@ -902,17 +909,47 @@ addEventListener("hashchange", (e) => {
   history.replaceState(null, "", `#/window/${windowId}`);   // this window stays with its chat
   toMain(to);
 });
+// Links to websites and web pages in messages and full runs open in the Browser pane.
+const inMessage = (link) => link?.closest("[role=log] .md") ? link : null;
+const plainClick = (e) => e.type !== "click" || (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey);
+const isWebPage = (path) => /\.html?$/i.test(path);
+const pageLink = (link) => inMessage(link) && isWebPage(link.dataset.path.replace(/:\d+(?:-\d+)?$/, "")) ? link : null;
+// Asked once at the start, because the user's own browser only opens a tab while the click is still being handled.
+let paneReady = null;
+const paneWorks = () => !AWAY && !!TOOLS.web && paneReady !== false;
+async function openWeb(url) {
+  if (!talkReady() || !await manage.close()) return;
+  side = "work";
+  work.openAddress(url);
+}
+function ownTab(url, instead) {
+  window.open(url, "_blank", "noopener");
+  if (instead) toast(t("web.noPane"));
+}
 // File paths in messages, full runs and formatted files.
 function followPath(e) {
   const attached = e.type === "click" && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.target.closest?.("a[data-attached]"), chat = attached && openChat();
   // The chat knows where its files are now. Without a project there is no Files pane, and the link opens a tab.
   if (chat?.project && chat.attachments && !AWAY) { e.preventDefault(); openPath(join(chat.attachments, attached.dataset.attached)); return; }
+  const site = e.type === "click" && inMessage(e.target.closest?.("a[href]"));
+  if (site && /^https?:/i.test(site.href)) {
+    if (!plainClick(e)) return;   // the user's own browser, as the link says
+    if (paneWorks()) { e.preventDefault(); openWeb(site.href); } else toast(t("web.noPane"));
+    return;
+  }
   const link = e.target.closest?.("a[data-path]");
   if (!link || (e.type === "keydown" && e.key !== "Enter")) return;
   e.preventDefault();
-  openPath(link.dataset.path, link.closest("[data-dir]")?.dataset.dir);
+  openPath(link.dataset.path, link.closest("[data-dir]")?.dataset.dir, pageLink(link) ? (plainClick(e) ? "pane" : "own") : "");
 }
 addEventListener("click", followPath);
+// The middle button opens a web page from a message in the user's own browser, as it does a link to a website.
+addEventListener("auxclick", (e) => {
+  const link = e.button === 1 && pageLink(e.target.closest?.("a[data-path]"));
+  if (!link) return;
+  e.preventDefault();
+  openPath(link.dataset.path, link.closest("[data-dir]")?.dataset.dir, "own");
+});
 addEventListener("keydown", (e) => {
   if (e.target.closest?.(".screen") && !appKey(e)) return;   // the shell's own keys
   const mod = MAC ? e.metaKey : e.ctrlKey, saving = mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s";
@@ -964,6 +1001,7 @@ if (wanted && !windowId) { history.replaceState(null, "", wanted); followWorker(
 if (windows().length) for (const wait of [300, 600, 900]) setTimeout(() => { callRoll(); drawNotice(); }, wait);
 loadModels(draw);
 loadPlaces();
+if (!AWAY) api("browser").then(({ ok }) => { paneReady = ok; }).catch(() => {});
 if (!AWAY) api("start").then(({ command }) => { startCommand = command; save("command", command); }).catch(() => {});
 else document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(true); });
 // While stationcrew can't be reached, that screen does the trying.

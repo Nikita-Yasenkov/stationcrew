@@ -971,6 +971,44 @@ def get_document(root: str, path: str, v: float) -> FileResponse:
     return FileResponse(full, media_type=kind, headers=SANDBOX)
 
 
+@app.get("/api/browser")
+def get_browser() -> dict:
+    """Whether the Browser pane can start here. Without Chrome or Edge, links open in the user's own browser instead."""
+    try:
+        browser.find_browser()
+    except browser.BrowserError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "error": ""}
+
+
+@app.get("/api/files/page")
+def get_file_page(request: Request, root: str, path: str) -> dict:
+    """The address where the Browser pane opens a web page from one of the user's folders."""
+    return {"url": f"{str(request.base_url).rstrip('/')}/local/{files.page(root, path)}"}
+
+
+# A page runs its scripts, but in a sandbox: its origin is its own, so it can't use this server's API, not even in a browser that is signed in.
+PAGE_SANDBOX = {
+    "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads",
+    # Module scripts and fonts are fetched across origins, which the sandbox makes of the page's own files.
+    "Access-Control-Allow-Origin": "*",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-cache",
+}
+
+
+@app.api_route("/local/{key}/{path:path}", methods=["GET", "HEAD"])
+def get_local_page(key: str, path: str) -> Response:
+    try:
+        full = files.served(key, path)
+    except files.FileError as exc:
+        return Response(str(exc), status_code=404, media_type="text/plain", headers=PAGE_SANDBOX)
+    kind = files.IMAGES.get(full.suffix.lower()) or mimetypes.guess_type(full.name)[0] or "application/octet-stream"
+    if (kind.startswith("text/") or kind in {"application/javascript", "application/json"}) and "charset" not in kind:
+        kind += "; charset=utf-8"
+    return FileResponse(full, media_type=kind, headers=PAGE_SANDBOX)
+
+
 FORM_BYTES = 200_000_000
 
 

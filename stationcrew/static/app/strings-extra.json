@@ -679,6 +679,7 @@
   "web.leave": "Shift+Esc leaves the page",
   "web.loading": "Loading…",
   "web.new": "Enter a web address for the new tab.",
+  "web.noPane": "The Browser can’t open here, so the link opened in a new tab.",
   "web.nth": "Tab {n}: {title}",
   "web.opening": "Opening…",
   "web.page": "Page: {title}",

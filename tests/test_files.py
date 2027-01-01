@@ -230,6 +230,34 @@ class FileTests(unittest.TestCase):
         self.assertEqual(files.open_path(root, "logo.png")["kind"], "image")
         self.assertEqual(files.open_path(root, "data.bin")["kind"], "binary")
 
+    def test_web_pages_are_served_only_from_the_users_folders(self) -> None:
+        patch = mock.patch.object(agents, "STATE_DIR", self.one.parent / "state")  # the key comes from the access token, which must not be the user's own
+        patch.start()
+        self.addCleanup(patch.stop)
+        (self.one / "site" / "css").mkdir(parents=True)
+        (self.one / "site" / "index.html").write_text("<title>Hi</title>", encoding="utf-8")
+        (self.one / "site" / "css" / "a.css").write_text("b{}", encoding="utf-8")
+        (self.one / "page.HTM").write_text("x", encoding="utf-8")
+        # On Windows open_path gives paths with backslashes.
+        key, rest = files.page(str(self.one), str(Path("site", "index.html"))).split("/", 1)
+        self.assertEqual((rest, len(key)), ("site/index.html", 32))
+        self.assertEqual(files.page(str(self.one), "page.HTM"), f"{key}/page.HTM")
+        self.assertNotEqual(files.page_key(self.two), key)
+        # The page's own files come from the same folder, and a folder gives its index.html.
+        self.assertEqual(files.served(key, "site/css/a.css"), (self.one / "site" / "css" / "a.css").resolve())
+        self.assertEqual(files.served(key, "site"), (self.one / "site" / "index.html").resolve())
+        for wrong, path in ((key, "../secret.txt"), (key, "nothing.html"), ("0" * 32, "site/index.html"), (files.page_key(self.one.parent), "secret.txt")):
+            with self.assertRaises(files.FileError, msg=path):
+                files.served(wrong, path)
+        # Only web pages, and only in the user's folders.
+        for root, path in ((str(self.one), "content/views.py"), (str(self.one), "../secret.txt"), (str(self.one.parent), "secret.txt"), (str(self.one), "site")):
+            with self.assertRaises(files.FileError, msg=path):
+                files.page(root, path)
+        # The key stays the same after a restart, and a folder that is no longer the user's is closed.
+        self.assertEqual(files.page_key(self.one), key)
+        with mock.patch.object(agents, "list_folders", return_value={"folders": [{"path": str(self.two)}], "nearby": []}), self.assertRaises(files.FileError):
+            files.served(key, "site/index.html")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -475,6 +475,13 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     if (at) { const next = edit(), pane = next.panes[at[0]]; pane.on = pane.tabs.push(tab) - 1; change(next, { pane: at[0] }); } else open(tab);
     viewOf(tab).focus();
   }
+  // A link from a message: a new tab of the user's, beside the browser tabs on screen, that opens at this address.
+  function openAddress(url) {
+    const page = newPage(), beside = layout.panes.flatMap((pane) => pane.tabs).find((tab) => kindOf(tab) === "web") || "";
+    keepPage(page, { chat: id, url, title: "" });
+    const tab = `web:${page}`, at = placeOf(beside);
+    if (at) { const next = edit(), pane = next.panes[at[0]]; pane.on = pane.tabs.push(tab) - 1; change(next, { pane: at[0] }); } else open(tab);
+  }
   // Without the chat on screen it waits there, like the others the user opened.
   function bringBack(chat, tab, was) { keepPage(restOf(tab), was); if (id === chat) open(tab); }
   // A new terminal in a folder of the project.
@@ -838,7 +845,7 @@ export function workArea({ narrow, onChange, onEmpty, onStop, onFile, onTag, onA
     nameOf: (tab) => infoOf(tab).label,
     // The user asked for a page an agent waits at, and the browser may be in another window.
     where: (tab) => holder(id, tab),
-    addTerminal, addPage,
+    addTerminal, addPage, openAddress,
     // The tab that shows what the agents do.
     showBrowser() { open("web"); },
     wide: () => layout.wide,
