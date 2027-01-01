@@ -10,11 +10,12 @@ import { flowPick } from "./flow-pick.js";
 
 export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam, getFocus, setFocus, place }) {
   const said = new Set();   // the messages that were at least partly spoken
-  let key = "", busy = false, sending = false, skills = [], skillsFor = "", looked = "";
+  let key = "", busy = false, sending = false, skills = [], skillsFor = "", skillsAsked = 0, skillsLoading = false, looked = "";
   const box = el("textarea", { rows: 1, "aria-label": t("chat.box"), placeholder: t("chat.box"), autocomplete: "off" });
   const tags = tagging({ field: box, place, whose: () => key, get: (id = key) => tagsOf(id), set: (next, id = key) => setTags(id, next), redraw: () => list.draw() });
   const list = suggest({ field: box, id: "slash", label: t("tag.suggest"), onUse: changed, sources: [{
     sign: "/",
+    opened: () => loadSkills(true),   // a skill can have been added on disk since
     find: /(?:^|\s)\/([^\s/]*)$/,
     items: (query) => skills.filter((skill) => skill.name.toLowerCase().includes(query.toLowerCase())).map((skill) => ({ text: "/" + skill.name, title: skill.description, parts: () => [el("b", {}, "/" + skill.name), el("span", { class: "mute el" }, skill.description || "")] })),
   }, tags.source] });
@@ -41,12 +42,23 @@ export function composer({ onSend, onStop, onFlows, getModel, setModel, getTeam,
   function ready() { send.disabled = sending || box.disabled || !(box.value.trim() || flow.bare()); }
 
   /* the / list: skills the master's provider has, with those in every folder of the chat's project */
-  async function loadSkills() {
+  // fresh asks again for the same provider and project, unless that answer is still on its way.
+  async function loadSkills(fresh = false) {
     const { root, group } = place(), wanted = new URLSearchParams({ runtime: model.runtime(), project: root, group }).toString();
-    if (AWAY || wanted === skillsFor) return;   // the list at / is not there
+    if (AWAY) return;   // the list at / is not there
+    if (wanted === skillsFor && (!fresh || skillsLoading)) return;
     skillsFor = wanted;
-    try { const found = (await api(`skills?${wanted}`)).skills; if (wanted === skillsFor) { skills = found; list.draw(); } } catch { skillsFor = ""; }
+    const asked = ++skillsAsked;
+    skillsLoading = true;
+    try {
+      const found = (await api(`skills?${wanted}`)).skills;
+      if (asked === skillsAsked) { skills = found; list.draw(); }   // an older answer is stale
+    } catch { if (asked === skillsAsked) skillsFor = ""; }
+    finally { if (asked === skillsAsked) skillsLoading = false; }
   }
+  // Skills installed from a terminal show up once the user is back.
+  addEventListener("focus", () => loadSkills(true));
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") loadSkills(true); });
   function changed() { if (!box.value.trim()) said.delete(key); setDraft(key, box.value); grow(); ready(); }
 
   async function submit() {

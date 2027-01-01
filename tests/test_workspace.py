@@ -3166,6 +3166,47 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.until("document.querySelector('.manage .doc')?.textContent.includes('Read-only')")
         self.assertFalse(await self.js("[...document.querySelectorAll('.manage button')].some(e => e.offsetParent && e.innerText.trim() === 'Edit')"))
 
+    async def test_the_slash_list_shows_a_skill_added_on_disk(self) -> None:
+        shop = self.home / "shop"
+        self.folders.append({"path": str(shop), "pinned": False, "exists": True})
+        shop.mkdir()
+        self.chats = [*self.chats, chat(6, "Fresh skills", str(shop))]
+        offered = "[...document.querySelectorAll('.slash:not([hidden]) [role=option] b')].map(e => e.textContent).join()"
+        clear = "(() => { const e = document.querySelector('.comp textarea'); e.value = ''; e.dispatchEvent(new Event('input', { bubbles: true })); })()"
+        await self.until("[...document.querySelectorAll('.cr')].some(e => e.innerText.includes('Fresh skills'))")
+        await self.open("6")
+        await self.js("document.querySelector('.comp textarea').focus()")
+        await self.type("/")
+        await self.until(f"{offered} === '/review,/release,/test'")
+        await self.js(clear)
+
+        def add(name: str) -> None:
+            (shop / ".claude/skills" / name).mkdir(parents=True)
+            (shop / ".claude/skills" / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: New.\n---\n", encoding="utf-8")
+
+        # Starting a / word asks again, and the open list takes it in.
+        add("fresh")
+        await self.type("/")
+        await self.until(f"{offered} === '/review,/release,/test,/fresh'")
+        await self.js(clear)
+        # So does the slash button.
+        add("later")
+        await self.js("document.querySelector('.comp [aria-label=Commands]').click()")
+        await self.until(f"{offered} === '/review,/release,/test,/fresh,/later'")
+        # Typing on in the same / word doesn't ask again.
+        asked = agents.list_skills.call_count
+        await self.type("la")
+        await self.until(f"{offered} === '/later'")
+        self.assertEqual(agents.list_skills.call_count, asked)
+        await self.js(clear)
+        # Coming back to the tab asks again, for a skill installed from a terminal.
+        await self.js("window.dispatchEvent(new Event('focus'))")
+        for _ in range(80):
+            if agents.list_skills.call_count > asked:
+                break
+            await asyncio.sleep(0.1)
+        self.assertGreater(agents.list_skills.call_count, asked)
+
     async def test_moving_and_copying_skills(self) -> None:
         mine, shop, docs = self.home / "user/.claude/skills", self.home / "shop", self.home / "docs"
         for name in ("tidy", "synced/far"):
