@@ -2,10 +2,11 @@
 import { el, setAttr } from "./util.js";
 
 let count = 0;
-// sources: {sign, find: finds the word before the cursor, items(query): [{text, title, parts, run}], waiting(query), rest()}.
+// sources: {sign, find: finds the word before the cursor, items(query): [{text, title, parts, run}], waiting(query), rest(), opened()}.
+// opened runs each time the list starts showing that source, before its items are asked for.
 // text takes the place of the word. onUse runs after that.
 export function suggest({ field, label, sources, onUse, id = `suggest-${++count}` }) {
-  let at = 0, hidden = true, eager = false, items = [];
+  let at = 0, hidden = true, eager = false, items = [], showing = null;
   const list = el("div", { class: "pop menu slash", id, role: "listbox", "aria-label": label, hidden: true });
   for (const [name, value] of Object.entries({ "aria-autocomplete": "list", "aria-controls": id })) field.setAttribute(name, value);
 
@@ -17,6 +18,9 @@ export function suggest({ field, label, sources, onUse, id = `suggest-${++count}
   function draw() {
     const found = document.activeElement === field && !hidden ? now() : null;
     for (const source of sources) if (source !== found?.source) source.rest?.();
+    const opened = found && found.source !== showing;
+    showing = found?.source || null;
+    if (opened) found.source.opened?.();
     items = found ? found.source.items(found.query) : [];
     if (!found) eager = false;
     else if (eager && !found.source.waiting?.(found.query)) { eager = false; if (items.length) return use(items[0]); }
