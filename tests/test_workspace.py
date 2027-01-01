@@ -923,14 +923,18 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.js("document.querySelectorAll('.cr').length"), 4)
 
     async def test_a_project_shows_its_latest_chats(self) -> None:
-        self.chats = [*self.chats[:2], *(chat(10 + n, f"Docs {n}", "/home/me/docs") for n in range(1, 6))]
-        docs = "[...document.querySelectorAll('.chats section')].find(e => e.querySelector('.fold')?.innerText.includes('docs'))"
+        # A chat without a project can have "" as its folder, as well as none.
+        self.chats = [*self.chats[:2], *(chat(10 + n, f"Docs {n}", "/home/me/docs") for n in range(1, 6)), chat(16, "Loose 1", ""), chat(17, "Loose 2", None)]
+        group = "[...document.querySelectorAll('.chats section')].find(e => e.querySelector('.fold')?.innerText.includes({}))"
+        docs, loose = group.format("'docs'"), group.format("'No project'")
         titles = f"[...{docs}.querySelectorAll('.cr b')].map(e => e.textContent).join()"
         more = f"{docs}.querySelector('.shown')"
         find = "(text => { const f = document.querySelector('.chats input'); f.value = text; f.dispatchEvent(new Event('input')); })"
         await self.until(f"{titles} === 'Docs 1,Docs 2,Docs 3'")
-        self.assertEqual(await self.js(f"[{more}.hidden, {more}.innerText, {more}.ariaLabel, {more}.ariaExpanded]"), [False, "Show 2 more", "Show 2 more chats in docs", "false"])
-        # Another project with only two chats has no button.
+        self.assertEqual(await self.js(f"[{more}.hidden, {more}.innerText, {more}.ariaLabel, {more}.ariaExpanded]"), [False, "Show 2 more", "Show 2 more in docs", "false"])
+        # Groups with two chats have no button, and no project has no button to add folders.
+        self.assertEqual(await self.js(f"[...{loose}.querySelectorAll('.cr b')].map(e => e.textContent).join()"), "Loose 1,Loose 2")
+        self.assertEqual(await self.js(f"[{loose}.querySelector('.shown').hidden, !!{loose}.querySelector('.addf')]"), [True, False])
         self.assertEqual(await self.js("document.querySelectorAll('.chats .shown:not([hidden])').length"), 1)
         # With the keyboard, and the button keeps the focus.
         await self.js(f"window.button = {more}; button.focus()")

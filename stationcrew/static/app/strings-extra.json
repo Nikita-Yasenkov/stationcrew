@@ -391,7 +391,7 @@
   "list.showLess": "Show less",
   "list.showLessIn": "Show only the latest chats in {project}",
   "list.showMore": "Show {n} more",
-  "list.showMoreIn": "Show {n} more chats in {project}",
+  "list.showMoreIn": "Show {n} more in {project}",
   "list.unarchive": "Unarchive",
   "list.unread": "{n} new",
   "manage.leaveBody": "Your changes here will be lost.",

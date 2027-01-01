@@ -54,7 +54,8 @@ function makeGroup(onFold, sign, onFolders, onNew) {
   const name = el("span", { class: "el grow" }), list = el("ul"), first = el("span"), empty = el("li", {}, el("button", { type: "button", class: "ch", onclick: onNew }, icon("plus"), first)), status = el("span", { class: "st", role: "img" }), news = el("span", { class: "news" });
   const head = el("button", { type: "button", class: "fold", onclick: onFold }, icon("chevron-down"), icon(sign), name, news, status);
   // A plus and a folder, because a plus alone means a new chat here.
-  const add = onFolders && iconButton("plus", "", () => onFolders(add), { class: "ib addf" });
+  // Not for chats without a project, whose folder can be "" as well as null.
+  const add = onFolders ? iconButton("plus", "", () => onFolders(add), { class: "ib addf" }) : null;
   add?.append(icon("folder"));
   // The folders of a named project, always in sight. Pressing them opens the window where they can be changed.
   const has = el("button", { type: "button", class: "has", onclick: () => onFolders(has) });
@@ -145,7 +146,7 @@ export function chatList(nav, { onNew, manageButtons, onMenu, onFolders, onProje
     const names = new Map();
     for (const key of new Set(chats.filter((c) => !projectOf(c)).map((c) => c.project ? pathKey(c.project) : ""))) { const n = leaf(key).toLowerCase(); names.set(n, (names.get(n) || 0) + 1); }
     arrange(live, [...byProject].map(([key, group]) => {
-      if (!groups.has(key)) groups.set(key, makeGroup(() => { if (!folded.delete(key)) folded.add(key); save("folded", [...folded]); draw(); }, group.needs ? "message-circle-question-mark" : group.several ? "layers" : "folder", group.path && ((button) => onFolders(group.path, group.several?.id || "", button)), () => onNewIn(projects.find((item) => item.id === group.several.id))));
+      if (!groups.has(key)) groups.set(key, makeGroup(() => { if (!folded.delete(key)) folded.add(key); save("folded", [...folded]); draw(); }, group.needs ? "message-circle-question-mark" : group.several ? "layers" : "folder", group.path ? ((button) => onFolders(group.path, group.several?.id || "", button)) : null, () => onNewIn(projects.find((item) => item.id === group.several.id))));
       const twin = names.get(leaf(key).toLowerCase()) > 1;
       const label = group.needs ? t("st.ask") : group.several ? group.several.name : !group.path ? t("list.noProject") : twin ? parts(group.path).slice(-2).join("/") : leaf(group.path);
       groups.get(key).draw(label, group.several ? group.several.folders.map((item) => item.path).join("\n") : group.path, group.chats, !!words || group.needs || !folded.has(key), rowFor, group.several?.folders, words || group.needs ? {} : shortList(key, group.chats));
