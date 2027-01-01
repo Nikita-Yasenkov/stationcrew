@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
 
 from stationcrew import agents  # noqa: E402
 from stationcrew import programs  # noqa: E402
+from stationcrew import server  # noqa: E402
 from stationcrew import skills  # noqa: E402
 from stationcrew import team  # noqa: E402
 
@@ -257,6 +258,68 @@ class SkillTests(unittest.TestCase):
             prompt = agents.role_prompt({**agent, "cwd": self.docs}, "x")
             self.assertRegex(prompt, r"Available skills: [^.]*publish")
             self.assertNotIn("Skills in other folders", prompt)
+
+    # --- the list at / ---
+
+    def write(self, path: str, data: dict) -> None:
+        file = self.home / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps(data), encoding="utf-8")
+
+    def at_slash(self, runtime: str, project: Path | None = None) -> list[str]:
+        with mock.patch.object(agents, "current_project", return_value=None):
+            return [item["name"] for item in server.get_skills(runtime, str(project or ""))["skills"]]
+
+    def test_a_linked_skill_is_found_like_any_other(self) -> None:
+        # Its files are in the user's own repository, and every place where providers look only has a link.
+        real = self.make("repo/skills/studio")
+        for path in (".agents/skills/studio", ".claude/skills/studio", "work/shop/.claude/skills/studio-2"):
+            (self.home / path).parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(real, self.home / path, target_is_directory=True)
+            except OSError:
+                self.skipTest("links need a permission here")
+        for runtime in ("claude", "codex", "cursor"):
+            self.assertIn("studio", [item["name"] for item in agents.list_skills(runtime, str(self.shop))])
+            self.assertEqual(self.at_slash(runtime).count("studio"), 1)
+        (self.home / ".claude/skills/gone").symlink_to(self.home / "nowhere", target_is_directory=True)
+        self.assertIn("studio", self.at_slash("claude"))
+
+    def test_the_slash_menu_has_the_skills_of_claudes_plugins(self) -> None:
+        for path in ("plug/deprecated/old", "off/skills/hidden", ".claude/plugins/synced/me/office/skills/debug", ".claude/plugins/synced/me/cloud/skills/cloud"):
+            self.make(path)
+        (self.home / "plug/commands").mkdir()
+        (self.home / "plug/commands/refund.md").write_text("---\ndescription: Pays back.\n---\n", encoding="utf-8")
+        # Claude Code calls the skills after the name in here, not after the one in the market.
+        self.write("plug/.claude-plugin/plugin.json", {"name": "till"})
+        self.write(".claude/plugins/installed_plugins.json", {"plugins": {f"{name}@market": [{"installPath": str(self.home / folder)}] for name, folder in (("shop", "plug"), ("off", "off"))}})
+        self.write(".claude/settings.json", {"enabledPlugins": {"shop@market": True, "off@market": False}})
+        # The user's own come first. cloud came twice from claude.ai, by itself and as a plugin.
+        self.assertEqual(self.at_slash("claude"), ["cloud", "mine", "office:debug", "till:pay", "till:refund"])
+        self.assertEqual(self.at_slash("codex"), [])
+        # A project can switch plugins on and off.
+        self.write("work/shop/.claude/settings.json", {"enabledPlugins": {"off@market": True, "office@synced": False}})
+        self.assertEqual(self.at_slash("claude", self.shop), ["cloud", "mine", "off:hidden", "till:pay", "till:refund"])
+        self.write("work/shop/.claude/settings.local.json", {"enabledPlugins": {"shop@market": False}})
+        self.assertEqual(self.at_slash("claude", self.shop), ["cloud", "mine", "off:hidden"])
+        # Claude Code tells its agents about them by itself.
+        self.assertEqual([item["name"] for item in agents.list_skills("claude", str(self.shop))], ["cloud", "mine"])
+        (self.home / ".claude/settings.json").write_text("{broken", encoding="utf-8")
+        self.assertEqual(self.at_slash("claude"), ["cloud", "mine", "office:debug"])
+
+    def test_the_slash_menu_has_what_codex_brings_along(self) -> None:
+        for path in (".codex/skills/.system/imagegen", ".codex/skills/tidy", *(f".codex/plugins/cache/open/pdf/{version}/skills/{name}" for version, name in (("1", "old"), ("2", "pdf"))), ".codex/plugins/cache/open/unused/1/skills/unused"):
+            self.make(path)
+        os.utime(self.home / ".codex/plugins/cache/open/pdf/1", (1, 1))
+        (self.home / ".codex/config.toml").write_text('[plugins."pdf@open"]\nenabled = true\n[plugins."unused@open"]\nenabled = false\n', encoding="utf-8")
+        self.assertEqual(self.at_slash("codex"), ["imagegen", "pdf:pdf", "tidy"])
+
+    def test_the_slash_menu_has_what_cursor_reads(self) -> None:
+        for path in (".cursor/plugins/cache/public/vercel/abc/skills/deploy", ".cursor/plugins/cache/public/vercel/abc/skills/deploy/more/inner", ".cursor/plugins/local/own/skills/draft", "work/shop/.claude/skills/stock"):
+            self.make(path)
+        self.write(".claude/settings.json", {"enabledPlugins": {"shop@market": True}})
+        self.assertEqual(self.at_slash("cursor"), ["canvas", "cloud", "deploy", "draft", "mine", "pay"])
+        self.assertEqual(self.at_slash("cursor", self.shop), ["canvas", "cloud", "deploy", "draft", "mine", "pay", "stock"])
 
     def test_an_agent_starts_after_its_skill_was_moved(self) -> None:
         cwd = self.home / "app/workspace/dev"
