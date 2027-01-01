@@ -1,6 +1,12 @@
 // The chat list: every chat, grouped by project. Rows are kept and updated in place.
 import { t, el, icon, iconButton, setText, setAttr, arrange, clock, leaf, parts, agentName, plain, load, save, AWAY } from "./util.js";
 import { showStatus, chatStatus, needsYou, pastShifts, questions, questionText, held, silent, silentText, signs, signText, pagesOf, pageText } from "./status.js";
+import { hearStorage } from "./link.js";
+
+// How many of its latest chats a project shows until the user asks for the rest.
+const LATEST = 3;
+// Chats that are always in sight: they ask something, failed or work.
+const URGENT = ["ask", "sign", "fail", "run"];
 
 const newsText = (n) => n ? t("list.unread", { n }) : "";
 const pathKey = (path) => (/^([a-z]:|\\\\)/i.test(path) ? path.toLowerCase() : path).replaceAll("\\", "/");
@@ -52,9 +58,12 @@ function makeGroup(onFold, sign, onFolders, onNew) {
   add?.append(icon("folder"));
   // The folders of a named project, always in sight. Pressing them opens the window where they can be changed.
   const has = el("button", { type: "button", class: "has", onclick: () => onFolders(has) });
-  let had = "";
-  const box = el("section", {}, el("div", { class: "row grp" }, el("h2", { class: "grow" }, head), add || ""), has, list);
-  return Object.assign(box, { draw(label, path, chats, open, rowFor, folders) {
+  let had = "", onMore = null;
+  // Below the latest chats: the others, or fewer again.
+  const more = el("button", { type: "button", class: "shown", hidden: true, onclick: () => onMore?.() });
+  const box = el("section", {}, el("div", { class: "row grp" }, el("h2", { class: "grow" }, head), add || ""), has, list, more);
+  // chats: all of the project's, for its marks. seen: those in the list. rest: how many the short list leaves out; none without a limit.
+  return Object.assign(box, { draw(label, path, chats, open, rowFor, folders, { seen = chats, rest = 0, expanded = false, onMore: toggle = null } = {}) {
     if (add) for (const name of ["aria-label", "title"]) setAttr(add, name, t(sign === "layers" ? "folders.menu" : "folders.addTo", { project: label }));
     const key = JSON.stringify([label, folders]);
     has.hidden = !folders || !open;
@@ -67,19 +76,27 @@ function makeGroup(onFold, sign, onFolders, onNew) {
     setAttr(head, "title", path || label);
     setAttr(head, "aria-expanded", open);
     setAttr(list, "aria-label", label);
-    const kinds = chats.map(chatStatus), urgent = ["ask", "sign", "fail", "run"].find((kind) => kinds.includes(kind));
+    const kinds = chats.map(chatStatus), urgent = URGENT.find((kind) => kinds.includes(kind));
     status.hidden = open || !urgent;
     setText(news, open ? "" : newsText(chats.reduce((sum, chat) => sum + chat.unread, 0)));
     if (urgent) showStatus(status, urgent);
     list.hidden = !open;
     setText(first, t("folders.newChat", { project: label }));
-    arrange(list, !open ? [] : chats.length ? chats.map(rowFor) : [empty]);
+    arrange(list, !open ? [] : seen.length ? seen.map(rowFor) : [empty]);
+    onMore = toggle;
+    more.hidden = !open || !rest;
+    setText(more, expanded ? t("list.showLess") : t("list.showMore", { n: rest }));
+    setAttr(more, "aria-label", t(expanded ? "list.showLessIn" : "list.showMoreIn", { n: rest, project: label }));
+    setAttr(more, "aria-expanded", expanded);
   } });
 }
 
 export function chatList(nav, { onNew, manageButtons, onMenu, onFolders, onProject, onNewIn }) {
   const rows = new Map(), groups = new Map();
   const folded = new Set(load("folded") || []);
+  // Projects that show all their chats, not only the latest. Other tabs follow along.
+  let expanded = new Set(load("expanded") || []);
+  hearStorage("expanded", () => { expanded = new Set(load("expanded") || []); draw(); });
   let projects = [], chats = [], current = "", showOld = false;
   const find = el("input", { class: "in", type: "search", "aria-label": t("list.find"), placeholder: t("list.find"), oninput: draw });
   const none = el("p", { class: "mute none", role: "status" });
@@ -101,6 +118,13 @@ export function chatList(nav, { onNew, manageButtons, onMenu, onFolders, onProje
     const row = rows.get(chat.id);
     row.draw(chat, chat.id === current);
     return row;
+  }
+  // A project's latest chats, newest first as they come, and those that stay in sight: the open one, and any that asks, failed or works.
+  function shortList(key, all) {
+    const short = all.filter((chat, i) => i < LATEST || chat.id === current || URGENT.includes(chatStatus(chat)));
+    const rest = all.length - short.length, open = rest > 0 && expanded.has(key);
+    const onMore = () => { if (!expanded.delete(key)) expanded.add(key); save("expanded", [...expanded]); draw(); };
+    return { seen: open ? all : short, rest, expanded: open, onMore };
   }
   function draw() {
     const words = find.value.trim().toLowerCase();
@@ -124,7 +148,7 @@ export function chatList(nav, { onNew, manageButtons, onMenu, onFolders, onProje
       if (!groups.has(key)) groups.set(key, makeGroup(() => { if (!folded.delete(key)) folded.add(key); save("folded", [...folded]); draw(); }, group.needs ? "message-circle-question-mark" : group.several ? "layers" : "folder", group.path && ((button) => onFolders(group.path, group.several?.id || "", button)), () => onNewIn(projects.find((item) => item.id === group.several.id))));
       const twin = names.get(leaf(key).toLowerCase()) > 1;
       const label = group.needs ? t("st.ask") : group.several ? group.several.name : !group.path ? t("list.noProject") : twin ? parts(group.path).slice(-2).join("/") : leaf(group.path);
-      groups.get(key).draw(label, group.several ? group.several.folders.map((item) => item.path).join("\n") : group.path, group.chats, !!words || group.needs || !folded.has(key), rowFor, group.several?.folders);
+      groups.get(key).draw(label, group.several ? group.several.folders.map((item) => item.path).join("\n") : group.path, group.chats, !!words || group.needs || !folded.has(key), rowFor, group.several?.folders, words || group.needs ? {} : shortList(key, group.chats));
       return groups.get(key);
     }));
     const archived = shown.filter((c) => c.archived), open = showOld || !!words;
