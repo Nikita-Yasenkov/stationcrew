@@ -922,6 +922,47 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await self.js(f"{head}.click()")
         self.assertEqual(await self.js("document.querySelectorAll('.cr').length"), 4)
 
+    async def test_a_project_shows_its_latest_chats(self) -> None:
+        # A chat without a project can have "" as its folder, as well as none.
+        self.chats = [*self.chats[:2], *(chat(10 + n, f"Docs {n}", "/home/me/docs") for n in range(1, 6)), chat(16, "Loose 1", ""), chat(17, "Loose 2", None)]
+        group = "[...document.querySelectorAll('.chats section')].find(e => e.querySelector('.fold')?.innerText.includes({}))"
+        docs, loose = group.format("'docs'"), group.format("'No project'")
+        titles = f"[...{docs}.querySelectorAll('.cr b')].map(e => e.textContent).join()"
+        more = f"{docs}.querySelector('.shown')"
+        find = "(text => { const f = document.querySelector('.chats input'); f.value = text; f.dispatchEvent(new Event('input')); })"
+        await self.until(f"{titles} === 'Docs 1,Docs 2,Docs 3'")
+        self.assertEqual(await self.js(f"[{more}.hidden, {more}.innerText, {more}.ariaLabel, {more}.ariaExpanded]"), [False, "Show 2 more", "Show 2 more in docs", "false"])
+        # Groups with two chats have no button, and no project has no button to add folders.
+        self.assertEqual(await self.js(f"[...{loose}.querySelectorAll('.cr b')].map(e => e.textContent).join()"), "Loose 1,Loose 2")
+        self.assertEqual(await self.js(f"[{loose}.querySelector('.shown').hidden, !!{loose}.querySelector('.addf')]"), [True, False])
+        self.assertEqual(await self.js("document.querySelectorAll('.chats .shown:not([hidden])').length"), 1)
+        # With the keyboard, and the button keeps the focus.
+        await self.js(f"window.button = {more}; button.focus()")
+        await self.browser.press(self.tab, "Enter")
+        await self.until(f"{titles} === 'Docs 1,Docs 2,Docs 3,Docs 4,Docs 5'")
+        self.assertEqual(await self.js(f"[{more}.innerText, {more}.ariaExpanded, document.activeElement === button && button === {more}]"), ["Show less", "true", True])
+        # It stays so after a reload.
+        await self.browser.navigate(self.tab, self.address)
+        await self.until(f"{titles} === 'Docs 1,Docs 2,Docs 3,Docs 4,Docs 5'")
+        await self.js(f"{more}.click()")
+        await self.until(f"{titles} === 'Docs 1,Docs 2,Docs 3'")
+        self.assertEqual(await self.js("localStorage['stationcrew.expanded']"), "[]")
+        # A search shows every match, without a button.
+        await self.js(f"{find}('docs')")
+        await self.until(f"{titles} === 'Docs 1,Docs 2,Docs 3,Docs 4,Docs 5' && {more}.hidden")
+        await self.js(f"{find}('')")
+        await self.until(f"{titles} === 'Docs 1,Docs 2,Docs 3'")
+        # The open chat and one that works stay in sight, and don't count.
+        await self.open("14")
+        await self.until(f"{titles} === 'Docs 1,Docs 2,Docs 3,Docs 4' && {more}.innerText === 'Show 1 more'")
+        self.working["15"] = {"who": "master", "since": datetime.now(timezone.utc).isoformat(), "note": "", "queued": False, "all": [{"who": "master"}]}
+        await self.until(f"{titles} === 'Docs 1,Docs 2,Docs 3,Docs 4,Docs 5' && {more}.hidden")
+        # A folded project has no button.
+        self.working.pop("15")
+        await self.until(f"!{more}.hidden")
+        await self.js(f"{docs}.querySelector('.fold').click()")
+        await self.until(f"{titles} === '' && {more}.hidden")
+
     def ask(self, number: str, question: str, *options: str) -> None:
         with chats.LOCK:
             self.working.pop(number, None)

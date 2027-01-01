@@ -95,6 +95,9 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .fold:focus-visible { outline-offset: -2px; }
 .fold > svg { width: 15px; height: 15px; color: var(--icon); }
 .fold[aria-expanded=false] > svg:first-child { transform: rotate(-90deg); }
+.shown { min-height: 28px; margin: 0 0 4px; padding: 0 10px 0 38px; border: 0; border-radius: 6px; background: none; font-size: 13px; color: var(--mute); text-align: left; }
+.shown:hover { background: var(--hover); color: var(--ink); }
+.shown:focus-visible { outline-offset: -2px; }
 .cr { position: relative; content-visibility: auto; contain-intrinsic-size: auto 56px; }
 .ch { min-height: 52px; display: flex; gap: 10px; align-items: flex-start; padding: 7px 10px; border-radius: 8px; }
 .ch:hover { background: var(--hover); }
