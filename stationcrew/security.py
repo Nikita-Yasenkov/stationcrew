@@ -86,6 +86,10 @@ async def guard(request: Request, call_next) -> Response:
     # A website can point its own domain at 127.0.0.1; its Host header gives it away.
     if not _host_is_local(request.headers.get("host", "")):
         return JSONResponse(status_code=403, content={"detail": "This server only answers on this computer."})
+    if request.url.path.startswith("/local/") and request.method in {"GET", "HEAD"}:
+        # Web pages from the user's folders, for the Browser pane, whose Chrome isn't signed in. The key in the address opens one folder and nothing else.
+        # Their sandbox gives them an origin of their own, so even their requests for their own files come from "another site".
+        return await call_next(request)
     if _from_other_site(request):
         return JSONResponse(status_code=403, content={"detail": "Requests from other websites are blocked."})
     if request.url.path.startswith("/mcp/"):

@@ -74,6 +74,36 @@ class ServerAccessTests(unittest.TestCase):
         for host in ("evil.example:8765", "127.0.0.1.evil.example", "", "[bad"):
             self.assertEqual(self.change(host=host), 403, host)
 
+    def test_web_pages_from_the_users_folders_are_sandboxed(self) -> None:
+        folder = self.state / "site"
+        (folder / "js").mkdir(parents=True)
+        (folder / "index.html").write_text("<title>Shop</title><script type=module src=js/app.js></script>", encoding="utf-8")
+        (folder / "js" / "app.js").write_text("fetch('/api/chats')", encoding="utf-8")
+        listed = {"folders": [{"path": str(folder)}], "nearby": []}
+        with mock.patch.object(agents, "list_folders", return_value=listed):
+            # Only the signed-in page may ask for the address.
+            self.assertEqual(self.client.get("/api/files/page", params={"root": str(folder), "path": "index.html"}).status_code, 401)
+            self.sign_in()
+            url = self.client.get("/api/files/page", params={"root": str(folder), "path": "index.html"}).json()["url"]
+            self.assertTrue(url.startswith(f"{HERE}/local/"), url)
+            self.assertEqual(self.client.get("/api/files/page", params={"root": str(folder), "path": "js/app.js"}).status_code, 400)
+            # The Browser pane's Chrome isn't signed in, and the sandbox sends its own files' requests from the origin "null".
+            self.client.cookies.clear()
+            page = self.client.get(url)
+            self.assertEqual((page.status_code, page.headers["content-type"]), (200, "text/html; charset=utf-8"))
+            self.assertIn("sandbox allow-scripts", page.headers["content-security-policy"])
+            self.assertNotIn("allow-same-origin", page.headers["content-security-policy"])
+            script = self.client.get(url.replace("index.html", "js/app.js"), headers={"origin": "null", "sec-fetch-site": "cross-site"})
+            self.assertEqual((script.status_code, script.headers["access-control-allow-origin"]), (200, "*"))
+            self.assertEqual(self.client.get(url.rsplit("/", 1)[0] + "/").text, page.text)
+            # Nothing else: not outside the folder, not with another key, not for another computer's name, and not the API.
+            self.assertEqual(self.client.get(url.replace("index.html", "..%2F..%2Ftoken")).status_code, 404)
+            self.assertEqual(self.client.get(f"{HERE}/local/{'0' * 32}/index.html").status_code, 404)
+            self.assertEqual(self.client.get(url, headers={"host": "evil.example:8765"}).status_code, 403)
+            self.assertEqual(self.client.post(url).status_code, 401)
+            self.sign_in()
+            self.assertEqual(self.client.get("/api/chats", headers={"origin": "null"}).status_code, 403)
+
     def test_token_is_kept_and_never_empty(self) -> None:
         first = security.token()
         self.assertEqual(security.token(), first)

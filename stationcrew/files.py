@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+import hmac
 import mmap
 import os
 import threading
@@ -20,6 +21,7 @@ from . import edits
 from . import office
 from . import paragraphs
 from . import programs
+from . import security
 from . import team
 from . import unpack
 
@@ -549,3 +551,37 @@ def image(root: str, path: str) -> tuple[Path, str]:
     if not kind or not full.is_file():
         raise FileError("That is not an image.")
     return full, kind
+
+
+# --- web pages from the user's folders, for the Browser pane ---
+PAGES = (".html", ".htm")
+
+
+def page_key(base: Path) -> str:
+    """The part of a page's address that opens one folder. Only this server can make it, and it stays the same after a restart."""
+    return hmac.new(security.token().encode(), os.path.normcase(str(base.resolve())).encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def page(root: str, path: str) -> str:
+    """Where the Browser pane opens a web page of the user's: "<key>/<path in the folder>". root is a folder that open_path returned."""
+    wanted = Path(root).resolve()
+    base = next((item.resolve() for item in _known() if item.is_dir() and item.resolve() == wanted), None)
+    if base is None:
+        raise FileError(f"This is not one of your folders: {root}")
+    full = _inside(base, path)
+    if full.suffix.lower() not in PAGES or not full.is_file():
+        raise FileError("Only a web page can be opened in the browser.")
+    return f"{page_key(base)}/{full.relative_to(base).as_posix()}"
+
+
+def served(key: str, path: str) -> Path:
+    """A file that a page opened this way uses: the page itself, or its pictures, styles and scripts in the same folder."""
+    base = next((found for item in _known() if item.is_dir() and hmac.compare_digest(page_key(found := item.resolve()), key)), None)
+    if base is None:
+        raise FileError("This page is no longer in one of your folders.")
+    full = _inside(base, path)
+    if full.is_dir():
+        full = full / "index.html"
+    if not full.is_file():
+        raise FileError(f"{full.name} was not found.")
+    return full

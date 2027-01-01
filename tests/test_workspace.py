@@ -1598,6 +1598,77 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(1)
         self.assertEqual(await self.js(self.TABS), ["one.txt", "guide.md*"])
 
+    async def test_links_in_messages_open_in_the_browser_pane(self) -> None:
+        class Site(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<title>Orders</title>")
+
+            def log_message(self, *_: Any) -> None:
+                pass
+
+        site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        root = self.shop()
+        (root / "site").mkdir()
+        # Its style comes from the same folder, and its script can't reach stationcrew's API.
+        (root / "site" / "index.html").write_text("<link rel=stylesheet href=look.css><script>fetch('/api/chats').then(r => r.status, () => 'blocked').then(s => { document.title = 'Local ' + s + ' ' + getComputedStyle(document.body).color; })</script><body>Hi", encoding="utf-8")
+        (root / "site" / "look.css").write_text("body { color: rgb(1, 2, 3) }", encoding="utf-8")
+        orders = f"http://127.0.0.1:{site.server_address[1]}/orders"
+        # A Windows path such as C:\...\index.html comes as a link to the file.
+        self.write("1", [("user", "you", "Go"), ("reply", "master", f"See [the orders]({orders}), `site/index.html`, [the same]({(root / 'site' / 'index.html').as_uri()}), [mail](mailto:shop@example.com) and `one.txt`.")])
+        await self.size(1440)
+        await self.open("1")
+        link = "[...document.querySelectorAll('.log a')].find(e => e.textContent === {})"
+        press = f"((text, more = {{}}) => ({link.format('text')}).dispatchEvent(new MouseEvent(more.type || 'click', {{ bubbles: true, cancelable: true, button: 0, ...more }})))"
+        # What the page would have done itself, and what it opened in the user's own browser.
+        # The tests' own code runs beside the page's, which has its own window.open.
+        opened = "(document.documentElement.dataset.opened || '').split(' ').filter(Boolean)"
+
+        async def watch() -> None:
+            await self.js("window.kept = []; addEventListener('click', (e) => { if (e.target.closest('.log a')) { kept.push(!e.defaultPrevented); e.preventDefault(); } })")
+            stub = "delete document.documentElement.dataset.opened; window.open = (url) => { const all = document.documentElement.dataset; all.opened = `${all.opened || ''} ${url}`; }"
+            await self.browser.cdp.send("Runtime.evaluate", {"expression": stub}, self.tab.session)
+
+        await watch()
+        # Ctrl+click and mail stay with the user's browser.
+        await self.js(f"{press}('the orders', {{ ctrlKey: true }}); {press}('mail')")
+        self.assertEqual(await self.js("kept"), [True, True])
+        self.assertFalse(await self.js("!!document.querySelector('.web')"))
+        await self.js(f"{press}('the orders')")
+        await self.until("document.querySelector('canvas')?.getAttribute('aria-label') === 'Page: Orders'", 30)
+        self.assertEqual(await self.js("kept.at(-1)"), False)
+        await self.until(f"{self.TABS}.join() === 'Orders*'")
+        # A web page from the project opens from stationcrew, beside it.
+        await self.js(f"{press}('site/index.html')")
+        await self.until(f"{self.TABS}.join() === 'Orders,Local blocked rgb(1, 2, 3)*'", 30)
+        self.assertTrue(await self.js(f"document.querySelector('.addr input:not([hidden])') && [...document.querySelectorAll('.addr input')].some(e => e.offsetParent && e.value.startsWith('{self.address}local/') && e.value.endsWith('/site/index.html'))"))
+        await self.js(f"{press}('the same')")
+        await self.until(f"{self.TABS}.join() === 'Orders,Local blocked rgb(1, 2, 3),Local blocked rgb(1, 2, 3)*'", 30)
+        # Other files still open in the file viewer.
+        await self.js(f"{press}('one.txt')")
+        await self.until(f"{self.TEXT}.includes('One <b>1</b>')")
+        # Ctrl+click and the middle button open the web page in the user's own browser.
+        await self.js(f"{press}('site/index.html', {{ ctrlKey: true }}); {press}('the same', {{ type: 'auxclick', button: 1 }})")
+        await self.until(f"{opened}.length === 2")
+        self.assertTrue(all(url.startswith(f"{self.address}local/") and url.endswith("/site/index.html") for url in await self.js(opened)))
+        self.assertEqual(await self.js("document.querySelectorAll('.toast').length"), 0)
+        # Without Chrome or Edge, both open there, and a note says why.
+        with mock.patch.object(browser, "find_browser", side_effect=browser.BrowserError("No Chrome")):
+            await self.reload()
+            await self.until("document.querySelector('.log a')")
+            await asyncio.sleep(0.5)  # the page asks whether the browser works just after it opened
+        await watch()
+        await self.js(f"{press}('the orders')")
+        self.assertEqual(await self.js("kept"), [True])
+        await self.until("document.querySelector('.toast')?.innerText.includes('The Browser can’t open here')")
+        await self.js(f"{press}('site/index.html')")
+        await self.until(f"{opened}.length === 1")
+
     async def test_files_open_from_replies(self) -> None:
         root = self.shop()
         await self.size(1440)
