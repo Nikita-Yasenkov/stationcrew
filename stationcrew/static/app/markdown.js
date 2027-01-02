@@ -1,7 +1,8 @@
 // Agents write Markdown, and may repeat text from web pages. Only plain formatting reaches the page.
 import { Marked } from "./lib/marked.js";
 import DOMPurify from "./lib/dompurify.js";
-import { esc } from "./util.js";
+import { esc, t, el, iconButton, copy } from "./util.js";
+import { toast } from "./toast.js";
 
 const TYPES = "md|mdc|txt|py|js|mjs|cjs|jsx|ts|tsx|json|jsonl|html|css|scss|toml|yaml|yml|ini|cfg|conf|log|sql|sh|ps1|cmd|bat|csv|tsv|xml|rst|go|rs|java|kt|swift|cs|cpp|c|h|php|rb|vue|svelte|lock|env|png|jpe?g|gif|webp|avif|svg|ico|pdf";
 const PATH = new RegExp(`^(?:(?:[A-Za-z]:[\\\\/])?[\\w.@()\\[\\] \\\\/+-]*[\\w\\])]\\.(?:${TYPES})(?::\\d+(?:-\\d+)?)?|[A-Za-z]:[\\\\/][\\w.@ \\\\/+-]+|[\\w.@-]+(?:[\\\\/][\\w.@-]+)*[\\\\/])$`, "i");
@@ -58,6 +59,11 @@ export function markdown(text) {
     scroll.tabIndex = 0;   // so the keyboard can scroll it
     wide.replaceWith(scroll);
     scroll.append(wide);
+    if (wide.nodeName !== "PRE") continue;
+    // The button sits outside the part that scrolls, so it stays in the corner.
+    const block = el("div", { class: "code" });
+    scroll.replaceWith(block);
+    block.append(scroll, iconButton("copy", t("code.copy"), async () => toast(t(await copy(wide.textContent) ? "toast.copied" : "toast.noCopy"))));
   }
   return box;
 }

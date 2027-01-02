@@ -3,7 +3,7 @@ import { t, el, icon, load, save, leaf } from "./util.js";
 import { markdown } from "./markdown.js";
 import { tell, hear, hearStorage } from "./link.js";
 
-const synth = window.speechSynthesis, MOST = 900, LIST = 5, BLOCKS = "p, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, hr, .wide";
+const synth = window.speechSynthesis, MOST = 900, LIST = 5, BLOCKS = "p, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, hr, .wide, .code";
 export const WAYS = ["never", "spoken", "always"];
 export const way = () => WAYS.includes(load("aloud")) ? load("aloud") : "never";
 export const setWay = (value) => { save("aloud", value); if (value === "never") hush(); };
@@ -32,7 +32,7 @@ export function wordsOf(text) {
       if (!part.matches?.(BLOCKS)) { line += part.nodeName === "BR" ? " " : part.textContent; continue; }
       over();
       const points = part.matches("ul, ol") ? part.querySelectorAll("li").length : 0;
-      if (part.matches(".wide")) add(t(part.querySelector("table") ? "aloud.table" : "aloud.code"));
+      if (part.matches(".wide, .code")) add(t(part.querySelector("table") ? "aloud.table" : "aloud.code"));
       else if (points > LIST) add(t("aloud.list", { n: points }));
       else walk(part);
     }

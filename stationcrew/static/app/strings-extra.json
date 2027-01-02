@@ -109,6 +109,7 @@
   "cmd.resetTitle": "Reset all commands?",
   "cmd.usage": "Usage",
   "cmd.usageNote": "How to write it, such as HANDOFF <agent>.",
+  "code.copy": "Copy code",
   "computer.always": "As long as a worker is on",
   "computer.asleep": "No",
   "computer.awake": "Stay awake for workers",
