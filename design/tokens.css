@@ -7,9 +7,9 @@
   --on: light-dark(#dededc, #3a3a38);
   --line: light-dark(#d4d4d4, #3a3a38);
   --edge: light-dark(#858585, #7f7f7b);
-  --ink: light-dark(#1c1c1c, #ececea);
-  --mute: light-dark(#5c5c5c, #a9a9a5);
-  --icon: light-dark(#3d3d3d, #cfcfcb);
+  --ink: light-dark(#1c1c1c, #d2d2ce);
+  --mute: light-dark(#5c5c5c, #a4a4a0);
+  --icon: light-dark(#3d3d3d, #b9b9b5);
   --run: light-dark(#1d5fd1, #84b4ff);
   --ask: light-dark(#a84300, #ffa868);
   --bad: light-dark(#b3261e, #ff958c);
