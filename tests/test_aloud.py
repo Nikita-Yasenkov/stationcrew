@@ -166,6 +166,34 @@ class AloudTests(test_dictation.DictationTests):
         self.assertLess(sum(map(len, long)), 1000)
         self.assertEqual(await words(""), [])
 
+    async def test_code_blocks_have_a_copy_button(self) -> None:
+        await self.open("3")
+        code = "echo " + "long " * 80 + "\nls <dir>\n"
+        self.answer("3", f"Run:\n\n```sh\n{code}```\n\n| a | b |\n|---|---|\n| 1 | 2 |")
+        block, button = "document.querySelector('.log .md .code')", "document.querySelector('.log .md .code > .ib')"
+        await self.until(button)
+        # Only code gets one, and its label is not in the message's text.
+        self.assertEqual(await self.js("document.querySelectorAll('.log .md .ib').length"), 1)
+        self.assertEqual(await self.js(f"{button}.ariaLabel"), "Copy code")
+        self.assertNotIn("Copy", await self.js("document.querySelector('.log .md').textContent"))
+        self.assertEqual(await self.js(f"getComputedStyle({button}).userSelect"), "none")
+        # It can be seen without pointing at it, on top of the code.
+        self.assertGreater(await self.js(f"+getComputedStyle({button}).opacity"), 0.4)
+        self.assertTrue(await self.js(f"(r => document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('button') === {button})({button}.getBoundingClientRect())"))
+        # It stays in the corner while the code scrolls sideways.
+        corner = f"Math.round({block}.getBoundingClientRect().right - {button}.getBoundingClientRect().right)"
+        before = await self.js(corner)
+        await self.js(f"{block}.querySelector('.wide').scrollLeft = 300")
+        self.assertGreater(await self.js(f"{block}.querySelector('.wide').scrollLeft"), 0)
+        self.assertEqual(await self.js(corner), before)
+        await self.page("navigator.clipboard.writeText = async (text) => { window.copied = text; }; 1")
+        await self.tap(button)
+        await self.until(f"{self.TOAST}.includes('Copied')")
+        self.assertEqual(await self.page("window.copied"), code)
+        await self.page("navigator.clipboard.writeText = async () => { throw new Error('no'); }; 1")
+        await self.tap(button)
+        await self.until(f"{self.TOAST}.includes('Select the text to copy it')")
+
     async def test_choosing_in_settings(self) -> None:
         await self.manage("Settings", "Voice")
         chosen = "document.querySelector('.manage .seg [aria-pressed=true]').innerText.trim()"

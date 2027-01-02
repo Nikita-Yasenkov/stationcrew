@@ -160,6 +160,12 @@ li > button.ch { width: 100%; min-height: 36px; border: 0; background: none; tex
 .md .wide { overflow-x: auto; }
 .md pre { margin: 0; width: max-content; min-width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--chrome); }
 .md pre code { padding: 0; background: none; overflow-wrap: normal; }
+/* The copy button of a code block: always there and solid, so code doesn't show through; its icon is clearer when pointed at or focused. */
+.md .code { position: relative; }
+.md .code > .ib { position: absolute; z-index: 1; top: 5px; right: 5px; width: 26px; height: 26px; border: 1px solid var(--line); background: var(--chrome); color: var(--mute); user-select: none; -webkit-user-select: none; }
+.md .code:hover > .ib, .md .code:focus-within > .ib { color: var(--icon); }
+.md .code > .ib:hover { background: var(--hover); color: var(--ink); }
+@media (hover: none) { .md .code > .ib { color: var(--icon); } }
 .md table { border-collapse: collapse; }
 .md th, .md td { border: 1px solid var(--line); padding: 5px 10px; text-align: left; }
 .md blockquote { margin: 10px 0 0; padding-left: 12px; border-left: 3px solid var(--line); color: var(--mute); }
