@@ -298,8 +298,9 @@ class WorkerPageTests(FlowPageTests):
         await self.item("Lost")
         await self.until(f"{notes}[0]?.includes('The folder of gone is missing')")
         # Nothing of this keeps the user from it, but the shift fails and says why.
+        # The sign-in message is still shown above it for a while, so look at all messages.
         await self.press("Try it now")
-        await self.until("document.querySelector('.toast')?.innerText.includes('folder does not exist')")
+        await self.until("document.querySelector('.toasts').innerText.includes('folder does not exist')")
 
     # --- one that is on -------------------------------------------------------------
 
