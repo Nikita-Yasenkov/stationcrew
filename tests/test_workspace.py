@@ -272,6 +272,9 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         """Those that every chat has, and the ones that are really in the project's folders."""
         places = [Path(path, ".claude", "skills") for path in (project, *(further or [])) if path]
         names = ["review", "release", "test", *(name for here in places if here.is_dir() for name in sorted(path.name for path in here.iterdir()))]
+        if held := getattr(self, "held", None):   # a slow answer, from folders read before the test changed them
+            self.reading.set()
+            held.wait(10)
         return [{"name": name, "description": f"About {name}"} for name in names]
 
     def cli(self, runtime: str, args: list[str], *_: Any, **__: Any) -> str:
@@ -3184,9 +3187,15 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             (shop / ".claude/skills" / name).mkdir(parents=True)
             (shop / ".claude/skills" / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: New.\n---\n", encoding="utf-8")
 
-        # Starting a / word asks again, and the open list takes it in.
+        # Starting a / word asks again, and the open list takes it in. An answer still on its way
+        # read the folders before the skill was added, so it asks once more after that one.
+        self.held, self.reading = threading.Event(), threading.Event()
+        await self.js("dispatchEvent(new Event('focus'))")
+        await self.wait_for(self.reading.is_set)
         add("fresh")
         await self.type("/")
+        held, self.held = self.held, None
+        held.set()
         await self.until(f"{offered} === '/review,/release,/test,/fresh'")
         await self.js(clear)
         # So does the slash button.
